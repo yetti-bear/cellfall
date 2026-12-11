@@ -9,6 +9,15 @@ pub mod dtn;
 pub mod router;
 pub mod wire;
 
+/// Single-source-of-truth user-facing trademark brand constants.
+/// Switch `™` to `®` here ONLY after the USPTO issues a federal Certificate of Registration.
+pub const BRAND_NAME: &str = "CellFall™";
+pub const BRAND_UPPER: &str = "CELLFALL™";
+
+/// Strict 7-bit GSM-7 ASCII trademark notice for outbound carrier SMS templates.
+/// (`U+2122` `™` forces UCS-2 UTF-16 SMS encoding and halves emergency SMS capacity from 160 to 70 chars!)
+pub const BRAND_SMS_ASCII: &str = "CellFall(TM)";
+
 /// Transport link tier determining MTU, fragmentation ceiling, and QoS admission rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TransportClass {

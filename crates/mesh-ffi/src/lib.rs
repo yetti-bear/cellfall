@@ -80,6 +80,8 @@ pub unsafe extern "C" fn cellfall_node_info_json(handle: *const FfiNodeHandle) -
     let h = &*handle;
     into_c_string(
         json!({
+            "brandName": mesh_core::BRAND_NAME,
+            "brandUpper": mesh_core::BRAND_UPPER,
             "destinationId": h.identity.destination_id().to_hex(),
             "ed25519PubHex": to_hex(&h.identity.ed25519_public_bytes()),
             "x25519PubHex": to_hex(&h.identity.x25519_public_bytes()),

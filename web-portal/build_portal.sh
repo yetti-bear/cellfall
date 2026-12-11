@@ -5,6 +5,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/web-portal/dist"
 mkdir -p "${DIST_DIR}"
 
+"${ROOT_DIR}/scripts/check_trademark.sh"
+
 echo "[1/3] Compiling mesh-wasm (wasm32-unknown-unknown, profile=wasm-release, opt-level=z)..."
 cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" \
   -p mesh-wasm \

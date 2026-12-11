@@ -1,6 +1,6 @@
-# CellFall COTS Hardware BOM, Cold-Weather LiFePO4 Solar Sizing & Build Guide
+# CellFall™ COTS Hardware BOM, Cold-Weather LiFePO4 Solar Sizing & Build Guide
 
-All CellFall sub-GHz nodes operate in the unlicensed **US/Canada 902–928 MHz FCC Part 15.247** ISM band (no ham license required; legal for family, neighborhood, and civic emergency deployments).
+All CellFall™ sub-GHz nodes operate in the unlicensed **US/Canada 902–928 MHz FCC Part 15.247** ISM band (no ham license required; legal for family, neighborhood, and civic emergency deployments).
 
 ---
 
@@ -47,3 +47,10 @@ Broadcasts the `CELLFALL-SOS-MESH` Wi-Fi Captive Portal (`http://192.168.4.1`) s
 - **Sub-GHz LoRa Interface**: USB-C `RAK4631` or `Heltec V3`
 - **Optional High-Bandwidth Regional Radio**: `Morse Micro MM6108` 915 MHz **802.11ah Wi-Fi HaLow** bridge (`1–4 Mbps` at `~1 km` for voice memos, damage photos, and offline `.apk` / map distribution)
 - **Backhaul**: Starlink Mini Ethernet/Wi-Fi WAN providing Mesh-to-Mesh QUIC/WebSocket wormholes, `3/hr` rate-limited 2-way family SMS check-in relay, signed NWS/USGS bulletins, and `0x94 0xC3` serial bridging to legacy neighborhood Meshtastic repeaters.
+
+---
+
+## 4. PCB Silkscreen & Enclosure Marking + Trademark Notice
+
+- Mark physical enclosures and custom PCB silkscreens as **`CELLFALL™ // 915 MHz MESH`** (do not use `®` until USPTO federal registration issues).
+- **CellFall™** and **CELLFALL™** are trademarks of Yetti-Bear.

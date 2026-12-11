@@ -30,7 +30,7 @@ class CellFallApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'CellFall Emergency Mesh',
+      title: '$kBrandName Emergency Mesh',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
         scaffoldBackgroundColor: const Color(0xFF070A0E),
@@ -138,7 +138,7 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
     return Scaffold(
       appBar: AppBar(
         backgroundColor: const Color(0xFF0B1017),
-        title: const Text('CELLFALL // OFF-GRID MESH'),
+        title: Text('${_bridge.localNode.brandUpper} // OFF-GRID MESH'),
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(26),
           child: Padding(

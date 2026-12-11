@@ -44,10 +44,13 @@ fn main() {
         }
     }
 
-    println!("=== CellFall Off-Grid RF & Outage Simulation Benchmark ===");
     println!(
-        "{:<20} | {:>5} | {:>12} | {:>12} | {:>9} | {:>9} | {:>6}",
-        "Scenario", "Nodes", "CellFall Util", "Flood Util", "P0 SOS %", "P1 DM %", "SLO"
+        "=== {} Off-Grid RF & Outage Simulation Benchmark ===",
+        mesh_core::BRAND_NAME
+    );
+    println!(
+        "{:<20} | {:>5} | {:>13} | {:>12} | {:>9} | {:>9} | {:>6}",
+        "Scenario", "Nodes", "CellFall™ Util", "Flood Util", "P0 SOS %", "P1 DM %", "SLO"
     );
     println!("{}", "-".repeat(88));
     let mut all_passed = true;

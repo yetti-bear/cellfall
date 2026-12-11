@@ -1,5 +1,5 @@
 name: cellfall_mobile
-description: "CellFall Offline-First Hybrid BLE + Wi-Fi P2P + 915 MHz LoRa Emergency Mesh App"
+description: "CellFall™ Offline-First Hybrid BLE + Wi-Fi P2P + 915 MHz LoRa Emergency Mesh App"
 publish_to: "none"
 version: 0.1.0+1
 

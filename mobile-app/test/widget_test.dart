@@ -9,6 +9,8 @@ void main() {
     final bob = CellFallMeshBridge();
     expect(alice.localNode.nativeRustBacked, isTrue,
         reason: 'Expected compiled libmesh_ffi.so to load via dart:ffi');
+    expect(alice.localNode.brandName, equals('CellFall™'));
+    expect(alice.localNode.brandUpper, equals('CELLFALL™'));
 
     final wireHex = alice.sealDirectMessage(
       recipientDestHex: bob.localNode.destinationId,
@@ -31,7 +33,7 @@ void main() {
   testWidgets('Emergency SOS triage and E2EE messaging UI flow', (WidgetTester tester) async {
     await tester.pumpWidget(const CellFallApp());
 
-    expect(find.text('CELLFALL // OFF-GRID MESH'), findsOneWidget);
+    expect(find.text('CELLFALL™ // OFF-GRID MESH'), findsOneWidget);
     expect(find.text('VERIFIED CERT'), findsOneWidget);
     expect(find.text('UNVERIFIED'), findsOneWidget);
 

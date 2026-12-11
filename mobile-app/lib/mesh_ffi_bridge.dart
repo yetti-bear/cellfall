@@ -32,7 +32,12 @@ typedef _OpenDmNative = ffi.Pointer<Utf8> Function(
   ffi.Pointer<Utf8>,
 );
 
+const String kBrandName = 'CellFall™';
+const String kBrandUpper = 'CELLFALL™';
+
 class NodeIdentityInfo {
+  final String brandName;
+  final String brandUpper;
   final String destinationId;
   final String ed25519PubHex;
   final String x25519PubHex;
@@ -40,6 +45,8 @@ class NodeIdentityInfo {
   final bool nativeRustBacked;
 
   const NodeIdentityInfo({
+    this.brandName = kBrandName,
+    this.brandUpper = kBrandUpper,
     required this.destinationId,
     required this.ed25519PubHex,
     required this.x25519PubHex,
@@ -97,6 +104,8 @@ class CellFallMeshBridge {
       _strFree!(infoPtr);
 
       localNode = NodeIdentityInfo(
+        brandName: (map['brandName'] as String?) ?? kBrandName,
+        brandUpper: (map['brandUpper'] as String?) ?? kBrandUpper,
         destinationId: map['destinationId'] as String,
         ed25519PubHex: map['ed25519PubHex'] as String,
         x25519PubHex: map['x25519PubHex'] as String,

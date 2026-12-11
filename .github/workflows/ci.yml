@@ -1,0 +1,29 @@
+name: CellFall™ CI & Trademark Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust Toolchain & Targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,thumbv7em-none-eabihf
+      - name: Enforce CellFall™ Trademark & GSM-7 SMS Rules
+        run: ./scripts/check_trademark.sh
+      - name: Run Core, Gateway, FFI, & SX1262 HAL Unit Tests
+        run: cargo test -p mesh-core -p mesh-gateway -p mesh-ffi -p hal-sx1262
+      - name: Verify Bare-Metal ARM Cortex-M4F Firmware Cross-Check
+        run: |
+          cargo check --manifest-path firmware/hal-sx1262/Cargo.toml --target thumbv7em-none-eabihf
+          cargo check --manifest-path firmware/node-nrf52-solar/Cargo.toml --target thumbv7em-none-eabihf
+          cargo check --manifest-path firmware/node-esp32s3-portal/Cargo.toml --target thumbv7em-none-eabihf
+      - name: Run 1,000-Node RF Outage SLO Benchmark
+        run: cargo run --release -p mesh-sim -- --scenario all --assert-slos
+      - name: Build <200KB WASM Captive-Portal & Verify E2EE
+        run: ./web-portal/build_portal.sh

@@ -1,6 +1,6 @@
-# CellFall — Hybrid Multi-Transport Off-Grid Emergency Mesh Network
+# CellFall™ — Hybrid Multi-Transport Off-Grid Emergency Mesh Network
 
-**CellFall** is an off-grid emergency communication stack engineered for regional cellular and internet blackouts. A single `#![no_std]` Rust core (`mesh-core`) compiles across **bare-metal ARM/ESP32 microcontrollers**, **WebAssembly (`< 200 KB` gzipped zero-install HTTP Captive-Portal Web App)**, **Flutter iOS/Android/Desktop apps (`dart:ffi`)**, and **Linux Starlink/Meshtastic Gateways**.
+**CellFall™** is an off-grid emergency communication stack engineered for regional cellular and internet blackouts. A single `#![no_std]` Rust core (`mesh-core`) compiles across **bare-metal ARM/ESP32 microcontrollers**, **WebAssembly (`< 200 KB` gzipped zero-install HTTP Captive-Portal Web App)**, **Flutter iOS/Android/Desktop apps (`dart:ffi`)**, and **Linux Starlink/Meshtastic Gateways**.
 
 ## Key Architectural Capabilities
 
@@ -13,6 +13,9 @@
 ## Quick Start & Verification
 
 ```bash
+# 0. Verify automatic CellFall™ trademark & GSM-7 compliance rules
+./scripts/check_trademark.sh
+
 # 1. Run core crypto, framing, QoS airtime, router, FFI, HAL, and gateway tests
 cargo test -p mesh-core -p mesh-ffi -p mesh-gateway -p hal-sx1262
 
@@ -31,3 +34,7 @@ cargo run --release -p mesh-gateway -- --port 8080 --portal-dir web-portal/dist
 ```
 
 See [`docs/PROTOCOL_SPEC.md`](docs/PROTOCOL_SPEC.md) and [`docs/HARDWARE_BOM_AND_SOLAR.md`](docs/HARDWARE_BOM_AND_SOLAR.md) for wire specifications and COTS hardware build guides.
+
+## Trademark Notice
+
+**CellFall™** and **CELLFALL™** are trademarks of Yetti-Bear. All other product and company names (such as Semtech, LoRa, Meshtastic, and Starlink) are trademarks or registered trademarks of their respective holders and are referenced strictly for interoperability identification.

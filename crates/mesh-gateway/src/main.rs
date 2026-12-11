@@ -183,7 +183,10 @@ async fn main() {
         .with_state(shared);
 
     let bind_addr = format!("0.0.0.0:{port}");
-    println!("CellFall Gateway & Captive-Portal AP Simulator listening on http://{bind_addr}");
+    println!(
+        "{} Gateway & Captive-Portal AP Simulator listening on http://{bind_addr}",
+        mesh_core::BRAND_NAME
+    );
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
         .expect("bind gateway HTTP/WS port");
@@ -244,6 +247,7 @@ async fn serve_wasm(State(st): State<Arc<Mutex<GatewayState>>>) -> Response {
 async fn serve_health(State(st): State<Arc<Mutex<GatewayState>>>) -> Json<Value> {
     let lock = st.lock().unwrap();
     Json(json!({
+        "brand": mesh_core::BRAND_NAME,
         "status": "ok",
         "gateway_id": lock.gateway_key.destination_id().to_hex(),
         "peers": lock.peers.len(),
@@ -498,9 +502,14 @@ mod tests {
         );
 
         let (r1, rem1) = relay
-            .relay_outbound(alice, "(503) 555-0199", "Safe at Lincoln High!", 1000)
+            .relay_outbound(alice, "(503) 555-0142", "Safe at Lincoln High!", 1000)
             .unwrap();
         assert_eq!(rem1, 2);
+        assert!(r1.formatted_sms.starts_with("[CellFall(TM) Off-Grid #"));
+        assert!(
+            r1.formatted_sms.is_ascii(),
+            "Outbound carrier SMS must stay strict 7-bit GSM-7 ASCII to preserve 160-char capacity"
+        );
         let (_, rem2) = relay
             .relay_outbound(alice, "+15035550199", "Battery 80%", 1100)
             .unwrap();

@@ -93,7 +93,10 @@ impl SmsCheckInRelay {
             reply_code,
             from_node: sender.to_hex(),
             to_phone: to_phone.trim().to_string(),
-            formatted_sms: format!("[CellFall Off-Grid #{reply_code}] {trimmed}"),
+            formatted_sms: format!(
+                "[{} Off-Grid #{reply_code}] {trimmed}",
+                mesh_core::BRAND_SMS_ASCII
+            ),
             timestamp_s: now_s,
         };
         self.outbox_log.push(rec.clone());

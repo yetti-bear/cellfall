@@ -6,6 +6,8 @@
 (function () {
   "use strict";
 
+  const BRAND_NAME = "CellFall™";
+
   const state = {
     wasm: null,
     mem: null,
@@ -131,7 +133,7 @@
         localStorage.setItem("cellfall_quick_phrase", state.quickPhrase);
       } catch (_) {}
     } else {
-      alert("Invalid 6-word CellFall emergency recovery phrase.");
+      alert(`Invalid 6-word ${BRAND_NAME} emergency recovery phrase.`);
     }
 
     state.wasm.wasm_free(pPtr, Math.max(enc.length, 1));
@@ -482,7 +484,7 @@
 
     document.getElementById("btn-restore-seed").addEventListener("click", () => {
       const entered = prompt(
-        "Enter your 6-word CellFall emergency seed phrase (hyphen or space separated):",
+        `Enter your 6-word ${BRAND_NAME} emergency seed phrase (hyphen or space separated):`,
         state.quickPhrase
       );
       if (entered) {

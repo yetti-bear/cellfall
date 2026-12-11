@@ -1,9 +1,9 @@
-# CellFall Wire Protocol & Cryptographic Routing Specification (v1)
+# CellFall™ Wire Protocol & Cryptographic Routing Specification (v1)
 
 ## 1. Design Invariants
 
 1. **Zero-IP Cryptographic Addressing**: Every identity is a `128-bit` `DestinationId` (`Truncated128(BLAKE3("cellfall.dest.v1" || Ed25519_Pub || X25519_Pub))`). Ad-hoc neighborhood meshes merge dynamically without DHCP, NAT, or subnet collisions.
-2. **Zero-Flood Directed Unicast**: Unlike legacy broadcast-flooding LoRa meshes that suffer ALOHA airtime collapse above ~120 active urban nodes, CellFall stamps a 32-bit `NextHopHint` in every unicast header. Only the designated next-hop repeater forwards immediately; forward-cone neighbors overhear the forward as a **passive implicit link ACK** and only step in after `4 * ToA + 400 ms + SNR_jitter` if the primary repeater failed.
+2. **Zero-Flood Directed Unicast**: Unlike legacy broadcast-flooding LoRa meshes that suffer ALOHA airtime collapse above ~120 active urban nodes, CellFall™ stamps a 32-bit `NextHopHint` in every unicast header. Only the designated next-hop repeater forwards immediately; forward-cone neighbors overhear the forward as a **passive implicit link ACK** and only step in after `4 * ToA + 400 ms + SNR_jitter` if the primary repeater failed.
 3. **Hard 2% Discovery Airtime Cap**: `ANNOUNCE` beacons are strictly gated by a token bucket refilling at `20,000 µs/sec` (`2.0%` interface airtime, `1.6 s` max burst).
 4. **4-Tier Emergency QoS & Anti-Spam**:
    - `P0Sos` (`0`): Life-safety SOS & medical/hazard triage — reserved up to **35%** rolling 60s channel utilization; protected from DTN eviction.
@@ -52,3 +52,9 @@ Before an outage, users may optionally verify their E.164 phone number once via 
 - `issuer_sig` (`64 B`): `Ed25519` signature by the offline-embedded `TrustRoot`
 
 During a grid-down disaster, family members type `(503) 555-0142` in the native app or Captive-Portal Web App and verify ownership **100% offline** inside `mesh-core` / `mesh-wasm`.
+
+---
+
+## Trademark Notice
+
+**CellFall™** and **CELLFALL™** are trademarks of Yetti-Bear.
