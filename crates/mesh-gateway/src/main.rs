@@ -75,12 +75,12 @@ impl GatewayState {
         let trust_root = IdentityKeypair::from_seed([0xA5; 32]);
         let gateway_key = IdentityKeypair::from_seed([0x5A; 32]);
 
-        let mom_id = IdentityKeypair::from_seed([0x11; 32]);
-        let mom_cert = PhoneAttestationCert::issue(
+        let sarah_id = IdentityKeypair::from_seed([0x11; 32]);
+        let sarah_cert = PhoneAttestationCert::issue(
             &trust_root,
             "(503) 555-0142",
-            mom_id.ed25519_public_bytes(),
-            mom_id.x25519_public_bytes(),
+            sarah_id.ed25519_public_bytes(),
+            sarah_id.x25519_public_bytes(),
             100,
             600,
         )
@@ -91,25 +91,25 @@ impl GatewayState {
 
         let peers = vec![
             SimulatedMeshPeer {
-                alias: "Mom (SE Laurelhurst)".into(),
-                identity: mom_id,
+                alias: "Sarah (Daughter)".into(),
+                identity: sarah_id,
                 hops: 3,
                 snr_db: 4,
-                trust_tier: "UnverifiedEmergency", // Upgrades to VerifiedAttested in WASM when user verifies (503) 555-0142!
-                phone_hint: None,
-                cert_hex: Some(to_hex(&mom_cert.encode())),
+                trust_tier: "VerifiedAttested",
+                phone_hint: Some("(503) 555-0142"),
+                cert_hex: Some(to_hex(&sarah_cert.encode())),
             },
             SimulatedMeshPeer {
-                alias: "Lincoln High Shelter Hub".into(),
+                alias: "Lincoln High Emergency Shelter".into(),
                 identity: shelter_id,
                 hops: 2,
                 snr_db: 9,
                 trust_tier: "VerifiedDirect",
-                phone_hint: Some("Civic Emergency Hub Key"),
+                phone_hint: Some("Official Red Cross / City Shelter"),
                 cert_hex: None,
             },
             SimulatedMeshPeer {
-                alias: "Neighbor Dan (Apt 4B)".into(),
+                alias: "Dan (Neighbor — Apt 4B)".into(),
                 identity: dan_id,
                 hops: 1,
                 snr_db: -3,

@@ -1,46 +1,69 @@
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use hal_sx1262::RfRegion;
 use mesh_core::crypto::{AnnouncePayload, IdentityKeypair};
-use mesh_core::router::{InterfaceId, MeshRouter};
+use mesh_core::router::{InterfaceId, MeshRouter, RouterAction};
+use mesh_core::wire::{
+    DestinationId, FrameFlags, FrameType, QoSClass, TriageCheckIn, TriageCode, WireFrame,
+};
 use mesh_core::TransportClass;
 
 pub const IFACE_LORA_SUBGHZ: InterfaceId = InterfaceId(0);
 pub const IFACE_BLE_GATT: InterfaceId = InterfaceId(1);
 pub const IFACE_WIFI_PORTAL: InterfaceId = InterfaceId(2);
 
-pub const CAPTIVE_PORTAL_SSID: &str = "CELLFALL-SOS-MESH";
+/// Plain-English Wi-Fi network name so older neighbors immediately recognize it without jargon.
+pub const CAPTIVE_PORTAL_SSID: &str = "Emergency-Text-Network";
+/// Standard iOS/Android Camera-app auto-join Wi-Fi QR payload printed on the Kitchen Counter Box label.
+pub const WIFI_JOIN_QR_PAYLOAD: &str = "WIFI:T:nopass;S:Emergency-Text-Network;H:false;;";
 pub const CAPTIVE_PORTAL_IPV4: [u8; 4] = [192, 168, 4, 1];
 /// 15-minute Wi-Fi AP auto-sleep timeout when operating on internal battery without USB VBUS.
 pub const BATTERY_PORTAL_WAKE_MS: u64 = 15 * 60 * 1000;
+/// Holding the physical Kitchen Box button for >= 2,000 ms sends an automatic "I'M OKAY" beacon
+/// even if the resident's smartphone battery is dead!
+pub const PHYSICAL_OKAY_HOLD_MS: u64 = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortalWifiState {
     /// USB / Home battery present (`VBUS >= 4600 mV`): Captive-Portal Wi-Fi AP stays active 24/7.
     AlwaysOnExternalPower,
-    /// Running on internal battery after user pressed physical PRG/USER button: active until `sleep_at_ms`.
+    /// Running on internal battery after user pressed physical button: active until `sleep_at_ms`.
     ButtonWoken { sleep_at_ms: u64 },
     /// Wi-Fi radio powered down (~14 mA LoRa + BLE repeater mode) to preserve multi-day battery life.
     SleepingPowerSave,
 }
 
-/// Power-aware state machine & 2 MB DTN router for `Heltec WiFi LoRa 32 V3` / `LilyGO T-Beam Supreme`.
+/// 4-line plain-English 128x64 OLED display model designed for older adults without jargon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OledScreenLines {
+    pub line1: String,
+    pub line2: String,
+    pub line3: String,
+    pub line4: String,
+}
+
+/// Power-aware state machine, physical "I'M OKAY" hardware button handler, & 2 MB DTN router
+/// for the "Kitchen Counter Box" (`Heltec WiFi LoRa 32 V3` / `LilyGO T-Beam Supreme`).
 pub struct Esp32PortalController {
     pub router: MeshRouter,
     pub region: RfRegion,
     pub wifi_state: PortalWifiState,
+    pub household_label: String,
+    pub last_okay_sent_ms: Option<u64>,
 }
 
 impl Esp32PortalController {
-    pub fn new(hw_efuse_seed: [u8; 32], alias: &str, region: RfRegion) -> Self {
+    pub fn new(hw_efuse_seed: [u8; 32], household_label: &str, region: RfRegion) -> Self {
         let id = IdentityKeypair::from_seed(hw_efuse_seed);
         let caps = AnnouncePayload::CAP_REPEATER
             | AnnouncePayload::CAP_DTN_MAILBOX
             | AnnouncePayload::CAP_CAPTIVE_PORTAL;
-        let mut router = MeshRouter::new(id, alias, caps, 2 * 1024 * 1024, 1024);
+        let mut router = MeshRouter::new(id, household_label, caps, 2 * 1024 * 1024, 1024);
         router.add_interface(IFACE_LORA_SUBGHZ, TransportClass::SubGhzNarrow);
         router.add_interface(IFACE_BLE_GATT, TransportClass::LocalPersonal);
         router.add_interface(IFACE_WIFI_PORTAL, TransportClass::HighBandwidthMesh);
@@ -49,14 +72,16 @@ impl Esp32PortalController {
             router,
             region,
             wifi_state: PortalWifiState::SleepingPowerSave,
+            household_label: String::from(household_label),
+            last_okay_sent_ms: None,
         }
     }
 
-    /// Evaluates VBUS voltage, physical wake button press, and active client count to control ESP32-S3 Wi-Fi AP power.
+    /// Evaluates VBUS voltage, short physical wake tap, and active client count to control ESP32-S3 Wi-Fi AP power.
     pub fn update_power_policy(
         &mut self,
         vbus_mv: u16,
-        wake_button_pressed: bool,
+        wake_button_tapped: bool,
         connected_wifi_clients: u8,
         now_ms: u64,
     ) -> PortalWifiState {
@@ -65,7 +90,7 @@ impl Esp32PortalController {
             return self.wifi_state;
         }
 
-        if wake_button_pressed {
+        if wake_button_tapped {
             self.wifi_state = PortalWifiState::ButtonWoken {
                 sleep_at_ms: now_ms + BATTERY_PORTAL_WAKE_MS,
             };
@@ -74,14 +99,12 @@ impl Esp32PortalController {
 
         match self.wifi_state {
             PortalWifiState::AlwaysOnExternalPower => {
-                // External power just dropped! Give 15-minute grace window before sleeping Wi-Fi AP.
                 self.wifi_state = PortalWifiState::ButtonWoken {
                     sleep_at_ms: now_ms + BATTERY_PORTAL_WAKE_MS,
                 };
             }
             PortalWifiState::ButtonWoken { sleep_at_ms } => {
                 if connected_wifi_clients > 0 {
-                    // Extend wake window while an emergency bystander is actively messaging!
                     self.wifi_state = PortalWifiState::ButtonWoken {
                         sleep_at_ms: sleep_at_ms.max(now_ms + 5 * 60 * 1000),
                     };
@@ -95,7 +118,118 @@ impl Esp32PortalController {
         self.wifi_state
     }
 
+    /// Handles a physical button press of duration `held_ms` on the Kitchen Counter Box:
+    /// - Short tap (`< 2s`): wakes Wi-Fi `"Emergency-Text-Network"` portal for 15 minutes.
+    /// - 2-second hold (`>= 2s`): broadcasts a `P0Sos` `"I AM OKAY"` check-in across 915 MHz LoRa
+    ///   with zero smartphone needed!
+    pub fn handle_physical_button(
+        &mut self,
+        held_ms: u64,
+        vbus_mv: u16,
+        battery_pct: u8,
+        lat_e6: i32,
+        lon_e6: i32,
+        now_ms: u64,
+    ) -> Vec<WireFrame> {
+        self.update_power_policy(vbus_mv, true, 0, now_ms);
+        if held_ms < PHYSICAL_OKAY_HOLD_MS {
+            return Vec::new();
+        }
+
+        let note = alloc::format!("[Home Box Button] {} is OKAY at home", self.household_label);
+        let checkin = TriageCheckIn {
+            code: TriageCode::Safe,
+            lat_e6,
+            lon_e6,
+            timestamp_s: (now_ms / 1000) as u32,
+            battery_pct,
+            note,
+        };
+        let Ok(actions) = self.router.originate_frame(
+            QoSClass::P0Sos,
+            FrameType::SosBroadcast,
+            FrameFlags::NONE,
+            DestinationId::BROADCAST,
+            checkin.encode(),
+            now_ms / 1000,
+        ) else {
+            return Vec::new();
+        };
+
+        self.last_okay_sent_ms = Some(now_ms);
+        actions
+            .into_iter()
+            .filter_map(|act| match act {
+                RouterAction::Transmit {
+                    interface_id,
+                    frame,
+                    ..
+                } if interface_id == IFACE_LORA_SUBGHZ => Some(frame),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Renders calm, zero-jargon 4-line status text for the Heltec V3 built-in OLED screen.
+    pub fn render_oled_lines(&self, battery_pct: u8, now_ms: u64) -> OledScreenLines {
+        if let Some(sent_ms) = self.last_okay_sent_ms {
+            if now_ms.saturating_sub(sent_ms) <= 60_000 {
+                return OledScreenLines {
+                    line1: String::from("SENT: I AM OKAY!"),
+                    line2: String::from("Family notified via"),
+                    line3: String::from("neighborhood radio."),
+                    line4: alloc::format!("Box Battery: {}%", battery_pct.min(100)),
+                };
+            }
+        }
+
+        if self.wifi_ap_enabled() {
+            OledScreenLines {
+                line1: String::from("EMERGENCY RADIO ON"),
+                line2: String::from("Scan QR on box OR"),
+                line3: String::from("Hold button 2 sec"),
+                line4: String::from("to send: I'M OKAY"),
+            }
+        } else {
+            OledScreenLines {
+                line1: String::from("RADIO STANDBY OK"),
+                line2: alloc::format!("Battery: {}% Ready", battery_pct.min(100)),
+                line3: String::from("Tap: Turn on Wi-Fi"),
+                line4: String::from("Hold 2s: I'M OKAY"),
+            }
+        }
+    }
+
     pub const fn wifi_ap_enabled(&self) -> bool {
         !matches!(self.wifi_state, PortalWifiState::SleepingPowerSave)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kitchen_box_short_tap_wakes_wifi_and_2s_hold_broadcasts_im_okay_without_phone() {
+        let mut ctrl =
+            Esp32PortalController::new([0x55; 32], "Mom (412 Oak St)", RfRegion::Us915);
+        assert!(!ctrl.wifi_ap_enabled());
+
+        // Short 300ms tap wakes Wi-Fi portal without sending SOS
+        let short_frames = ctrl.handle_physical_button(300, 0, 88, 45_523_064, -122_676_483, 10_000);
+        assert!(short_frames.is_empty());
+        assert!(ctrl.wifi_ap_enabled());
+
+        // 2.5-second hold sends P0 "I AM OKAY" over 915 MHz LoRa and shows OLED confirmation!
+        let hold_frames =
+            ctrl.handle_physical_button(2_500, 0, 88, 45_523_064, -122_676_483, 15_000);
+        assert_eq!(hold_frames.len(), 1);
+        assert_eq!(hold_frames[0].header.qos, QoSClass::P0Sos);
+        let decoded = TriageCheckIn::decode(&hold_frames[0].payload).unwrap();
+        assert_eq!(decoded.code, TriageCode::Safe);
+        assert!(decoded.note.contains("Mom (412 Oak St) is OKAY"));
+
+        let oled = ctrl.render_oled_lines(88, 20_000);
+        assert_eq!(oled.line1, "SENT: I AM OKAY!");
     }
 }

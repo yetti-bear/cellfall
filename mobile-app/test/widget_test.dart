@@ -30,20 +30,37 @@ void main() {
     bob.dispose();
   });
 
-  testWidgets('Emergency SOS triage and E2EE messaging UI flow', (WidgetTester tester) async {
+  testWidgets('Senior-First Simple Family View, 2-step SOS guard, and E2EE messaging',
+      (WidgetTester tester) async {
     await tester.pumpWidget(const CellFallApp());
 
-    expect(find.text('CELLFALL™ // OFF-GRID MESH'), findsOneWidget);
-    expect(find.text('VERIFIED CERT'), findsOneWidget);
-    expect(find.text('UNVERIFIED'), findsOneWidget);
+    expect(find.text('CELLFALL™ // FAMILY RADIO'), findsOneWidget);
+    expect(find.text('Sarah (Daughter)'), findsOneWidget);
+    expect(find.text('David (Son — Out of Town)'), findsOneWidget);
 
-    await tester.tap(find.text('I AM SAFE'));
+    // 1-tap "I'm Okay" sends reassuring plain-English confirmation
+    await tester.tap(find.byKey(const Key('btn-im-okay')));
     await tester.pump();
-    expect(find.textContaining('Broadcast "I AM SAFE"'), findsOneWidget);
+    expect(find.textContaining('I am OKAY and safe at home.'), findsOneWidget);
 
-    await tester.enterText(find.byKey(const Key('dm-input')), 'Safe at home with solar repeater');
+    // "I Need Help" opens 2-step accidental-tap confirmation before sending urgent medical alert
+    await tester.tap(find.byKey(const Key('btn-need-help')));
+    await tester.pump();
+    expect(find.textContaining('prevents accidental taps'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('btn-confirm-medical')));
+    await tester.pump();
+    expect(find.textContaining('URGENT MEDICAL HELP NEEDED'), findsOneWidget);
+
+    // Scroll down to message box and send direct message to verified daughter
+    await tester.drag(
+        find.byKey(const Key('family-scroll-view')), const Offset(0, -320));
+    await tester.pump();
+    await tester.enterText(
+        find.byKey(const Key('dm-input')), 'Safe at home with kitchen radio');
     await tester.tap(find.byKey(const Key('dm-send-btn')));
     await tester.pump();
-    expect(find.textContaining('Safe at home with solar repeater'), findsOneWidget);
+    expect(
+        find.textContaining('Safe at home with kitchen radio'),
+        findsAtLeastNWidgets(1));
   });
 }

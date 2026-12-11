@@ -1,7 +1,7 @@
-// CellFall Zero-Install Captive-Portal Client
-// Executes real Dual-X25519 + ChaCha20-Poly1305 E2EE, offline PhoneAttestationCert checks,
-// and 16-bit BLAKE3 Micro-PoW inside mesh_wasm.wasm—even on plain http://192.168.4.1 captive portals
-// where Safari and Chrome disable window.crypto.subtle!
+// CellFall™ Senior-First Captive-Portal Client + Operator Diagnostics Drawer
+// Runs full Dual-X25519 + ChaCha20-Poly1305 E2EE, offline PhoneAttestationCert validation,
+// and 16-bit BLAKE3 Micro-PoW invisibly inside mesh_wasm.wasm while presenting a calm,
+// zero-jargon Family interface by default.
 
 (function () {
   "use strict";
@@ -20,9 +20,23 @@
     peers: [],
     selectedPeerId: null,
     messages: [],
+    bulletins: [],
     smsQuotaRemaining: 3,
     ws: null,
     pktCounter: 100,
+    xlargeText: false,
+    nightMode: false,
+    operatorOpen: false,
+  };
+
+  // Virtual out-of-town family member routed transparently via Starlink SMS Relay!
+  const OUT_OF_TOWN_SON = {
+    destHex: "sms_out_of_town_david",
+    alias: "David (Son — Out of Town)",
+    isOutOfTownSms: true,
+    smsPhone: "+15035550199",
+    trustTier: "VerifiedAttested",
+    phoneHint: "Out-of-Town Phone Text via Neighborhood Satellite",
   };
 
   function bytesToHex(bytes) {
@@ -54,10 +68,22 @@
 
   function logWire(line) {
     const el = document.getElementById("wire-log");
+    if (!el) return;
     const ts = new Date().toISOString().slice(11, 19);
     const div = document.createElement("div");
     div.textContent = `[${ts}] ${line}`;
     el.prepend(div);
+  }
+
+  function speakAloud(text) {
+    if (!("speechSynthesis" in window)) {
+      alert(text);
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.rate = 0.92; // Slightly calmer cadence for older listeners
+    window.speechSynthesis.speak(utter);
   }
 
   async function initWasm() {
@@ -67,18 +93,17 @@
     state.wasm = instance.exports;
     state.mem = state.wasm.memory;
 
-    // Detect iOS Captive Network Assistant User-Agent
-    const ua = navigator.userAgent || "";
-    if (ua.includes("CaptiveNetworkSupport")) {
-      document.getElementById("cna-title").textContent =
-        "iOS Captive Wi-Fi Mini-Browser Detected — Copy 6-Word Seed Before Closing!";
-    }
-
-    // Restore or generate 6-word emergency seed phrase using crypto.getRandomValues (permitted on HTTP!)
+    // Seamless URL #seed=... Safari handoff (no 6-word memorization required!)
     let savedPhrase = null;
-    try {
-      savedPhrase = localStorage.getItem("cellfall_quick_phrase");
-    } catch (_) {}
+    if (location.hash.startsWith("#seed=")) {
+      savedPhrase = decodeURIComponent(location.hash.slice(6));
+      history.replaceState(null, "", location.pathname);
+    }
+    if (!savedPhrase) {
+      try {
+        savedPhrase = localStorage.getItem("cellfall_quick_phrase");
+      } catch (_) {}
+    }
 
     if (!savedPhrase) {
       const ent6 = new Uint8Array(6);
@@ -89,17 +114,18 @@
       savedPhrase = new TextDecoder().decode(readSlice(outPtr, len));
       state.wasm.wasm_free(entPtr, 6);
       state.wasm.wasm_free(outPtr, 96);
-      try {
-        localStorage.setItem("cellfall_quick_phrase", savedPhrase);
-      } catch (_) {}
     }
 
     applyQuickPhrase(savedPhrase);
 
-    const pill = document.getElementById("pill-wasm");
-    pill.textContent = "WASM E2EE: ACTIVE (HTTP-SAFE)";
+    // Show friendly 1-button Safari keeper ONLY inside iOS temporary Captive mini-browser
+    const ua = navigator.userAgent || "";
+    if (ua.includes("CaptiveNetworkSupport")) {
+      document.getElementById("ios-safari-handoff").classList.remove("hidden");
+    }
+
     logWire(
-      `Loaded mesh_wasm.wasm (${(bytes.byteLength / 1024).toFixed(1)} KB raw) -> Local Dest ${state.destHex.slice(0, 16)}...`
+      `WASM Dual-X25519 engine ready (${(bytes.byteLength / 1024).toFixed(1)} KB) -> Dest ${state.destHex.slice(0, 16)}...`
     );
   }
 
@@ -125,10 +151,7 @@
       state.destHex = bytesToHex(readSlice(dstPtr, 16));
       state.edPub = readSlice(edPtr, 32);
       state.xPub = readSlice(xPtr, 32);
-
       document.getElementById("quick-seed-display").textContent = state.quickPhrase;
-      document.getElementById("local-dest-label").textContent =
-        `Local Node ID: ${state.destHex.slice(0, 16)}... (Ed25519 + Dual-X25519)`;
       try {
         localStorage.setItem("cellfall_quick_phrase", state.quickPhrase);
       } catch (_) {}
@@ -173,25 +196,34 @@
   function renderPeers() {
     const list = document.getElementById("contact-list");
     list.innerHTML = "";
-    document.getElementById("peer-count-badge").textContent = `${state.peers.length} peers`;
 
     state.peers.forEach((p) => {
-      const div = document.createElement("div");
-      div.className = "contact-item" + (p.destHex === state.selectedPeerId ? " active" : "");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "contact-btn" + (p.destHex === state.selectedPeerId ? " active" : "");
       const verified = p.trustTier === "VerifiedAttested" || p.trustTier === "VerifiedDirect";
-      div.innerHTML = `
-        <div class="contact-top">
-          <strong>${escapeHtml(p.alias)}</strong>
-          <span class="badge ${verified ? "badge-verified" : "badge-unverified"}">
-            ${verified ? "VERIFIED CERT" : "UNVERIFIED"}
-          </span>
+      const badgeLabel = p.isOutOfTownSms
+        ? "✓ Out-of-Town Phone Text"
+        : verified
+        ? "✓ Verified"
+        : "New Neighbor";
+      const subLine = p.isOutOfTownSms
+        ? `Routes automatically via neighborhood satellite (${state.smsQuotaRemaining} left this hour)`
+        : verified
+        ? "Connected on neighborhood radio"
+        : "Connected nearby — confirm identity first";
+
+      btn.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span style="font-size:1.02rem;font-weight:800;">${escapeHtml(p.alias)}</span>
+          <span class="${verified ? "badge-safe" : "badge-caution"}">${escapeHtml(badgeLabel)}</span>
         </div>
-        <div class="contact-meta">
-          ${p.destHex.slice(0, 12)}... • ${p.hops} hop${p.hops === 1 ? "" : "s"} • SNR ${p.snrDb >= 0 ? "+" : ""}${p.snrDb} dB
+        <div style="font-size:0.84rem;color:var(--muted);font-weight:600;margin-top:4px;">
+          ${escapeHtml(subLine)}
         </div>
       `;
-      div.addEventListener("click", () => selectPeer(p.destHex));
-      list.appendChild(div);
+      btn.addEventListener("click", () => selectPeer(p.destHex));
+      list.appendChild(btn);
     });
   }
 
@@ -201,20 +233,22 @@
     const peer = state.peers.find((p) => p.destHex === destHex);
     if (!peer) return;
 
-    document.getElementById("active-chat-title").textContent =
-      `E2EE Session -> ${peer.alias} (${peer.hops} LoRa Hops)`;
+    document.getElementById("active-chat-title").textContent = `Messages with ${peer.alias}`;
     const banner = document.getElementById("active-trust-banner");
     const verified = peer.trustTier === "VerifiedAttested" || peer.trustTier === "VerifiedDirect";
-    if (verified) {
-      banner.className = "trust-verified-bar";
+
+    if (peer.isOutOfTownSms) {
+      banner.className = "plain-banner-ok";
       banner.textContent =
-        `VERIFIED IDENTITY (${peer.phoneHint || "Offline Signed Phone Attestation Cert"}) — Routed at QoS P1 (25% airtime priority).`;
-      document.getElementById("active-qos-label").textContent = "QoS P1 • Verified Dual-X25519";
+        `✓ Out-of-Town Family Text — We automatically relay your text through a neighborhood satellite link (${state.smsQuotaRemaining} out-of-town texts remaining this hour).`;
+    } else if (verified) {
+      banner.className = "plain-banner-ok";
+      banner.textContent =
+        "✓ Verified Contact — Your messages are privately encrypted and will arrive even if their phone is temporarily off.";
     } else {
-      banner.className = "trust-warning";
+      banner.className = "plain-banner-warn";
       banner.textContent =
-        `UNVERIFIED CAPTIVE-PORTAL NEWCOMER — Confirm a personal safety word before trusting meetup instructions. QoS P2 + 16-bit WASM Micro-PoW active.`;
-      document.getElementById("active-qos-label").textContent = "QoS P2 • 16-bit BLAKE3 PoW";
+        "Note: Anyone nearby can type a neighbor's name during an outage. Ask a question only the real person would know before sharing spare keys or leaving home.";
     }
     renderMessages();
   }
@@ -225,12 +259,18 @@
     const filtered = state.messages.filter(
       (m) => m.isBroadcast || !state.selectedPeerId || m.peerHex === state.selectedPeerId
     );
+    if (filtered.length === 0) {
+      box.innerHTML =
+        `<div style="color:var(--muted);font-size:0.95rem;">No messages yet. Tap one of the quick message buttons below to say hello!</div>`;
+      return;
+    }
     filtered.forEach((m) => {
       const div = document.createElement("div");
-      div.className = "msg " + (m.isSos ? "sos" : m.direction === "out" ? "out" : "in");
+      const cls = m.isSosAlert ? "sos-alert" : m.isSos ? "sos" : m.direction === "out" ? "out" : "in";
+      div.className = `msg ${cls}`;
       div.innerHTML = `
         <div>${escapeHtml(m.text)}</div>
-        <div class="msg-meta">${escapeHtml(m.meta)}</div>
+        <div class="msg-status">${escapeHtml(m.plainStatus)}</div>
       `;
       box.appendChild(div);
     });
@@ -238,26 +278,47 @@
   }
 
   function renderBulletins(bulletins) {
+    state.bulletins = bulletins;
     const el = document.getElementById("bulletin-list");
     el.innerHTML = "";
     bulletins.forEach((b) => {
       const div = document.createElement("div");
-      div.className = "bulletin-item";
-      div.innerHTML = `<strong>${escapeHtml(b.source)}</strong>: ${escapeHtml(b.summary)}
-        <div class="msg-meta">Signed Gateway Bulletin • ${escapeHtml(b.issuedAt)}</div>`;
+      div.className = "bulletin-card";
+      div.innerHTML = `
+        <div style="font-weight:800;font-size:0.95rem;">${escapeHtml(b.source)} (${escapeHtml(b.issuedAt)})</div>
+        <div style="margin-top:3px;font-size:0.92rem;">${escapeHtml(b.summary)}</div>
+      `;
       el.appendChild(div);
     });
   }
 
-  function sealAndSendMessage(text) {
+  function sendToSelectedPeer(text) {
     const peer = state.peers.find((p) => p.destHex === state.selectedPeerId);
-    if (!peer) {
-      alert("Select a recipient peer on the left first.");
+    if (!peer) return;
+
+    // Transparent Starlink SMS routing for out-of-town family members!
+    if (peer.isOutOfTownSms) {
+      state.messages.push({
+        peerHex: peer.destHex,
+        direction: "out",
+        isBroadcast: false,
+        isSos: false,
+        text,
+        plainStatus: "✓ Step 1: Sending to neighborhood satellite link...",
+      });
+      renderMessages();
+      sendWs({
+        type: "tx_sms_relay",
+        senderDestHex: state.destHex,
+        toPhone: peer.smsPhone,
+        body: `${document.getElementById("household-name").value.trim()}: ${text}`.slice(0, 130),
+      });
       return;
     }
+
     const verified = peer.trustTier === "VerifiedAttested" || peer.trustTier === "VerifiedDirect";
-    const qos = verified ? 1 : 2; // P1Verified = 1, P2Public = 2
-    const powBits = verified ? 0 : 14; // Solve BLAKE3 micro-PoW in WASM for unverified P2 frames!
+    const qos = verified ? 1 : 2;
+    const powBits = verified ? 0 : 14;
 
     const ephem = new Uint8Array(32);
     crypto.getRandomValues(ephem);
@@ -286,8 +347,8 @@
       512
     );
     const elapsedMs = (performance.now() - t0).toFixed(1);
-
     const wireBytes = readSlice(outPtr, Math.max(frameLen, 0));
+
     state.wasm.wasm_free(seedPtr, 32);
     state.wasm.wasm_free(dstPtr, 16);
     state.wasm.wasm_free(rxXPtr, 32);
@@ -295,24 +356,22 @@
     state.wasm.wasm_free(ptPtr, Math.max(ptBytes.length, 1));
     state.wasm.wasm_free(outPtr, 512);
 
-    if (frameLen <= 0) {
-      alert(`Frame encoding error (${frameLen})`);
-      return;
-    }
+    if (frameLen <= 0) return;
 
     const wireHex = bytesToHex(wireBytes);
     logWire(
-      `TX UNICAST ${frameLen}B (44B hdr + ${frameLen - 44}B AEAD${powBits ? "+PoW" : ""}, sealed in ${elapsedMs}ms) -> hdr=${wireHex.slice(0, 24)}...`
+      `TX UNICAST ${frameLen}B (44B hdr + ${frameLen - 44}B AEAD${powBits ? "+PoW" : ""}, ${elapsedMs}ms) -> hdr=${wireHex.slice(0, 24)}...`
     );
 
-    state.messages.push({
+    const msgEntry = {
       peerHex: peer.destHex,
       direction: "out",
       isBroadcast: false,
       isSos: false,
       text,
-      meta: `Sealed in WASM (${frameLen}B LoRa frame, QoS P${qos}${powBits ? `, ${powBits}b PoW ${elapsedMs}ms` : ""}) • Directed -> ${peer.alias}`,
-    });
+      plainStatus: `✓ Saved on your neighborhood radio — passing toward ${peer.alias}...`,
+    };
+    state.messages.push(msgEntry);
     renderMessages();
 
     sendWs({
@@ -323,9 +382,9 @@
     });
   }
 
-  function sendSosTriage(code) {
-    const labels = ["I AM SAFE", "NEED MEDICAL", "ROAD / HAZARD", "SHELTER OPEN"];
-    const note = document.getElementById("triage-note").value.trim() || labels[code];
+  function sendSosTriage(code, plainHeadline, isUrgentAlert) {
+    const who = document.getElementById("household-name").value.trim() || "Resident";
+    const note = `${who}: ${plainHeadline}`;
     const noteBytes = new TextEncoder().encode(note);
 
     const seedPtr = allocWrite(state.seed32);
@@ -339,7 +398,7 @@
       45523064,
       -122676483,
       nowS,
-      82,
+      86,
       notePtr,
       noteBytes.length,
       outPtr,
@@ -352,17 +411,19 @@
 
     if (frameLen > 0) {
       const wireHex = bytesToHex(wireBytes);
-      logWire(`TX P0_SOS BROADCAST ${frameLen}B (${labels[code]}) -> hdr=${wireHex.slice(0, 24)}...`);
+      logWire(`TX P0_SOS BROADCAST ${frameLen}B -> hdr=${wireHex.slice(0, 24)}...`);
       state.messages.push({
         peerHex: null,
         direction: "out",
         isBroadcast: true,
-        isSos: true,
-        text: `[P0 SOS TRIAGE: ${labels[code]}] ${note} (45.5231, -122.6765)`,
-        meta: `Broadcast across 915 MHz repeaters (${frameLen}B wire frame, QoS P0 Reserved Queue)`,
+        isSos: !isUrgentAlert,
+        isSosAlert: Boolean(isUrgentAlert),
+        text: isUrgentAlert ? `URGENT HELP SENT: "${note}"` : `CHECK-IN SENT: "${note}"`,
+        plainStatus:
+          "✓✓ Sent to all family members & nearby emergency radios (top life-safety priority).",
       });
       renderMessages();
-      sendWs({ type: "tx_sos_frame", triageLabel: labels[code], note, wireHex });
+      sendWs({ type: "tx_sos_frame", triageLabel: plainHeadline, note, wireHex });
     }
   }
 
@@ -392,20 +453,23 @@
     state.wasm.wasm_free(outPtr, 512);
 
     if (plaintext !== null) {
-      logWire(
-        `RX E2EE UNICAST ${wireBytes.length}B from ${msg.senderAlias} -> WASM AEAD AUTHENTICATED (${ptLen}B pt)`
-      );
+      logWire(`RX E2EE UNICAST ${wireBytes.length}B from ${msg.senderAlias} -> AEAD Verified`);
+      // Upgrade latest outgoing message status to Delivered!
+      for (let i = state.messages.length - 1; i >= 0; i--) {
+        if (state.messages[i].peerHex === msg.senderDestHex && state.messages[i].direction === "out") {
+          state.messages[i].plainStatus = `✓✓ Delivered to ${msg.senderAlias}'s phone`;
+          break;
+        }
+      }
       state.messages.push({
         peerHex: msg.senderDestHex,
         direction: "in",
         isBroadcast: false,
         isSos: false,
         text: plaintext,
-        meta: `From ${msg.senderAlias} • ${msg.hops} LoRa hops • Implicit-ACK + End-to-End AEAD Verified`,
+        plainStatus: `Received from ${msg.senderAlias} via neighborhood radio`,
       });
       renderMessages();
-    } else {
-      logWire(`WARN: Dropped tampered/unauthenticated frame (${ptLen})`);
     }
   }
 
@@ -415,7 +479,6 @@
     state.ws = ws;
 
     ws.addEventListener("open", () => {
-      document.getElementById("ws-dot").style.background = "#19c37d";
       sendWs({
         type: "register_portal_client",
         destHex: state.destHex,
@@ -428,11 +491,10 @@
       const data = JSON.parse(ev.data);
       if (data.type === "mesh_state") {
         state.trustRootEdPub = hexToBytes(data.trustRootEd25519Hex);
-        state.peers = data.peers;
-        document.getElementById("pill-rf").textContent =
-          `RF UTIL: ${data.channelUtilPct}% (QoS P0-P3 OPEN)`;
-        document.getElementById("pill-solar").textContent =
-          `NODE: LiFePO4 ${data.batteryVolts}V (${data.activeRepeaters} REPEATERS)`;
+        // Merge local LoRa peers + out-of-town Starlink SMS son into one unified Family list!
+        state.peers = [data.peers[0], OUT_OF_TOWN_SON, ...data.peers.slice(1)];
+        document.getElementById("op-telemetry-summary").textContent =
+          `WASM Dual-X25519: ACTIVE • RF Util: ${data.channelUtilPct}% • Solar Node: ${data.batteryVolts}V (${data.activeRepeaters} repeaters)`;
         renderBulletins(data.bulletins || []);
         renderPeers();
         if (!state.selectedPeerId && state.peers.length > 0) {
@@ -441,12 +503,19 @@
       } else if (data.type === "rx_wire_frame") {
         decryptIncomingFrame(data);
       } else if (data.type === "delivery_ack") {
-        logWire(`RX DELIVERY_ACK for pkt across ${data.hops} hops (ToA ${data.toaMs} ms)`);
+        logWire(`RX DELIVERY_ACK across ${data.hops} hops (ToA ${data.toaMs} ms)`);
       } else if (data.type === "sms_relay_result") {
         state.smsQuotaRemaining = data.quotaRemaining;
-        document.getElementById("sms-quota-left").textContent = String(data.quotaRemaining);
-        document.getElementById("sms-relay-status").textContent = data.message;
-        logWire(`GATEWAY SMS RELAY: ${data.message}`);
+        renderPeers();
+        selectPeer(OUT_OF_TOWN_SON.destHex);
+        for (let i = state.messages.length - 1; i >= 0; i--) {
+          if (state.messages[i].peerHex === OUT_OF_TOWN_SON.destHex && state.messages[i].direction === "out") {
+            state.messages[i].plainStatus = `✓✓ ${data.message}`;
+            break;
+          }
+        }
+        renderMessages();
+        logWire(`STARLINK SMS RELAY: ${data.message}`);
       }
     });
   }
@@ -466,20 +535,93 @@
   }
 
   function bindUi() {
-    document.querySelectorAll("[data-triage]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        sendSosTriage(parseInt(btn.getAttribute("data-triage"), 10));
+    document.getElementById("btn-text-size").addEventListener("click", (e) => {
+      state.xlargeText = !state.xlargeText;
+      document.body.classList.toggle("xlarge-text", state.xlargeText);
+      e.currentTarget.textContent = state.xlargeText ? "A- Standard Print" : "A+ Larger Print";
+    });
+
+    document.getElementById("btn-contrast").addEventListener("click", (e) => {
+      state.nightMode = !state.nightMode;
+      document.body.classList.toggle("night-mode", state.nightMode);
+      e.currentTarget.textContent = state.nightMode ? "Daylight Mode" : "Night Mode";
+    });
+
+    document.getElementById("btn-toggle-operator").addEventListener("click", (e) => {
+      state.operatorOpen = !state.operatorOpen;
+      document.getElementById("operator-drawer").classList.toggle("hidden", !state.operatorOpen);
+      e.currentTarget.textContent = state.operatorOpen ? "Hide Operator View" : "Operator View";
+    });
+
+    document.getElementById("btn-open-safari").addEventListener("click", () => {
+      const targetUrl = `${location.origin}/#seed=${encodeURIComponent(state.quickPhrase)}`;
+      window.open(targetUrl, "_blank");
+    });
+
+    // 1-Tap "I'm Okay"
+    document.getElementById("btn-im-okay").addEventListener("click", () => {
+      document.getElementById("help-confirm-panel").classList.add("hidden");
+      sendSosTriage(0, "I am OKAY and safe at home", false);
+    });
+
+    // 2-Step Accidental-Tap Guard for "I Need Help"
+    document.getElementById("btn-need-help").addEventListener("click", () => {
+      document.getElementById("help-confirm-panel").classList.remove("hidden");
+    });
+    document.getElementById("btn-cancel-help").addEventListener("click", () => {
+      document.getElementById("help-confirm-panel").classList.add("hidden");
+    });
+    document.getElementById("btn-confirm-medical").addEventListener("click", () => {
+      document.getElementById("help-confirm-panel").classList.add("hidden");
+      sendSosTriage(1, "URGENT MEDICAL HELP NEEDED AT MY ADDRESS", true);
+    });
+    document.getElementById("btn-confirm-supplies").addEventListener("click", () => {
+      document.getElementById("help-confirm-panel").classList.add("hidden");
+      sendSosTriage(2, "Need medicine, water, or a neighbor check-in", true);
+    });
+
+    // 1-Tap Quick-Reply Phrase Chips
+    document.querySelectorAll("[data-quick]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        sendToSelectedPeer(chip.getAttribute("data-quick"));
       });
     });
 
+    // Voice Note button
+    document.getElementById("btn-voice-note").addEventListener("click", () => {
+      sendToSelectedPeer("[Voice Message — 5 sec]: Hi sweetheart, I am safe at home, power is out.");
+    });
+
+    // Read Aloud buttons
+    document.getElementById("btn-read-bulletins").addEventListener("click", () => {
+      const text = state.bulletins.map((b) => `${b.source}. ${b.summary}`).join(" ... ");
+      speakAloud(text || "No emergency bulletins yet.");
+    });
+    document.getElementById("btn-read-last").addEventListener("click", () => {
+      const last = [...state.messages].reverse().find(
+        (m) => m.isBroadcast || m.peerHex === state.selectedPeerId
+      );
+      speakAloud(last ? last.text : "No messages in this conversation yet.");
+    });
+
+    document.getElementById("chat-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const inp = document.getElementById("chat-input");
+      const val = inp.value.trim();
+      if (!val) return;
+      inp.value = "";
+      sendToSelectedPeer(val);
+    });
+
+    // Operator Drawer controls
     document.getElementById("btn-copy-seed").addEventListener("click", async () => {
       try {
         await navigator.clipboard.writeText(state.quickPhrase);
       } catch (_) {}
       document.getElementById("btn-copy-seed").textContent = "Copied!";
       setTimeout(() => {
-        document.getElementById("btn-copy-seed").textContent = "Copy 6-Word Seed";
-      }, 1600);
+        document.getElementById("btn-copy-seed").textContent = "Copy";
+      }, 1500);
     });
 
     document.getElementById("btn-restore-seed").addEventListener("click", () => {
@@ -489,12 +631,6 @@
       );
       if (entered) {
         applyQuickPhrase(entered);
-        sendWs({
-          type: "register_portal_client",
-          destHex: state.destHex,
-          ed25519Hex: bytesToHex(state.edPub),
-          x25519Hex: bytesToHex(state.xPub),
-        });
       }
     });
 
@@ -505,37 +641,11 @@
       if (matched) {
         matched.trustTier = "VerifiedAttested";
         matched.phoneHint = phone;
-        statusEl.style.color = "#6df0b5";
-        statusEl.textContent =
-          `Offline Ed25519 Cert Verified in WASM: ${phone} -> ${matched.alias} (${matched.destHex.slice(0, 12)}...)`;
+        statusEl.textContent = `Verified offline Ed25519 cert: ${phone} -> ${matched.alias}`;
         selectPeer(matched.destHex);
       } else {
-        statusEl.style.color = "#ff9c9d";
-        statusEl.textContent =
-          `No valid offline PhoneAttestationCert found on mesh matching "${phone}".`;
+        statusEl.textContent = `No offline PhoneAttestationCert matching "${phone}".`;
       }
-    });
-
-    document.getElementById("chat-form").addEventListener("submit", (e) => {
-      e.preventDefault();
-      const inp = document.getElementById("chat-input");
-      const val = inp.value.trim();
-      if (!val) return;
-      inp.value = "";
-      sealAndSendMessage(val);
-    });
-
-    document.getElementById("btn-send-sms").addEventListener("click", () => {
-      const to = document.getElementById("sms-dest-phone").value.trim();
-      const body = document.getElementById("sms-body-input").value.trim();
-      if (!to || !body) return;
-      document.getElementById("sms-body-input").value = "";
-      sendWs({
-        type: "tx_sms_relay",
-        senderDestHex: state.destHex,
-        toPhone: to,
-        body,
-      });
     });
   }
 

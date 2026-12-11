@@ -3,120 +3,159 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CellFall™ // Off-Grid 915 MHz Emergency Mesh Portal</title>
+  <title>CellFall™ // Emergency Family &amp; Neighborhood Text Network</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
-      <span class="brand-dot" id="ws-dot"></span>
+    <div class="brand-wrap">
+      <span class="status-circle" id="ws-dot"></span>
       <div>
-        <h1>CELLFALL™ // 915 MHz EMERGENCY MESH</h1>
-        <div class="brand-sub" id="local-dest-label">Initializing WASM Dual-X25519 Engine...</div>
+        <h1>CELLFALL™ EMERGENCY RADIO</h1>
+        <div class="reassurance-sub" id="plain-connection-status">
+          Connected to Neighborhood Radio — Working even while cell towers are down
+        </div>
       </div>
     </div>
-    <div class="telemetry-pills">
-      <span class="pill ok" id="pill-wasm">WASM E2EE: LOADING</span>
-      <span class="pill ok" id="pill-rf">RF UTIL: 6% (P0-P3 OPEN)</span>
-      <span class="pill" id="pill-solar">NODE: LiFePO4 3.34V (+1.4W SOLAR)</span>
-      <span class="pill ok" id="pill-starlink">STARLINK WORMHOLE: ONLINE</span>
+    <div class="top-controls">
+      <button id="btn-text-size" class="btn-utility" type="button">A+ Larger Print</button>
+      <button id="btn-contrast" class="btn-utility" type="button">Night Mode</button>
+      <button id="btn-toggle-operator" class="btn-utility" type="button">Operator View</button>
     </div>
   </header>
 
-  <section class="cna-banner" id="cna-banner">
-    <div>
-      <strong id="cna-title">Zero-Install Captive Portal Identity Guard (6-Word Offline Seed)</strong>
-      <p>Save these 6 words to keep your cryptographic identity if iOS/Android closes this captive Wi-Fi sheet:</p>
-    </div>
-    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-      <code class="seed-box" id="quick-seed-display">loading-seed-words...</code>
-      <button id="btn-copy-seed" type="button">Copy 6-Word Seed</button>
-      <button id="btn-restore-seed" type="button">Restore Seed</button>
-    </div>
-  </section>
+  <main class="main-wrap">
+    <!-- Optional Safari Handoff Banner ONLY shown if iOS temporary Captive Wi-Fi mini-sheet is detected -->
+    <section id="ios-safari-handoff" class="card hidden">
+      <div class="section-title">Keep Your Family Messages Saved</div>
+      <p style="margin-bottom:10px;">Tap below once to open in regular Safari so your messages stay saved if Wi-Fi disconnects:</p>
+      <button id="btn-open-safari" class="btn-send" type="button">Keep Saved in Safari</button>
+    </section>
 
-  <main class="container">
-    <div>
-      <section class="card">
-        <h2>
-          <span>1-Tap P0 Life-Safety Triage</span>
-          <span style="font-family:var(--mono);font-size:0.72rem;color:#6df0b5;">QoS P0 (35% CAP)</span>
-        </h2>
-        <div class="triage-grid">
-          <button class="btn-safe" data-triage="0" type="button">I AM SAFE</button>
-          <button class="btn-med" data-triage="1" type="button">NEED MEDICAL</button>
-          <button class="btn-haz" data-triage="2" type="button">ROAD / HAZARD</button>
-          <button class="btn-shelt" data-triage="3" type="button">SHELTER OPEN</button>
+    <!-- STEP 1: Giant 1-Tap Check-In Buttons + 2-Step Accidental-Tap Confirmation -->
+    <section class="card">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;">
+        <div class="section-title" style="margin-bottom:0;">1. Quick Family &amp; Neighbor Check-In</div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <label for="household-name" style="font-size:0.88rem;font-weight:700;">Your Name:</label>
+          <input id="household-name" type="text" value="Mom (412 Oak St)" style="width:220px;min-height:42px;padding:6px 10px;font-size:0.9rem;" />
         </div>
-        <input id="triage-note" type="text" maxlength="90" placeholder="Optional location/triage note (<=90B)..." />
-      </section>
+      </div>
 
-      <section class="card">
-        <h2>Offline Phone Certificate Lookup</h2>
-        <p style="font-size:0.78rem;color:var(--muted);margin-bottom:8px;">
-          Verify a family member's pre-outage phone attestation cert 100% offline in WASM:
-        </p>
-        <div class="row">
-          <input id="phone-search-input" type="text" placeholder="e.g. (503) 555-0142" value="(503) 555-0142" />
-          <button class="btn-primary" id="btn-verify-phone" type="button">Verify</button>
+      <div class="checkin-grid">
+        <button id="btn-im-okay" class="btn-big-okay" type="button">
+          ✓ I'm Okay at Home
+          <span>Tap once to let family &amp; neighbors know you are safe</span>
+        </button>
+        <button id="btn-need-help" class="btn-big-help" type="button">
+          ! I Need Help
+          <span>Medical issue, medicine, water, or urgent assistance</span>
+        </button>
+      </div>
+
+      <!-- 2-Step Accidental-Tap Guard so shaky hands never trigger a false alarm -->
+      <div id="help-confirm-panel" class="confirm-box hidden">
+        <strong>Please confirm what kind of help you need (prevents accidental taps):</strong>
+        <div class="confirm-actions">
+          <button id="btn-confirm-medical" class="btn-danger-confirm" type="button">
+            Send Urgent Medical Help Alert
+          </button>
+          <button id="btn-confirm-supplies" type="button">
+            Need Medicine, Water, or Check-In
+          </button>
+          <button id="btn-cancel-help" type="button">
+            Cancel (Pressed by Mistake)
+          </button>
         </div>
-        <div id="phone-verify-status" style="font-size:0.77rem;margin-top:7px;color:var(--muted);"></div>
-      </section>
+      </div>
+    </section>
 
-      <section class="card">
-        <h2>
-          <span>Mesh Peers &amp; Trust Tiers</span>
-          <span id="peer-count-badge" style="font-family:var(--mono);font-size:0.74rem;">0 peers</span>
-        </h2>
-        <div class="contact-list" id="contact-list"></div>
-      </section>
+    <!-- STEP 2: Unified Family & Neighbor Contacts + Simple Chat -->
+    <div class="two-col">
+      <div>
+        <section class="card">
+          <div class="section-title">2. Choose Who to Message</div>
+          <div id="contact-list" class="contact-list"></div>
+        </section>
 
-      <section class="card">
-        <h2>Signed NWS / USGS Hazard Bulletins</h2>
-        <div id="bulletin-list"></div>
-      </section>
+        <section class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+            <div class="section-title" style="margin-bottom:0;">Official Local Updates</div>
+            <button id="btn-read-bulletins" class="btn-utility" type="button">🔊 Read Aloud</button>
+          </div>
+          <div id="bulletin-list"></div>
+        </section>
+      </div>
+
+      <div>
+        <section class="card">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+            <div class="section-title" id="active-chat-title" style="margin-bottom:0;">Messages with Sarah (Daughter)</div>
+            <button id="btn-read-last" class="btn-utility" type="button">🔊 Read Last Message</button>
+          </div>
+
+          <div id="active-trust-banner" class="plain-banner-ok">
+            ✓ Verified Family Member — Your messages are private and automatic.
+          </div>
+
+          <div class="messages-box" id="messages-box"></div>
+
+          <div style="font-size:0.86rem;font-weight:700;color:var(--muted);margin-bottom:6px;">
+            Tap a quick message (no typing needed):
+          </div>
+          <div class="quick-chips">
+            <button class="chip-btn" data-quick="I am safe at home." type="button">"I am safe at home."</button>
+            <button class="chip-btn" data-quick="Are you okay?" type="button">"Are you okay?"</button>
+            <button class="chip-btn" data-quick="Power is out here, staying put." type="button">"Power is out, staying put."</button>
+            <button class="chip-btn" data-quick="Please come check on me when safe." type="button">"Come check on me when safe."</button>
+          </div>
+
+          <form id="chat-form" style="display:flex;flex-wrap:wrap;gap:10px;">
+            <input id="chat-input" type="text" maxlength="120" style="flex:1;min-width:210px;"
+              placeholder="Or type a message here..." autocomplete="off" />
+            <button id="btn-voice-note" type="button" title="Send short voice message">🎤 Voice Note</button>
+            <button class="btn-send" id="btn-send-dm" type="submit">Send Message</button>
+          </form>
+        </section>
+      </div>
     </div>
 
-    <div>
-      <section class="card">
-        <h2>
-          <span id="active-chat-title">End-to-End Encrypted Mesh Channel</span>
-          <span id="active-qos-label" style="font-family:var(--mono);font-size:0.73rem;">Dual-X25519 + ChaCha20-Poly1305</span>
-        </h2>
-        <div id="active-trust-banner" class="trust-verified-bar">
-          Select a verified family contact or neighborhood peer to exchange client-side WASM E2EE messages.
+    <!-- Tucked-Away Advanced / Operator Diagnostics Panel (Hidden by Default for Seniors) -->
+    <section id="operator-drawer" class="card operator-panel hidden">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;">
+        <div class="section-title" style="margin-bottom:0;">Advanced Radio Operator &amp; Cryptographic Diagnostics</div>
+        <div style="font-family:var(--mono);font-size:0.82rem;" id="op-telemetry-summary">
+          WASM Dual-X25519: LOADING • RF Util: 7% • Repeater: 3.34V LiFePO4
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin-bottom:14px;">
+        <div>
+          <strong style="font-size:0.86rem;">Caregiver Offline Phone Certificate Verifier:</strong>
+          <div style="display:flex;gap:8px;margin-top:6px;">
+            <input id="phone-search-input" type="text" value="(503) 555-0142" style="min-height:42px;padding:6px 10px;font-size:0.88rem;" />
+            <button id="btn-verify-phone" class="btn-utility" type="button">Verify Cert</button>
+          </div>
+          <div id="phone-verify-status" style="font-size:0.8rem;margin-top:5px;color:var(--muted);"></div>
         </div>
 
-        <div class="messages-box" id="messages-box"></div>
-
-        <form id="chat-form" class="row">
-          <input id="chat-input" type="text" maxlength="120" placeholder="Type E2EE message (sealed in WASM before leaving browser, <=120B single LoRa hop)..." autocomplete="off" />
-          <button class="btn-primary" id="btn-send-dm" type="submit">Seal &amp; Send</button>
-        </form>
-      </section>
-
-      <section class="card">
-        <h2>
-          <span>Starlink 2-Way Off-Mesh Family SMS Check-In Relay</span>
-          <span style="font-family:var(--mono);font-size:0.72rem;color:#93ddfd;">QUOTA: <span id="sms-quota-left">3</span>/3 HR</span>
-        </h2>
-        <div class="row">
-          <input id="sms-dest-phone" type="text" style="max-width:185px;" placeholder="+15035550199" value="+15035550199" />
-          <input id="sms-body-input" type="text" maxlength="130" placeholder="Short family check-in via surviving Starlink gateway..." />
-          <button id="btn-send-sms" type="button">Relay SMS</button>
+        <div>
+          <strong style="font-size:0.86rem;">6-Word Emergency Key Backup (Caregiver):</strong>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px;">
+            <code id="quick-seed-display" style="font-family:var(--mono);font-size:0.82rem;padding:6px 10px;background:var(--card);border:1px solid var(--border);border-radius:6px;">loading...</code>
+            <button id="btn-copy-seed" class="btn-utility" type="button">Copy</button>
+            <button id="btn-restore-seed" class="btn-utility" type="button">Restore</button>
+          </div>
         </div>
-        <div id="sms-relay-status" style="font-size:0.77rem;color:var(--muted);margin-top:6px;"></div>
-      </section>
+      </div>
 
-      <section class="card">
-        <h2>Live 915 MHz Wire Frame &amp; Airtime Inspector (44B Header + AEAD)</h2>
-        <div class="wire-log" id="wire-log"></div>
-      </section>
-    </div>
+      <div style="font-size:0.82rem;font-weight:700;margin-bottom:6px;">Live 915 MHz 44-Byte Wire Frame &amp; AEAD Hex Inspector:</div>
+      <div class="wire-log" id="wire-log"></div>
+    </section>
   </main>
 
-  <footer style="max-width:1180px;margin:4px auto 0;padding:0 16px;font-size:0.74rem;color:var(--muted);text-align:center;">
-    CellFall™ is a trademark of Yetti-Bear. Zero-grid off-grid emergency communication portal.
+  <footer style="max-width:1120px;margin:8px auto 0;padding:0 16px;font-size:0.8rem;color:var(--muted);text-align:center;">
+    CellFall™ is a trademark of Yetti-Bear • Emergency Family &amp; Neighborhood Radio Network
   </footer>
 
   <script src="/app.js"></script>
