@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CellFall // Off-Grid 915 MHz Emergency Mesh Portal</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" id="ws-dot"></span>
+      <div>
+        <h1>CELLFALL // 915 MHz EMERGENCY MESH</h1>
+        <div class="brand-sub" id="local-dest-label">Initializing WASM Dual-X25519 Engine...</div>
+      </div>
+    </div>
+    <div class="telemetry-pills">
+      <span class="pill ok" id="pill-wasm">WASM E2EE: LOADING</span>
+      <span class="pill ok" id="pill-rf">RF UTIL: 6% (P0-P3 OPEN)</span>
+      <span class="pill" id="pill-solar">NODE: LiFePO4 3.34V (+1.4W SOLAR)</span>
+      <span class="pill ok" id="pill-starlink">STARLINK WORMHOLE: ONLINE</span>
+    </div>
+  </header>
+
+  <section class="cna-banner" id="cna-banner">
+    <div>
+      <strong id="cna-title">Zero-Install Captive Portal Identity Guard (6-Word Offline Seed)</strong>
+      <p>Save these 6 words to keep your cryptographic identity if iOS/Android closes this captive Wi-Fi sheet:</p>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <code class="seed-box" id="quick-seed-display">loading-seed-words...</code>
+      <button id="btn-copy-seed" type="button">Copy 6-Word Seed</button>
+      <button id="btn-restore-seed" type="button">Restore Seed</button>
+    </div>
+  </section>
+
+  <main class="container">
+    <div>
+      <section class="card">
+        <h2>
+          <span>1-Tap P0 Life-Safety Triage</span>
+          <span style="font-family:var(--mono);font-size:0.72rem;color:#6df0b5;">QoS P0 (35% CAP)</span>
+        </h2>
+        <div class="triage-grid">
+          <button class="btn-safe" data-triage="0" type="button">I AM SAFE</button>
+          <button class="btn-med" data-triage="1" type="button">NEED MEDICAL</button>
+          <button class="btn-haz" data-triage="2" type="button">ROAD / HAZARD</button>
+          <button class="btn-shelt" data-triage="3" type="button">SHELTER OPEN</button>
+        </div>
+        <input id="triage-note" type="text" maxlength="90" placeholder="Optional location/triage note (<=90B)..." />
+      </section>
+
+      <section class="card">
+        <h2>Offline Phone Certificate Lookup</h2>
+        <p style="font-size:0.78rem;color:var(--muted);margin-bottom:8px;">
+          Verify a family member's pre-outage phone attestation cert 100% offline in WASM:
+        </p>
+        <div class="row">
+          <input id="phone-search-input" type="text" placeholder="e.g. (503) 555-0142" value="(503) 555-0142" />
+          <button class="btn-primary" id="btn-verify-phone" type="button">Verify</button>
+        </div>
+        <div id="phone-verify-status" style="font-size:0.77rem;margin-top:7px;color:var(--muted);"></div>
+      </section>
+
+      <section class="card">
+        <h2>
+          <span>Mesh Peers &amp; Trust Tiers</span>
+          <span id="peer-count-badge" style="font-family:var(--mono);font-size:0.74rem;">0 peers</span>
+        </h2>
+        <div class="contact-list" id="contact-list"></div>
+      </section>
+
+      <section class="card">
+        <h2>Signed NWS / USGS Hazard Bulletins</h2>
+        <div id="bulletin-list"></div>
+      </section>
+    </div>
+
+    <div>
+      <section class="card">
+        <h2>
+          <span id="active-chat-title">End-to-End Encrypted Mesh Channel</span>
+          <span id="active-qos-label" style="font-family:var(--mono);font-size:0.73rem;">Dual-X25519 + ChaCha20-Poly1305</span>
+        </h2>
+        <div id="active-trust-banner" class="trust-verified-bar">
+          Select a verified family contact or neighborhood peer to exchange client-side WASM E2EE messages.
+        </div>
+
+        <div class="messages-box" id="messages-box"></div>
+
+        <form id="chat-form" class="row">
+          <input id="chat-input" type="text" maxlength="120" placeholder="Type E2EE message (sealed in WASM before leaving browser, <=120B single LoRa hop)..." autocomplete="off" />
+          <button class="btn-primary" id="btn-send-dm" type="submit">Seal &amp; Send</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <h2>
+          <span>Starlink 2-Way Off-Mesh Family SMS Check-In Relay</span>
+          <span style="font-family:var(--mono);font-size:0.72rem;color:#93ddfd;">QUOTA: <span id="sms-quota-left">3</span>/3 HR</span>
+        </h2>
+        <div class="row">
+          <input id="sms-dest-phone" type="text" style="max-width:185px;" placeholder="+15035550199" value="+15035550199" />
+          <input id="sms-body-input" type="text" maxlength="130" placeholder="Short family check-in via surviving Starlink gateway..." />
+          <button id="btn-send-sms" type="button">Relay SMS</button>
+        </div>
+        <div id="sms-relay-status" style="font-size:0.77rem;color:var(--muted);margin-top:6px;"></div>
+      </section>
+
+      <section class="card">
+        <h2>Live 915 MHz Wire Frame &amp; Airtime Inspector (44B Header + AEAD)</h2>
+        <div class="wire-log" id="wire-log"></div>
+      </section>
+    </div>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

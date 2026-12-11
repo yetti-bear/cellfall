@@ -1,0 +1,12 @@
+[package]
+name = "node-nrf52-solar"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Ultra-low-power nRF52840 + SX1262 (RAK4631 / XIAO) standalone solar repeater and flash DTN mailbox firmware"
+
+[dependencies]
+mesh-core = { path = "../../crates/mesh-core", default-features = false }
+hal-sx1262 = { path = "../hal-sx1262" }
+embedded-hal = "1.0"
+embedded-hal-async = "1.0"

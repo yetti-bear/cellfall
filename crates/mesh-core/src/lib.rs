@@ -1,0 +1,50 @@
+#![cfg_attr(not(feature = "std"), no_std)]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod airtime;
+pub mod crypto;
+pub mod dtn;
+pub mod router;
+pub mod wire;
+
+/// Transport link tier determining MTU, fragmentation ceiling, and QoS admission rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TransportClass {
+    /// 915 MHz SX1262 LoRa (220B frame MTU, max 4 fragments = 704B app payload, strict airtime caps).
+    SubGhzNarrow,
+    /// Smartphone BLE GATT / L2CAP personal mesh (512B frame MTU, pedestrian DTN store-and-forward).
+    LocalPersonal,
+    /// Local Wi-Fi P2P, Captive-Portal AP, or 802.11ah Wi-Fi HaLow (1400B MTU, voice/photo/map sync).
+    HighBandwidthMesh,
+    /// Starlink / WAN QUIC or WebSocket wormhole linking isolated disaster mesh islands.
+    BackhaulWormhole,
+}
+
+impl TransportClass {
+    /// Maximum single wire frame size in bytes (including 44-byte `FrameHeader`).
+    pub const fn mtu(self) -> usize {
+        match self {
+            Self::SubGhzNarrow => wire::LORA_MAX_FRAME_LEN,
+            Self::LocalPersonal => 512,
+            Self::HighBandwidthMesh => wire::HIGH_BW_MAX_FRAME_LEN,
+            Self::BackhaulWormhole => wire::HIGH_BW_MAX_FRAME_LEN,
+        }
+    }
+
+    /// Base routing cost penalty per hop (lower = preferred when multiple paths exist).
+    pub const fn base_hop_cost(self) -> u32 {
+        match self {
+            Self::HighBandwidthMesh => 25,
+            Self::LocalPersonal => 60,
+            Self::SubGhzNarrow => 100,
+            Self::BackhaulWormhole => 1200,
+        }
+    }
+
+    /// Whether bulk `P3Bulk` attachments larger than 4 LoRa fragments may traverse this link.
+    pub const fn allows_unrestricted_bulk(self) -> bool {
+        matches!(self, Self::LocalPersonal | Self::HighBandwidthMesh)
+    }
+}

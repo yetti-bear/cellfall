@@ -1,0 +1,12 @@
+[package]
+name = "mesh-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "1,000-node discrete-event sub-GHz LoRa, BLE, and Starlink disaster outage simulator"
+
+[dependencies]
+mesh-core = { path = "../mesh-core" }
+rand = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }

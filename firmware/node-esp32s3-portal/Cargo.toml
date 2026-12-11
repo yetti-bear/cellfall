@@ -1,0 +1,12 @@
+[package]
+name = "node-esp32s3-portal"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "ESP32-S3 + SX1262 (Heltec V3 / T-Beam Supreme) BLE + button-woken Wi-Fi Captive-Portal relay firmware"
+
+[dependencies]
+mesh-core = { path = "../../crates/mesh-core", default-features = false }
+hal-sx1262 = { path = "../hal-sx1262" }
+embedded-hal = "1.0"
+embedded-hal-async = "1.0"

@@ -1,0 +1,12 @@
+[package]
+name = "mesh-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Compact WebAssembly C-ABI bindings of mesh-core for <200KB HTTP Captive-Portal Web App"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mesh-core = { path = "../mesh-core", default-features = false }

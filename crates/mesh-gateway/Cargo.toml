@@ -1,0 +1,16 @@
+[package]
+name = "mesh-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Linux/Docker Starlink wormhole, rate-limited SMS relay, NWS/USGS feed signer, and Captive Portal host"
+
+[dependencies]
+mesh-core = { path = "../mesh-core" }
+tokio = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+rand = { workspace = true }
+axum = { version = "0.7", features = ["ws"] }
+tokio-tungstenite = "0.24"
+futures-util = "0.3"

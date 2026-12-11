@@ -1,0 +1,11 @@
+[package]
+name = "hal-sx1262"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Async embedded-hal no_std Semtech SX1262 LoRa driver with CAD CSMA and US915 Part 15 channel plan"
+
+[dependencies]
+mesh-core = { path = "../../crates/mesh-core", default-features = false }
+embedded-hal = "1.0"
+embedded-hal-async = "1.0"

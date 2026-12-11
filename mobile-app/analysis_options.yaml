@@ -1,0 +1,8 @@
+include: package:flutter_lints/flutter.yaml
+
+analyzer:
+  errors:
+    # Keep cross-SDK compatibility across Flutter 3.24-3.46 stable and 3.47.0-0.0.pre SDKs
+    deprecated_member_use: ignore
+  exclude:
+    - build/**
