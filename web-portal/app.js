@@ -253,6 +253,20 @@
     renderMessages();
   }
 
+  function renderDeliverySteps(step) {
+    if (!step) return "";
+    const s1 = step >= 1 ? "done" : "";
+    const s2 = step >= 2 ? "done" : "";
+    const s3 = step >= 3 ? "done" : "";
+    return `
+      <div class="delivery-steps" aria-label="Off-grid delivery progress">
+        <span class="step-pill ${s1}">${step >= 1 ? "✓ " : ""}1. Saved on Home Box</span>
+        <span class="step-pill ${s2}">${step >= 2 ? "✓ " : ""}2. At Neighborhood Radio</span>
+        <span class="step-pill ${s3}">${step >= 3 ? "✓ " : ""}3. Delivered to Phone</span>
+      </div>
+    `;
+  }
+
   function renderMessages() {
     const box = document.getElementById("messages-box");
     box.innerHTML = "";
@@ -269,9 +283,14 @@
       const cls = m.isSosAlert ? "sos-alert" : m.isSos ? "sos" : m.direction === "out" ? "out" : "in";
       div.className = `msg ${cls}`;
       div.innerHTML = `
-        <div>${escapeHtml(m.text)}</div>
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
+          <div>${escapeHtml(m.text)}</div>
+          <button type="button" class="btn-msg-speak" aria-label="Read message aloud">🔊 Read</button>
+        </div>
+        ${m.direction === "out" && !m.isBroadcast ? renderDeliverySteps(m.deliveryStep || 2) : ""}
         <div class="msg-status">${escapeHtml(m.plainStatus)}</div>
       `;
+      div.querySelector(".btn-msg-speak").addEventListener("click", () => speakAloud(m.text));
       box.appendChild(div);
     });
     box.scrollTop = box.scrollHeight;
@@ -303,6 +322,7 @@
         direction: "out",
         isBroadcast: false,
         isSos: false,
+        deliveryStep: 1,
         text,
         plainStatus: "✓ Step 1: Sending to neighborhood satellite link...",
       });
@@ -368,6 +388,7 @@
       direction: "out",
       isBroadcast: false,
       isSos: false,
+      deliveryStep: 2,
       text,
       plainStatus: `✓ Saved on your neighborhood radio — passing toward ${peer.alias}...`,
     };
@@ -457,6 +478,7 @@
       // Upgrade latest outgoing message status to Delivered!
       for (let i = state.messages.length - 1; i >= 0; i--) {
         if (state.messages[i].peerHex === msg.senderDestHex && state.messages[i].direction === "out") {
+          state.messages[i].deliveryStep = 3;
           state.messages[i].plainStatus = `✓✓ Delivered to ${msg.senderAlias}'s phone`;
           break;
         }
@@ -503,6 +525,13 @@
       } else if (data.type === "rx_wire_frame") {
         decryptIncomingFrame(data);
       } else if (data.type === "delivery_ack") {
+        for (let i = state.messages.length - 1; i >= 0; i--) {
+          if (state.messages[i].peerHex === data.recipientHex && state.messages[i].direction === "out") {
+            state.messages[i].deliveryStep = 3;
+            break;
+          }
+        }
+        renderMessages();
         logWire(`RX DELIVERY_ACK across ${data.hops} hops (ToA ${data.toaMs} ms)`);
       } else if (data.type === "sms_relay_result") {
         state.smsQuotaRemaining = data.quotaRemaining;
@@ -510,6 +539,7 @@
         selectPeer(OUT_OF_TOWN_SON.destHex);
         for (let i = state.messages.length - 1; i >= 0; i--) {
           if (state.messages[i].peerHex === OUT_OF_TOWN_SON.destHex && state.messages[i].direction === "out") {
+            state.messages[i].deliveryStep = data.accepted ? 3 : 1;
             state.messages[i].plainStatus = `✓✓ ${data.message}`;
             break;
           }
