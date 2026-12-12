@@ -1,0 +1,54 @@
+app_id: cellfall
+display_name: "CellFall™"
+short_description: "Offline-first hybrid BLE, Wi-Fi P2P & 915 MHz LoRa emergency mesh."
+stack: rust_flutter
+app_root: mobile-app
+mission_type: humanitarian
+repository: yetti-bear/cellfall
+privacy_policy_url: null
+support_url: "https://github.com/yetti-bear/cellfall/issues"
+
+stores:
+  google_play:
+    enabled: true
+    package_name: com.yettibear.cellfall
+    build_format: aab
+    beta_track: closed
+    production_rollout_fraction: 0.25
+    personal_account_12_tester_gate: true
+  apple_app_store:
+    enabled: false
+    bundle_id: com.yettibear.cellfall
+    sku: cellfall-ios
+    uses_non_exempt_encryption: true
+  microsoft_store:
+    enabled: false
+    product_id: null
+    package_type: msix
+    winget_id: null
+    inno_setup_script: null
+
+ip:
+  trademark:
+    mark_text: "CellFall™"
+    mark_upper: "CELLFALL™"
+    symbol_policy: common_law_tm
+    nice_classes: [9, 38, 42]
+    first_use_anywhere_date: null
+    first_use_commerce_date: null
+    filing_basis: 1b_intent_to_use
+    sms_ascii_exception: true
+    custom_check_script: scripts/check_trademark.sh
+    uspto_serial_number: null
+  patent_guard:
+    enabled: true
+    pre_public_release_block: true
+    default_humanitarian_mode: triage
+    filing_status: unfiled
+    ppa_filing_date: null
+    uspto_application_number: null
+    defensive_pub_doi: null
+    spec_docs:
+      - docs/PROTOCOL_SPEC.md
+      - docs/HARDWARE_BOM_AND_SOLAR.md
+      - README.md
