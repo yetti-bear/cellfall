@@ -39,6 +39,7 @@ struct SimulatedMeshPeer {
 
 struct GatewayState {
     portal_dir: PathBuf,
+    default_senior_mode: bool,
     trust_root: IdentityKeypair,
     gateway_key: IdentityKeypair,
     peers: Vec<SimulatedMeshPeer>,
@@ -71,16 +72,16 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
 }
 
 impl GatewayState {
-    fn new(portal_dir: PathBuf) -> Self {
+    fn new(portal_dir: PathBuf, default_senior_mode: bool) -> Self {
         let trust_root = IdentityKeypair::from_seed([0xA5; 32]);
         let gateway_key = IdentityKeypair::from_seed([0x5A; 32]);
 
-        let sarah_id = IdentityKeypair::from_seed([0x11; 32]);
-        let sarah_cert = PhoneAttestationCert::issue(
+        let maya_id = IdentityKeypair::from_seed([0x11; 32]);
+        let maya_cert = PhoneAttestationCert::issue(
             &trust_root,
             "(503) 555-0142",
-            sarah_id.ed25519_public_bytes(),
-            sarah_id.x25519_public_bytes(),
+            maya_id.ed25519_public_bytes(),
+            maya_id.x25519_public_bytes(),
             100,
             600,
         )
@@ -91,13 +92,13 @@ impl GatewayState {
 
         let peers = vec![
             SimulatedMeshPeer {
-                alias: "Sarah (Daughter)".into(),
-                identity: sarah_id,
+                alias: "Maya Lin (Family — Verified)".into(),
+                identity: maya_id,
                 hops: 3,
                 snr_db: 4,
                 trust_tier: "VerifiedAttested",
                 phone_hint: Some("(503) 555-0142"),
-                cert_hex: Some(to_hex(&sarah_cert.encode())),
+                cert_hex: Some(to_hex(&maya_cert.encode())),
             },
             SimulatedMeshPeer {
                 alias: "Lincoln High Emergency Shelter".into(),
@@ -137,6 +138,7 @@ impl GatewayState {
 
         Self {
             portal_dir,
+            default_senior_mode,
             trust_root,
             gateway_key,
             peers,
@@ -152,6 +154,7 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut port: u16 = 8080;
     let mut portal_dir = PathBuf::from("web-portal/dist");
+    let mut default_senior_mode = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -164,12 +167,15 @@ async fn main() {
                 portal_dir = PathBuf::from(&args[i + 1]);
                 i += 1;
             }
+            "--default-senior-mode" => {
+                default_senior_mode = true;
+            }
             _ => {}
         }
         i += 1;
     }
 
-    let shared = Arc::new(Mutex::new(GatewayState::new(portal_dir)));
+    let shared = Arc::new(Mutex::new(GatewayState::new(portal_dir, default_senior_mode)));
 
     let app = Router::new()
         .route("/", get(serve_index))
@@ -304,6 +310,7 @@ async fn handle_ws(socket: WebSocket, st: Arc<Mutex<GatewayState>>) {
                         .collect();
                     json!({
                         "type": "mesh_state",
+                        "defaultSeniorMode": lock.default_senior_mode,
                         "trustRootEd25519Hex": to_hex(&lock.trust_root.ed25519_public_bytes()),
                         "channelUtilPct": 7,
                         "batteryVolts": "3.34",
@@ -410,6 +417,7 @@ async fn handle_ws(socket: WebSocket, st: Arc<Mutex<GatewayState>>) {
                 if let Some((hops, toa_ms, alias, peer_dest, peer_x, reply_hex)) = reply_opt {
                     let ack = json!({
                         "type": "delivery_ack",
+                        "recipientHex": peer_dest,
                         "hops": hops,
                         "toaMs": toa_ms,
                     });

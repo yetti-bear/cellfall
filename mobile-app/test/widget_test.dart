@@ -30,37 +30,65 @@ void main() {
     bob.dispose();
   });
 
-  testWidgets('Senior-First Simple Family View, 2-step SOS guard, and E2EE messaging',
+  testWidgets(
+      'General-Public Citizen UI boots by default with 4-way triage and E2EE messaging',
       (WidgetTester tester) async {
     await tester.pumpWidget(const CellFallApp());
 
-    expect(find.text('CELLFALL™ // FAMILY RADIO'), findsOneWidget);
-    expect(find.text('Sarah (Daughter)'), findsOneWidget);
-    expect(find.text('David (Son — Out of Town)'), findsOneWidget);
+    // Default launch is General-Public Citizen Mode (not Senior Mode)
+    expect(find.text('CELLFALL™ // EMERGENCY MESH'), findsOneWidget);
+    expect(find.byKey(const Key('btn-pub-safe')), findsOneWidget);
+    expect(find.byKey(const Key('btn-pub-medical')), findsOneWidget);
+    expect(find.byKey(const Key('btn-pub-hazard')), findsOneWidget);
+    expect(find.byKey(const Key('btn-pub-shelter')), findsOneWidget);
+    expect(find.text('Maya Lin (Family — Verified)'), findsOneWidget);
 
-    // 1-tap "I'm Okay" sends reassuring plain-English confirmation
-    await tester.tap(find.byKey(const Key('btn-im-okay')));
+    await tester.tap(find.byKey(const Key('btn-pub-safe')));
     await tester.pump();
-    expect(find.textContaining('I am OKAY and safe at home.'), findsOneWidget);
+    expect(find.textContaining('SAFE at current location'),
+        findsAtLeastNWidgets(1));
 
-    // "I Need Help" opens 2-step accidental-tap confirmation before sending urgent medical alert
+    await tester.drag(
+        find.byKey(const Key('main-scroll-view')), const Offset(0, -320));
+    await tester.pump();
+    await tester.enterText(
+        find.byKey(const Key('dm-input')), 'Checking in from Hawthorne');
+    await tester.tap(find.byKey(const Key('dm-send-btn')));
+    await tester.pump();
+    expect(find.textContaining('Checking in from Hawthorne'),
+        findsAtLeastNWidgets(1));
+  });
+
+  testWidgets(
+      'Enabling Senior-First Mode in Settings activates simplified 2-button layout and 2-step SOS guard',
+      (WidgetTester tester) async {
+    await tester.pumpWidget(const CellFallApp());
+
+    // Open Settings via AppBar gear icon and enable Senior-First Mode
+    await tester.tap(find.byKey(const Key('btn-appbar-settings')));
+    await tester.pump();
+    expect(find.text('Senior-First Mode'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('switch-senior-mode')));
+    await tester.pump();
+    expect(find.text('CELLFALL™ // FAMILY RADIO'), findsOneWidget);
+    expect(find.text('Senior Mode ON'), findsOneWidget);
+
+    // Return to Messages & SOS tab and verify simplified 2-button layout + 2-step accidental-tap guard
+    await tester.tap(find.text('Messages & SOS'));
+    await tester.pump();
+
+    expect(find.byKey(const Key('btn-im-okay')), findsOneWidget);
+    expect(find.byKey(const Key('btn-need-help')), findsOneWidget);
+    expect(find.byKey(const Key('btn-pub-hazard')), findsNothing);
+
     await tester.tap(find.byKey(const Key('btn-need-help')));
     await tester.pump();
     expect(find.textContaining('prevents accidental taps'), findsOneWidget);
+
     await tester.tap(find.byKey(const Key('btn-confirm-medical')));
     await tester.pump();
-    expect(find.textContaining('URGENT MEDICAL HELP NEEDED'), findsOneWidget);
-
-    // Scroll down to message box and send direct message to verified daughter
-    await tester.drag(
-        find.byKey(const Key('family-scroll-view')), const Offset(0, -320));
-    await tester.pump();
-    await tester.enterText(
-        find.byKey(const Key('dm-input')), 'Safe at home with kitchen radio');
-    await tester.tap(find.byKey(const Key('dm-send-btn')));
-    await tester.pump();
-    expect(
-        find.textContaining('Safe at home with kitchen radio'),
+    expect(find.textContaining('URGENT MEDICAL HELP NEEDED'),
         findsAtLeastNWidgets(1));
   });
 }

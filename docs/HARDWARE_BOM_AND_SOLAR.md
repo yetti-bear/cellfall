@@ -24,24 +24,24 @@ Designed for rooftops, chimneys, apartment balconies, and tall conifers. Uses `n
 
 ---
 
-## 2. Role B — \$28 "Kitchen Counter Box" & Pocket Captive-Portal Relay (Senior-Friendly)
+## 2. Role B — \$28 Pocket & Home Captive-Portal Relay (`ESP32-S3 + SX1262`)
 
-Broadcasts the plain-English **`Emergency-Text-Network`** Wi-Fi Captive Portal (`http://192.168.4.1`) serving the `< 200 KB` WASM Web App in **Simple / Family View** so older parents or unprepared neighbors can check in with zero technical jargon.
+Broadcasts the plain-English **`Emergency-Text-Network`** Wi-Fi Captive Portal (`http://192.168.4.1`) serving the `< 200 KB` WASM Web App in the **General-Public Citizen UI** by default (with an optional **`Senior-First Mode`** toggle in `⚙ Settings` or NVS pre-config for older relatives).
 
 | Component | Recommended COTS Part | Est. Cost | Notes |
 | :--- | :--- | :--- | :--- |
 | MCU + Wi-Fi + BLE + LoRa | **Heltec WiFi LoRa 32 (V3)** *(or LilyGO T-Beam Supreme / Seeed XIAO ESP32S3 + Wio-SX1262)* | \$19 | `ESP32-S3` (8 MB Flash) + `SX1262` + high-contrast OLED + physical `USER` button |
-| Battery + Case | **3000mAh Protected 18650 Cell + High-Visibility Desktop Case** | \$6 | Leave plugged into kitchen wall outlet; automatically fails over to 18650 battery during blackouts |
+| Battery + Case | **3000mAh Protected 18650 Cell + Pocket / Desktop Case** | \$6 | Carry in a backpack/car kit or leave plugged into a home wall outlet for automatic blackout failover |
 | Antenna | **915 MHz Half-Wave Whip (SMA)** | \$3 | Always attach antenna before powering USB-C! |
 | **Total** | | **~\$28** | |
 
-### Caregiver Pre-Setup & Zero-Phone Hardware Check-In (`node-esp32s3-portal`)
-1. **No-Phone Physical `"I'M OKAY"` Button**: Holding the large physical button on the box for **2 seconds** broadcasts `[Home Box Button] <Name> is OKAY at home` (`QoS P0`) directly over 915 MHz LoRa and displays **`SENT: I AM OKAY! / Family notified via neighborhood radio`** on the built-in OLED—working even if an older resident's smartphone battery is dead or misplaced.
-2. **Camera-Scan Wi-Fi Sticker (Zero Settings Menu Navigation)**: Print a large QR sticker on top of the box encoding `WIFI:T:nopass;S:Emergency-Text-Network;H:false;;` labeled:
-   > **"CELL TOWERS DOWN? 1. Hold Button 2 Seconds to Tell Family 'I'm Okay' — OR — 2. Point Phone Camera at QR Code to Text Family."**
-3. **Automatic Battery-Conservation Policy**:
-   - **Wall-Outlet / USB Powered (`VBUS >= 4.6V`)**: Wi-Fi portal stays active **24/7** and pre-loads verified family contacts.
-   - **Blackout Internal Battery**: Idles in low-power LoRa + BLE repeater mode (`~14 mA`); a quick tap on the box button wakes the `Emergency-Text-Network` Wi-Fi portal for **15 minutes** (auto-extending while any family member or neighbor browser is connected).
+### Hardware UX, Battery Policy & Optional Senior Home-Box Setup (`node-esp32s3-portal`)
+1. **Universal 2-Second Physical `"I'M OKAY"` Button**: Holding the physical button on the case for **2 seconds** broadcasts `[Relay Button] <Owner> is OKAY` (`QoS P0`) directly over 915 MHz LoRa and displays **`SENT: I AM OKAY!`** on the built-in OLED—ideal when phone batteries die, touchscreens are wet, or an older relative doesn't have their phone handy.
+2. **Camera-Scan Wi-Fi QR Sticker**: Apply a top-case QR sticker encoding `WIFI:T:nopass;S:Emergency-Text-Network;H:false;;` so any unprepared bystander, neighbor, or family member can join the local mesh portal by pointing their smartphone camera at the box.
+3. **Optional Caregiver `Senior-First Mode` Pre-Setup**: While public/household nodes boot into the standard General-Public UI (`default_senior_mode = false`), anyone can enable **`Senior-First Mode`** in **`⚙ Settings`** (or set `default_senior_mode = true` in NVS when gifting a dedicated home relay box to an older relative).
+4. **Automatic Battery-Conservation Policy**:
+   - **Wall-Outlet / USB Powered (`VBUS >= 4.6V`)**: Wi-Fi portal stays active **24/7**.
+   - **Portable / Blackout Internal Battery**: Idles in low-power LoRa + BLE repeater mode (`~14 mA`); a quick tap on the button wakes the `Emergency-Text-Network` Wi-Fi portal for **15 minutes** (auto-extending while any browser is connected).
 
 ---
 

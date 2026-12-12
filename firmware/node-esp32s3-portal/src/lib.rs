@@ -48,22 +48,26 @@ pub struct OledScreenLines {
 }
 
 /// Power-aware state machine, physical "I'M OKAY" hardware button handler, & 2 MB DTN router
-/// for the "Kitchen Counter Box" (`Heltec WiFi LoRa 32 V3` / `LilyGO T-Beam Supreme`).
+/// for the Pocket & Home Captive-Portal Relay (`Heltec WiFi LoRa 32 V3` / `LilyGO T-Beam Supreme`).
 pub struct Esp32PortalController {
     pub router: MeshRouter,
     pub region: RfRegion,
     pub wifi_state: PortalWifiState,
-    pub household_label: String,
+    pub node_owner_label: String,
+    /// Defaults to `false` (General-Public Citizen UI). Can be persisted as `true` in NVS when
+    /// deploying a dedicated home relay box for an older relative so captive browsers auto-enable
+    /// Senior-First Mode without opening Settings.
+    pub default_senior_mode: bool,
     pub last_okay_sent_ms: Option<u64>,
 }
 
 impl Esp32PortalController {
-    pub fn new(hw_efuse_seed: [u8; 32], household_label: &str, region: RfRegion) -> Self {
+    pub fn new(hw_efuse_seed: [u8; 32], node_owner_label: &str, region: RfRegion) -> Self {
         let id = IdentityKeypair::from_seed(hw_efuse_seed);
         let caps = AnnouncePayload::CAP_REPEATER
             | AnnouncePayload::CAP_DTN_MAILBOX
             | AnnouncePayload::CAP_CAPTIVE_PORTAL;
-        let mut router = MeshRouter::new(id, household_label, caps, 2 * 1024 * 1024, 1024);
+        let mut router = MeshRouter::new(id, node_owner_label, caps, 2 * 1024 * 1024, 1024);
         router.add_interface(IFACE_LORA_SUBGHZ, TransportClass::SubGhzNarrow);
         router.add_interface(IFACE_BLE_GATT, TransportClass::LocalPersonal);
         router.add_interface(IFACE_WIFI_PORTAL, TransportClass::HighBandwidthMesh);
@@ -72,9 +76,14 @@ impl Esp32PortalController {
             router,
             region,
             wifi_state: PortalWifiState::SleepingPowerSave,
-            household_label: String::from(household_label),
+            node_owner_label: String::from(node_owner_label),
+            default_senior_mode: false,
             last_okay_sent_ms: None,
         }
+    }
+
+    pub fn set_default_senior_mode(&mut self, enabled: bool) {
+        self.default_senior_mode = enabled;
     }
 
     /// Evaluates VBUS voltage, short physical wake tap, and active client count to control ESP32-S3 Wi-Fi AP power.
@@ -118,10 +127,10 @@ impl Esp32PortalController {
         self.wifi_state
     }
 
-    /// Handles a physical button press of duration `held_ms` on the Kitchen Counter Box:
+    /// Handles a physical button press of duration `held_ms` on the Pocket / Home Relay:
     /// - Short tap (`< 2s`): wakes Wi-Fi `"Emergency-Text-Network"` portal for 15 minutes.
     /// - 2-second hold (`>= 2s`): broadcasts a `P0Sos` `"I AM OKAY"` check-in across 915 MHz LoRa
-    ///   with zero smartphone needed!
+    ///   with zero smartphone needed (ideal for wet gloves, dark blackouts, or dead phone batteries).
     pub fn handle_physical_button(
         &mut self,
         held_ms: u64,
@@ -136,7 +145,7 @@ impl Esp32PortalController {
             return Vec::new();
         }
 
-        let note = alloc::format!("[Home Box Button] {} is OKAY at home", self.household_label);
+        let note = alloc::format!("[Relay Button] {} is OKAY", self.node_owner_label);
         let checkin = TriageCheckIn {
             code: TriageCode::Safe,
             lat_e6,
@@ -170,29 +179,29 @@ impl Esp32PortalController {
             .collect()
     }
 
-    /// Renders calm, zero-jargon 4-line status text for the Heltec V3 built-in OLED screen.
+    /// Renders clear, plain-English 4-line status text for the Heltec V3 built-in OLED screen.
     pub fn render_oled_lines(&self, battery_pct: u8, now_ms: u64) -> OledScreenLines {
         if let Some(sent_ms) = self.last_okay_sent_ms {
             if now_ms.saturating_sub(sent_ms) <= 60_000 {
                 return OledScreenLines {
                     line1: String::from("SENT: I AM OKAY!"),
-                    line2: String::from("Family notified via"),
-                    line3: String::from("neighborhood radio."),
-                    line4: alloc::format!("Box Battery: {}%", battery_pct.min(100)),
+                    line2: String::from("Contacts notified"),
+                    line3: String::from("over 915MHz mesh."),
+                    line4: alloc::format!("Node Battery: {}%", battery_pct.min(100)),
                 };
             }
         }
 
         if self.wifi_ap_enabled() {
             OledScreenLines {
-                line1: String::from("EMERGENCY RADIO ON"),
-                line2: String::from("Scan QR on box OR"),
+                line1: String::from("CELLFALL PORTAL ON"),
+                line2: String::from("Scan QR on case OR"),
                 line3: String::from("Hold button 2 sec"),
                 line4: String::from("to send: I'M OKAY"),
             }
         } else {
             OledScreenLines {
-                line1: String::from("RADIO STANDBY OK"),
+                line1: String::from("MESH STANDBY READY"),
                 line2: alloc::format!("Battery: {}% Ready", battery_pct.min(100)),
                 line3: String::from("Tap: Turn on Wi-Fi"),
                 line4: String::from("Hold 2s: I'M OKAY"),
@@ -210,10 +219,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kitchen_box_short_tap_wakes_wifi_and_2s_hold_broadcasts_im_okay_without_phone() {
+    fn relay_defaults_to_public_mode_short_tap_wakes_wifi_and_2s_hold_broadcasts_im_okay() {
         let mut ctrl =
-            Esp32PortalController::new([0x55; 32], "Mom (412 Oak St)", RfRegion::Us915);
+            Esp32PortalController::new([0x55; 32], "Alex (SE Hawthorne)", RfRegion::Us915);
+        assert!(!ctrl.default_senior_mode);
         assert!(!ctrl.wifi_ap_enabled());
+
+        // Caregiver can optionally pre-enable default Senior-First Mode on a dedicated home box
+        ctrl.set_default_senior_mode(true);
+        assert!(ctrl.default_senior_mode);
+        ctrl.set_default_senior_mode(false);
 
         // Short 300ms tap wakes Wi-Fi portal without sending SOS
         let short_frames = ctrl.handle_physical_button(300, 0, 88, 45_523_064, -122_676_483, 10_000);
@@ -227,7 +242,7 @@ mod tests {
         assert_eq!(hold_frames[0].header.qos, QoSClass::P0Sos);
         let decoded = TriageCheckIn::decode(&hold_frames[0].payload).unwrap();
         assert_eq!(decoded.code, TriageCode::Safe);
-        assert!(decoded.note.contains("Mom (412 Oak St) is OKAY"));
+        assert!(decoded.note.contains("Alex (SE Hawthorne) is OKAY"));
 
         let oled = ctrl.render_oled_lines(88, 20_000);
         assert_eq!(oled.line1, "SENT: I AM OKAY!");

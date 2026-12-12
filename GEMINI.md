@@ -13,8 +13,8 @@
    - **802.11 Wi-Fi Beacon SSIDs (`CAPTIVE_PORTAL_SSID`)**: Keep `"Emergency-Text-Network"` strict ASCII and plain-English for older adults and universal embedded/captive-portal client compatibility.
    - **Wire Protocol & Code Identifiers**: Never alter cryptographic domain-separation tags (`"cellfall.dest.v1"`, `"cellfall.aead.*"`), FFI symbol names (`cellfall_*`), package slugs, or file paths.
 
-3. **Senior-First Citizen UX Separation**:
-   - All end-user interfaces (`web-portal`, `mobile-app`, and interactive simulators) MUST default to the calm, zero-jargon **Simple / Family View** (`18px+` print, `A+` Extra-Large Print & Daylight High-Contrast options, 2-step accidental-SOS confirmation, unified local + out-of-town Starlink SMS contacts, and plain-English delivery steps), keeping raw RF/crypto diagnostics (`QoS`, `SNR`, hex IDs, wire-frame logs, seed phrases) tucked inside the **Advanced / Operator View**.
+3. **3-Tier Citizen UX Architecture (General-Public Default + Settings `Senior-First Mode`)**:
+   - All end-user interfaces (`web-portal`, `mobile-app`, and interactive simulators) MUST default to a clean, modern **General-Public Citizen UI** (`Senior-First Mode: OFF`) with 4-way emergency triage, unified local LoRa + out-of-area Starlink SMS contacts, and offline phone-cert verification, while exposing a dedicated **`Senior-First Mode`** toggle inside **`⚙ Settings`** (persisted across sessions and pre-activatable via `#senior=1` or node NVS config) that switches to extra-large Daylight High-Contrast typography, simplified 2-button check-in with a 2-step accidental-SOS guard, quick-reply phrase chips, and `🔊 Read Aloud` controls. Keep raw hex wire-frame logs, RF modulation metrics, and 6-word seed phrases inside **`Advanced / RF Diagnostics`**.
 
 4. **Automated Pre-Commit & CI Gate**:
    - Run `./scripts/check_trademark.sh` whenever adding or modifying UI screens, CLI commands, gateway messages, or Markdown documentation.

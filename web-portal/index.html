@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CellFall™ // Emergency Family &amp; Neighborhood Text Network</title>
+  <title>CellFall™ // Off-Grid Emergency Mesh Network</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -11,38 +11,60 @@
     <div class="brand-wrap">
       <span class="status-circle" id="ws-dot"></span>
       <div>
-        <h1>CELLFALL™ EMERGENCY RADIO</h1>
+        <h1>CELLFALL™ <span id="header-mode-suffix">// OFF-GRID EMERGENCY MESH</span></h1>
         <div class="reassurance-sub" id="plain-connection-status">
-          Connected to Neighborhood Radio — Working even while cell towers are down
+          Connected • 20 Nearby Nodes • 7% Airtime • Starlink SMS Ready
         </div>
       </div>
     </div>
     <div class="top-controls">
-      <button id="btn-text-size" class="btn-utility" type="button">A+ Larger Print</button>
-      <button id="btn-contrast" class="btn-utility" type="button">Night Mode</button>
-      <button id="btn-toggle-operator" class="btn-utility" type="button">Operator View</button>
+      <button id="btn-open-settings" class="btn-utility" type="button">⚙ Settings</button>
+      <button id="btn-toggle-operator" class="btn-utility" type="button">Advanced / RF</button>
     </div>
   </header>
 
   <main class="main-wrap">
     <!-- Optional Safari Handoff Banner ONLY shown if iOS temporary Captive Wi-Fi mini-sheet is detected -->
     <section id="ios-safari-handoff" class="card hidden">
-      <div class="section-title">Keep Your Family Messages Saved</div>
-      <p style="margin-bottom:10px;">Tap below once to open in regular Safari so your messages stay saved if Wi-Fi disconnects:</p>
+      <div class="section-title">Keep Your Mesh Identity &amp; Messages Saved</div>
+      <p style="margin-bottom:10px;">Tap below once to open in regular Safari so your encrypted conversations stay saved if Wi-Fi disconnects:</p>
       <button id="btn-open-safari" class="btn-send" type="button">Keep Saved in Safari</button>
     </section>
 
-    <!-- STEP 1: Giant 1-Tap Check-In Buttons + 2-Step Accidental-Tap Confirmation -->
+    <!-- EMERGENCY TRIAGE & CHECK-IN CARD (Adapts between 4-Way Public Triage and 2-Button Senior Mode) -->
     <section class="card">
-      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;">
-        <div class="section-title" style="margin-bottom:0;">1. Quick Family &amp; Neighbor Check-In</div>
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:11px;">
+        <div class="section-title" id="triage-section-title" style="margin-bottom:0;">
+          Emergency Triage &amp; Neighborhood Broadcast
+        </div>
         <div style="display:flex;align-items:center;gap:8px;">
-          <label for="household-name" style="font-size:0.88rem;font-weight:700;">Your Name:</label>
-          <input id="household-name" type="text" value="Mom (412 Oak St)" style="width:220px;min-height:42px;padding:6px 10px;font-size:0.9rem;" />
+          <label for="household-name" style="font-size:0.84rem;font-weight:700;color:var(--muted);">Name / Location:</label>
+          <input id="household-name" type="text" value="Alex (SE Hawthorne)" style="width:210px;min-height:38px;padding:6px 10px;font-size:0.88rem;" />
         </div>
       </div>
 
-      <div class="checkin-grid">
+      <!-- General-Public Standard Mode: 4-Category Triage Grid -->
+      <div class="triage-grid-4 standard-only">
+        <button id="btn-pub-safe" class="btn-triage safe" type="button">
+          <strong>✓ I'm Safe</strong>
+          <span>Check in safe at current location</span>
+        </button>
+        <button id="btn-pub-medical" class="btn-triage medical" type="button">
+          <strong>! Medical SOS</strong>
+          <span>Life-safety / urgent medical need</span>
+        </button>
+        <button id="btn-pub-hazard" class="btn-triage hazard" type="button">
+          <strong>⚠ Hazard / Blocked</strong>
+          <span>Downed lines, gas leak, road closed</span>
+        </button>
+        <button id="btn-pub-shelter" class="btn-triage" type="button">
+          <strong>⛺ Shelter / Water</strong>
+          <span>Share open supplies or aid station</span>
+        </button>
+      </div>
+
+      <!-- Senior-First Mode: Simplified 2-Card Giant Check-In -->
+      <div class="checkin-grid-2 senior-only-grid">
         <button id="btn-im-okay" class="btn-big-okay" type="button">
           ✓ I'm Okay at Home
           <span>Tap once to let family &amp; neighbors know you are safe</span>
@@ -53,12 +75,12 @@
         </button>
       </div>
 
-      <!-- 2-Step Accidental-Tap Guard so shaky hands never trigger a false alarm -->
+      <!-- 2-Step Accidental-Tap Confirmation Panel (Active in Senior-First Mode or when 2-Step SOS Guard is enabled) -->
       <div id="help-confirm-panel" class="confirm-box hidden">
-        <strong>Please confirm what kind of help you need (prevents accidental taps):</strong>
+        <strong id="confirm-prompt-title">Please confirm your emergency alert (prevents accidental taps):</strong>
         <div class="confirm-actions">
           <button id="btn-confirm-medical" class="btn-danger-confirm" type="button">
-            Send Urgent Medical Help Alert
+            Send Urgent Medical SOS
           </button>
           <button id="btn-confirm-supplies" type="button">
             Need Medicine, Water, or Check-In
@@ -70,18 +92,29 @@
       </div>
     </section>
 
-    <!-- STEP 2: Unified Family & Neighbor Contacts + Simple Chat -->
+    <!-- CONTACTS & MESSAGING -->
     <div class="two-col">
       <div>
         <section class="card">
-          <div class="section-title">2. Choose Who to Message</div>
+          <div class="section-title">Contacts &amp; Channels</div>
+
+          <!-- Inline Offline Phone-Number Certificate Verification (General-Public Default; hidden in Senior-First Mode) -->
+          <div class="standard-only" style="margin-bottom:11px;">
+            <div style="display:flex;gap:6px;">
+              <input id="phone-search-input" type="text" placeholder="Verify by phone # e.g. (503) 555-0142"
+                value="(503) 555-0142" style="min-height:38px;padding:6px 10px;font-size:0.84rem;" />
+              <button id="btn-verify-phone" class="btn-utility" type="button" style="min-height:38px;white-space:nowrap;">Verify</button>
+            </div>
+            <div id="phone-verify-status" style="font-size:0.77rem;margin-top:4px;color:var(--muted);"></div>
+          </div>
+
           <div id="contact-list" class="contact-list"></div>
         </section>
 
         <section class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-            <div class="section-title" style="margin-bottom:0;">Official Local Updates</div>
-            <button id="btn-read-bulletins" class="btn-utility" type="button">🔊 Read Aloud</button>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:9px;">
+            <div class="section-title" style="margin-bottom:0;">Official Hazard &amp; Shelter Feed</div>
+            <button id="btn-read-bulletins" class="btn-utility speak-only" type="button">🔊 Read Aloud</button>
           </div>
           <div id="bulletin-list"></div>
         </section>
@@ -89,85 +122,127 @@
 
       <div>
         <section class="card">
-          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
-            <div class="section-title" id="active-chat-title" style="margin-bottom:0;">Messages with Sarah (Daughter)</div>
-            <button id="btn-read-last" class="btn-utility" type="button">🔊 Read Last Message</button>
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:9px;">
+            <div class="section-title" id="active-chat-title" style="margin-bottom:0;">Maya Lin (Family — Verified)</div>
+            <button id="btn-read-last" class="btn-utility speak-only" type="button">🔊 Read Last Message</button>
           </div>
 
           <div id="active-trust-banner" class="plain-banner-ok">
-            ✓ Verified Family Member — Your messages are private and automatic.
+            ✓ Verified Contact — End-to-end encrypted (Dual-X25519 + DTN store-and-forward).
           </div>
 
           <div class="messages-box" id="messages-box"></div>
 
-          <div style="font-size:0.86rem;font-weight:700;color:var(--muted);margin-bottom:6px;">
+          <!-- Quick-Reply Phrase Chips (Always highlighted in Senior-First Mode; compact quick-replies in Standard Mode) -->
+          <div class="senior-only" style="font-size:0.85rem;font-weight:700;color:var(--muted);margin-bottom:5px;">
             Tap a quick message (no typing needed):
           </div>
           <div class="quick-chips">
             <button class="chip-btn" data-quick="I am safe at home." type="button">"I am safe at home."</button>
             <button class="chip-btn" data-quick="Are you okay?" type="button">"Are you okay?"</button>
             <button class="chip-btn" data-quick="Power is out here, staying put." type="button">"Power is out, staying put."</button>
-            <button class="chip-btn" data-quick="Please come check on me when safe." type="button">"Come check on me when safe."</button>
+            <button class="chip-btn" data-quick="Heading to Lincoln High shelter." type="button">"Heading to Lincoln High."</button>
           </div>
 
-          <form id="chat-form" style="display:flex;flex-wrap:wrap;gap:10px;">
-            <input id="chat-input" type="text" maxlength="120" style="flex:1;min-width:210px;"
-              placeholder="Or type a message here..." autocomplete="off" />
-            <button id="btn-voice-note" type="button" title="Send short voice message">🎤 Voice Note</button>
-            <button class="btn-send" id="btn-send-dm" type="submit">Send Message</button>
+          <form id="chat-form" style="display:flex;flex-wrap:wrap;gap:8px;">
+            <input id="chat-input" type="text" maxlength="140" style="flex:1;min-width:200px;"
+              placeholder="Send encrypted mesh message..." autocomplete="off" />
+            <button id="btn-voice-note" type="button" title="Send compressed Codec2 voice memo">🎤 Voice</button>
+            <button class="btn-send" id="btn-send-dm" type="submit">Send</button>
           </form>
         </section>
       </div>
     </div>
 
-    <!-- Tucked-Away Advanced / Operator Diagnostics Panel (Hidden by Default for Seniors) -->
+    <!-- Optional Advanced RF & Cryptographic Diagnostics Panel -->
     <section id="operator-drawer" class="card operator-panel hidden">
       <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;">
         <div class="section-title" style="margin-bottom:0;">Advanced Radio Operator &amp; Cryptographic Diagnostics</div>
-        <div style="font-family:var(--mono);font-size:0.82rem;" id="op-telemetry-summary">
+        <div style="font-family:var(--mono);font-size:0.8rem;" id="op-telemetry-summary">
           WASM Dual-X25519: LOADING • RF Util: 7% • Repeater: 3.34V LiFePO4
         </div>
       </div>
 
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin-bottom:14px;">
-        <div>
-          <strong style="font-size:0.86rem;">Caregiver Offline Phone Certificate Verifier:</strong>
-          <div style="display:flex;gap:8px;margin-top:6px;">
-            <input id="phone-search-input" type="text" value="(503) 555-0142" style="min-height:42px;padding:6px 10px;font-size:0.88rem;" />
-            <button id="btn-verify-phone" class="btn-utility" type="button">Verify Cert</button>
-          </div>
-          <div id="phone-verify-status" style="font-size:0.8rem;margin-top:5px;color:var(--muted);"></div>
-        </div>
-
-        <div>
-          <strong style="font-size:0.86rem;">6-Word Emergency Key Backup (Caregiver):</strong>
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px;">
-            <code id="quick-seed-display" style="font-family:var(--mono);font-size:0.82rem;padding:6px 10px;background:var(--card);border:1px solid var(--border);border-radius:6px;">loading...</code>
-            <button id="btn-copy-seed" class="btn-utility" type="button">Copy</button>
-            <button id="btn-restore-seed" class="btn-utility" type="button">Restore</button>
-          </div>
-        </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
+        <strong style="font-size:0.84rem;">6-Word Emergency Key Backup:</strong>
+        <code id="quick-seed-display" style="font-family:var(--mono);font-size:0.8rem;padding:5px 9px;background:var(--card);border:1px solid var(--border);border-radius:6px;">loading...</code>
+        <button id="btn-copy-seed" class="btn-utility" type="button">Copy</button>
+        <button id="btn-restore-seed" class="btn-utility" type="button">Restore</button>
       </div>
 
-      <div class="qr-sticker-card" style="margin-bottom:14px;">
-        <svg viewBox="0 0 33 33" width="84" height="84" aria-label="Camera-scan Wi-Fi QR code for Emergency-Text-Network" style="flex-shrink:0;background:#fff;border-radius:4px;">
+      <div class="qr-sticker-card" style="margin-bottom:12px;">
+        <svg viewBox="0 0 33 33" width="80" height="80" aria-label="Camera-scan Wi-Fi QR code for Emergency-Text-Network" style="flex-shrink:0;background:#fff;border-radius:4px;">
           <rect width="33" height="33" fill="#ffffff"/>
           <path fill="#000000" d="M2 2h7v1h-7zM11 2h1v1h-1zM14 2h1v1h-1zM17 2h1v1h-1zM19 2h3v1h-3zM24 2h7v1h-7zM2 3h1v1h-1zM8 3h1v1h-1zM12 3h3v1h-3zM17 3h2v1h-2zM20 3h3v1h-3zM24 3h1v1h-1zM30 3h1v1h-1zM2 4h1v1h-1zM4 4h3v1h-3zM8 4h1v1h-1zM10 4h3v1h-3zM14 4h1v1h-1zM16 4h2v1h-2zM20 4h1v1h-1zM24 4h1v1h-1zM26 4h3v1h-3zM30 4h1v1h-1zM2 5h1v1h-1zM4 5h3v1h-3zM8 5h1v1h-1zM11 5h3v1h-3zM16 5h1v1h-1zM20 5h2v1h-2zM24 5h1v1h-1zM26 5h3v1h-3zM30 5h1v1h-1zM2 6h1v1h-1zM4 6h3v1h-3zM8 6h1v1h-1zM12 6h1v1h-1zM15 6h3v1h-3zM20 6h2v1h-2zM24 6h1v1h-1zM26 6h3v1h-3zM30 6h1v1h-1zM2 7h1v1h-1zM8 7h1v1h-1zM11 7h1v1h-1zM17 7h2v1h-2zM21 7h2v1h-2zM24 7h1v1h-1zM30 7h1v1h-1zM2 8h7v1h-7zM10 8h1v1h-1zM12 8h1v1h-1zM14 8h1v1h-1zM16 8h1v1h-1zM18 8h1v1h-1zM20 8h1v1h-1zM22 8h1v1h-1zM24 8h7v1h-7zM10 9h3v1h-3zM14 9h3v1h-3zM18 9h3v1h-3zM22 9h1v1h-1zM2 10h3v1h-3zM6 10h5v1h-5zM12 10h5v1h-5zM19 10h1v1h-1zM22 10h3v1h-3zM28 10h1v1h-1zM3 11h2v1h-2zM6 11h2v1h-2zM9 11h1v1h-1zM12 11h2v1h-2zM16 11h1v1h-1zM18 11h1v1h-1zM20 11h1v1h-1zM22 11h1v1h-1zM24 11h1v1h-1zM27 11h3v1h-3zM2 12h3v1h-3zM6 12h6v1h-6zM15 12h2v1h-2zM18 12h1v1h-1zM20 12h1v1h-1zM22 12h1v1h-1zM24 12h2v1h-2zM27 12h4v1h-4zM2 13h2v1h-2zM5 13h2v1h-2zM10 13h1v1h-1zM15 13h6v1h-6zM24 13h2v1h-2zM27 13h1v1h-1zM29 13h2v1h-2zM2 14h3v1h-3zM8 14h3v1h-3zM13 14h1v1h-1zM19 14h2v1h-2zM24 14h2v1h-2zM27 14h1v1h-1zM29 14h2v1h-2zM2 15h2v1h-2zM5 15h3v1h-3zM9 15h3v1h-3zM18 15h1v1h-1zM22 15h1v1h-1zM24 15h1v1h-1zM27 15h3v1h-3zM4 16h2v1h-2zM7 16h2v1h-2zM10 16h1v1h-1zM12 16h1v1h-1zM16 16h1v1h-1zM25 16h2v1h-2zM29 16h2v1h-2zM3 17h3v1h-3zM7 17h1v1h-1zM9 17h2v1h-2zM12 17h1v1h-1zM15 17h1v1h-1zM17 17h6v1h-6zM24 17h2v1h-2zM4 18h10v1h-10zM15 18h2v1h-2zM18 18h1v1h-1zM22 18h3v1h-3zM27 18h2v1h-2zM3 19h4v1h-4zM9 19h1v1h-1zM12 19h1v1h-1zM16 19h1v1h-1zM18 19h3v1h-3zM22 19h1v1h-1zM29 19h1v1h-1zM2 20h1v1h-1zM4 20h3v1h-3zM8 20h2v1h-2zM15 20h2v1h-2zM18 20h1v1h-1zM24 20h1v1h-1zM26 20h1v1h-1zM28 20h3v1h-3zM3 21h2v1h-2zM6 21h2v1h-2zM11 21h1v1h-1zM13 21h3v1h-3zM18 21h2v1h-2zM21 21h2v1h-2zM24 21h2v1h-2zM27 21h1v1h-1zM30 21h1v1h-1zM2 22h1v1h-1zM6 22h1v1h-1zM8 22h3v1h-3zM14 22h2v1h-2zM17 22h3v1h-3zM21 22h7v1h-7zM29 22h2v1h-2zM10 23h1v1h-1zM12 23h1v1h-1zM14 23h2v1h-2zM17 23h3v1h-3zM21 23h2v1h-2zM26 23h3v1h-3zM2 24h7v1h-7zM10 24h3v1h-3zM15 24h1v1h-1zM21 24h2v1h-2zM24 24h1v1h-1zM26 24h1v1h-1zM29 24h2v1h-2zM2 25h1v1h-1zM8 25h1v1h-1zM10 25h1v1h-1zM12 25h1v1h-1zM15 25h1v1h-1zM17 25h4v1h-4zM22 25h1v1h-1zM26 25h1v1h-1zM29 25h1v1h-1zM2 26h1v1h-1zM4 26h3v1h-3zM8 26h1v1h-1zM10 26h3v1h-3zM15 26h1v1h-1zM17 26h3v1h-3zM22 26h5v1h-5zM30 26h1v1h-1zM2 27h1v1h-1zM4 27h3v1h-3zM8 27h1v1h-1zM11 27h1v1h-1zM14 27h2v1h-2zM20 27h1v1h-1zM23 27h1v1h-1zM26 27h1v1h-1zM28 27h1v1h-1zM30 27h1v1h-1zM2 28h1v1h-1zM4 28h3v1h-3zM8 28h1v1h-1zM10 28h1v1h-1zM14 28h1v1h-1zM16 28h1v1h-1zM18 28h1v1h-1zM20 28h4v1h-4zM25 28h2v1h-2zM30 28h1v1h-1zM2 29h1v1h-1zM8 29h1v1h-1zM10 29h10v1h-10zM21 29h1v1h-1zM23 29h2v1h-2zM26 29h1v1h-1zM29 29h1v1h-1zM2 30h7v1h-7zM10 30h6v1h-6zM19 30h1v1h-1zM21 30h2v1h-2zM25 30h1v1h-1zM29 30h2v1h-2z"/>
         </svg>
-        <div style="font-size:0.84rem;line-height:1.4;">
-          <strong>CellFall™ Kitchen Counter Box Top-Lid Sticker</strong><br/>
-          1. Point phone camera at QR to join <strong>Emergency-Text-Network</strong>.<br/>
-          2. Or hold physical box button for <strong>2 seconds</strong> to send <strong>"I'M OKAY"</strong> without a phone.
+        <div style="font-size:0.82rem;line-height:1.4;">
+          <strong>CellFall™ Pocket / Home Relay Top-Case QR Sticker</strong><br/>
+          1. Point any smartphone camera at QR to join <strong>Emergency-Text-Network</strong>.<br/>
+          2. Hold physical button on relay for <strong>2 seconds</strong> to send <strong>"I'M OKAY"</strong> without a phone.
         </div>
       </div>
 
-      <div style="font-size:0.82rem;font-weight:700;margin-bottom:6px;">Live 915 MHz 44-Byte Wire Frame &amp; AEAD Hex Inspector:</div>
+      <div style="font-size:0.8rem;font-weight:700;margin-bottom:5px;">Live 915 MHz 44-Byte Wire Frame &amp; AEAD Hex Inspector:</div>
       <div class="wire-log" id="wire-log"></div>
     </section>
   </main>
 
-  <footer style="max-width:1120px;margin:8px auto 0;padding:0 16px;font-size:0.8rem;color:var(--muted);text-align:center;">
-    CellFall™ is a trademark of Yetti-Bear • Emergency Family &amp; Neighborhood Radio Network
+  <!-- SETTINGS MODAL: Houses Senior-First Mode Master Toggle + Granular Accessibility Settings -->
+  <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="settings-title" style="font-size:1.1rem;font-weight:800;">CellFall™ Settings &amp; Accessibility</h2>
+        <button id="btn-close-settings" class="btn-send" type="button">Done</button>
+      </div>
+
+      <label class="setting-feature-card" for="chk-senior-mode">
+        <div>
+          <strong style="font-size:1rem;display:block;">Senior-First Mode</strong>
+          <span style="font-size:0.85rem;color:var(--muted);font-weight:500;display:block;margin-top:3px;">
+            Simplified 2-button check-in, larger print, Daylight High-Contrast colors (reduces glare/haloing), 2-step accidental-tap SOS guard, and voice Read Aloud buttons.
+          </span>
+        </div>
+        <input id="chk-senior-mode" type="checkbox" />
+      </label>
+
+      <div class="settings-grid">
+        <div class="settings-row">
+          <label for="setting-text-size">Text Size</label>
+          <select id="setting-text-size">
+            <option value="standard">Standard (15px — Default)</option>
+            <option value="large">Large Print (18px)</option>
+            <option value="xlarge">Extra-Large Print A+ (22px)</option>
+          </select>
+        </div>
+
+        <div class="settings-row">
+          <label for="setting-theme">Color Theme</label>
+          <select id="setting-theme">
+            <option value="modern-dark">Modern Dark (OLED Battery Saver — Default)</option>
+            <option value="daylight">Daylight High-Contrast Paper</option>
+          </select>
+        </div>
+
+        <label class="inline-toggle" for="chk-sos-confirm">
+          <input id="chk-sos-confirm" type="checkbox" />
+          <span>Require 2-step confirmation before sending SOS alerts</span>
+        </label>
+
+        <label class="inline-toggle" for="chk-read-aloud">
+          <input id="chk-read-aloud" type="checkbox" />
+          <span>Show 🔊 Read Aloud buttons on messages &amp; bulletins</span>
+        </label>
+
+        <div style="padding-top:8px;border-top:1px solid var(--border);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+          <span style="font-size:0.8rem;color:var(--muted);">Setting up a phone for an older family member?</span>
+          <button id="btn-copy-senior-link" class="btn-utility" type="button">Copy Pre-Enabled Senior Link</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <footer style="max-width:1140px;margin:8px auto 0;padding:0 16px;font-size:0.78rem;color:var(--muted);text-align:center;">
+    CellFall™ is a trademark of Yetti-Bear • Hybrid Off-Grid Emergency Mesh Network
   </footer>
 
   <script src="/app.js"></script>
