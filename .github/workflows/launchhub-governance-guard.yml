@@ -1,0 +1,47 @@
+# Managed by LaunchHub Track D (`launchhub security sync --visibility private`).
+name: LaunchHub Governance & IP Guard (CellFall™)
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  ip-and-disclosure-guard:
+    uses: yetti-bear/launch-hub/.github/workflows/reusable-ip-disclosure-guard.yml@main
+    with:
+      repo_visibility: private
+
+  secret-hygiene-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for forbidden plaintext credential files
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+          patterns = [
+              "*recovery-codes*",
+              "client_secret*.json",
+              "*.keystore",
+              "*.jks",
+              "*.p8",
+              "*.p12",
+              "key.properties",
+              ".env",
+              ".env.local",
+          ]
+          ignored = {".git", "node_modules", "build", "target", ".dart_tool", ".gradle"}
+          hits = []
+          for p in Path(".").rglob("*"):
+              if any(part in ignored for part in p.parts) or not p.is_file():
+                  continue
+              if any(p.match(pat) for pat in patterns):
+                  hits.append(str(p))
+          if hits:
+              print("::error::Forbidden plaintext secret file(s) committed:", ", ".join(hits))
+              sys.exit(1)
+          print("Secret hygiene check PASS (0 forbidden credential files found).")
+          PY

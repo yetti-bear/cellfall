@@ -5,8 +5,21 @@ stack: rust_flutter
 app_root: mobile-app
 mission_type: humanitarian
 repository: yetti-bear/cellfall
-privacy_policy_url: null
+privacy_policy_url: "https://yetti-bear.github.io/legal/privacy/cellfall/"
 support_url: "https://github.com/yetti-bear/cellfall/issues"
+
+governance:
+  realm: realm_1_personal_humanitarian
+  privacy_tier: tier_0_zero_server
+  safety_profile: emergency_comms
+  license_spdx: AGPL-3.0-only
+  trademark_stage: stage_2_federal_priority
+  byo_cloud_provider: null
+  data_stored_locally:
+    - "Local cryptographic mesh identity keys (Ed25519/X25519), trusted family contacts, and store-and-forward emergency messages kept solely on your device and local relay node."
+    - "Zero central developer servers, zero analytics, zero ads, and zero cloud tracking."
+  third_party_services:
+    - "Optional community-operated Starlink/SMS emergency gateways (user-configured only; outbound carrier SMS uses strict GSM-7 ASCII CellFall(TM) formatting)."
 
 stores:
   google_play:
@@ -15,7 +28,7 @@ stores:
     build_format: aab
     beta_track: closed
     production_rollout_fraction: 0.25
-    personal_account_12_tester_gate: true
+    personal_account_12_tester_gate: false
   apple_app_store:
     enabled: false
     bundle_id: com.yettibear.cellfall
@@ -43,7 +56,7 @@ ip:
   patent_guard:
     enabled: true
     pre_public_release_block: true
-    default_humanitarian_mode: triage
+    default_humanitarian_mode: provisional_ppa
     filing_status: unfiled
     ppa_filing_date: null
     uspto_application_number: null
