@@ -18,6 +18,19 @@ pub const BRAND_UPPER: &str = "CELLFALL™";
 /// (`U+2122` `™` forces UCS-2 UTF-16 SMS encoding and halves emergency SMS capacity from 160 to 70 chars!)
 pub const BRAND_SMS_ASCII: &str = "CellFall(TM)";
 
+/// Canonical BLE GATT Mesh Service & Characteristic UUIDs (`LocalPersonal` transport).
+pub const BLE_MESH_SERVICE_UUID: &str = "cf110001-9150-4e58-8e2e-ce11fa110001";
+pub const BLE_FRAME_WRITE_CHAR_UUID: &str = "cf110002-9150-4e58-8e2e-ce11fa110001";
+pub const BLE_FRAME_NOTIFY_CHAR_UUID: &str = "cf110003-9150-4e58-8e2e-ce11fa110001";
+pub const BLE_NODE_INFO_CHAR_UUID: &str = "cf110004-9150-4e58-8e2e-ce11fa110001";
+
+/// Canonical local Wi-Fi Direct / SoftAP / 802.11ah HaLow UDP & TCP mesh port (`915.0` MHz mnemonic).
+pub const WIFI_P2P_MESH_PORT: u16 = 19150;
+
+/// Default IPv4 host of a Pocket & Home Relay (`Heltec V3` `"Emergency-Text-Network"` AP).
+pub const RELAY_CAPTIVE_HOST: &str = "192.168.4.1";
+
+
 /// Transport link tier determining MTU, fragmentation ceiling, and QoS admission rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TransportClass {

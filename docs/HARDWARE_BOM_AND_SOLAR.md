@@ -85,6 +85,17 @@ Broadcasts the plain-English **`Emergency-Text-Network`** Wi-Fi Captive Portal (
   ./scripts/flash_rak4631.sh
   ```
 
+### C. Field-Testing Android BLE GATT, Wi-Fi Direct & `192.168.4.1` Relay Sync (`mobile-app`)
+- **Physical Radio Transports (`CellFallTransportPlugin.kt` + `mesh_transport.dart`)**:
+  - **Dual-Role BLE GATT (`cf110001-9150-4e58-8e2e-ce11fa110001`)**: Advertises + runs GATT server (`WRITE`/`NOTIFY`) and hardware-filtered Central scan simultaneously (`requestMtu(512)` with `0xCF` ATT chunking fallback).
+  - **Wi-Fi Direct (`WifiP2pManager`) + UDP `19150` High-BW Mesh (`1400 B` MTU)**: Peer-to-peer phone linking without an access point.
+  - **Zero-Internet Captive-Portal Wi-Fi Binding (`192.168.4.1`)**: Binds Android sockets directly to `"Emergency-Text-Network"` (`ws://192.168.4.1/ws`) even while dead cellular data remains enabled, flushing queued DTN frames automatically.
+- **Build & Sideload Command**:
+  ```bash
+  ./mobile-app/scripts/build_android_jni.sh
+  cd mobile-app && flutter build apk --release && adb install -r build/app/outputs/flutter-apk/app-release.apk
+  ```
+
 ---
 
 ## 5. PCB Silkscreen & Enclosure Marking + Trademark Notice

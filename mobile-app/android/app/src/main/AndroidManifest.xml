@@ -1,4 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Local off-grid WebSocket (192.168.4.1 Heltec V3 Relay) & UDP 19150 Wi-Fi Direct / HaLow sockets -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+
     <!-- Off-grid BLE & Wi-Fi P2P mesh permissions (neverForLocation avoids Play Background Location gate) -->
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
@@ -17,10 +23,14 @@
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
     <uses-feature android:name="android.hardware.wifi" android:required="false" />
+    <uses-feature android:name="android.hardware.wifi.direct" android:required="false" />
 
+    <!-- Off-grid local relays (192.168.4.1 / 192.168.49.1) operate without public CA TLS during blackouts;
+         all payloads are end-to-end encrypted via Dual-X25519 + ChaCha20-Poly1305 in mesh-core. -->
     <application
         android:label="CellFall™"
         android:name="${applicationName}"
+        android:usesCleartextTraffic="true"
         android:icon="@mipmap/ic_launcher">
         <activity
             android:name=".MainActivity"

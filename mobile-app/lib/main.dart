@@ -1,33 +1,25 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+
 import 'mesh_ffi_bridge.dart';
+import 'mesh_transport.dart';
 
 void main() {
-  runApp(const CellFallApp());
-}
-
-class MeshContact {
-  final String alias;
-  final String destHex;
-  final String x25519Hex;
-  final String publicSubtitle;
-  final String seniorSubtitle;
-  final bool verified;
-  final bool isOutOfTownSms;
-
-  const MeshContact({
-    required this.alias,
-    required this.destHex,
-    required this.x25519Hex,
-    required this.publicSubtitle,
-    required this.seniorSubtitle,
-    required this.verified,
-    this.isOutOfTownSms = false,
-  });
+  runApp(const CellFallApp(autoStartTransports: true));
 }
 
 class CellFallApp extends StatefulWidget {
   final CellFallMeshBridge? injectedBridge;
-  const CellFallApp({super.key, this.injectedBridge});
+  final MeshTransportController? injectedTransport;
+  final bool autoStartTransports;
+
+  const CellFallApp({
+    super.key,
+    this.injectedBridge,
+    this.injectedTransport,
+    this.autoStartTransports = false,
+  });
 
   @override
   State<CellFallApp> createState() => _CellFallAppState();
@@ -83,6 +75,8 @@ class _CellFallAppState extends State<CellFallApp> {
       },
       home: CellFallHomeScreen(
         bridge: widget.injectedBridge,
+        transport: widget.injectedTransport,
+        autoStartTransports: widget.autoStartTransports,
         seniorMode: _seniorMode,
         daylightTheme: _daylightTheme,
         extraLargeText: _extraLargeText,
@@ -100,6 +94,8 @@ class _CellFallAppState extends State<CellFallApp> {
 
 class CellFallHomeScreen extends StatefulWidget {
   final CellFallMeshBridge? bridge;
+  final MeshTransportController? transport;
+  final bool autoStartTransports;
   final bool seniorMode;
   final bool daylightTheme;
   final bool extraLargeText;
@@ -114,6 +110,8 @@ class CellFallHomeScreen extends StatefulWidget {
   const CellFallHomeScreen({
     super.key,
     this.bridge,
+    this.transport,
+    this.autoStartTransports = false,
     required this.seniorMode,
     required this.daylightTheme,
     required this.extraLargeText,
@@ -132,52 +130,14 @@ class CellFallHomeScreen extends StatefulWidget {
 
 class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
   late final CellFallMeshBridge _bridge;
+  late final MeshTransportController _transport;
+  late final TextEditingController _relayUrlCtrl;
+  final TextEditingController _msgCtrl = TextEditingController();
+
   int _tabIndex = 0;
   int _selectedContactIdx = 0;
   bool _showHelpConfirm = false;
-  int _smsQuotaLeft = 3;
   String? _latestConfirmationBanner;
-  final TextEditingController _msgCtrl = TextEditingController();
-
-  final List<String> _messages = <String>[
-    'USGS / Multnomah EM: Burnside & Morrison bridges closed. Water & medical triage open at Lincoln High.',
-    'Maya Lin (Family — Verified): Cell service is out across town—let us know your status over CellFall™!',
-  ];
-
-  final List<String> _operatorLog = <String>[
-    '[RF] BLE + 915 MHz SX1262 Relay linked (7% channel utilization, 3.34V LiFePO4).',
-  ];
-
-  final List<MeshContact> _contacts = const <MeshContact>[
-    MeshContact(
-      alias: 'Maya Lin (Family — Verified)',
-      destHex: 'd69ed6b96ba800112233445566778899',
-      x25519Hex:
-          '4444444444444444444444444444444444444444444444444444444444444444',
-      publicSubtitle: '3 hops • +4 dB SNR • Verified Phone Cert',
-      seniorSubtitle: 'Connected via neighborhood radio',
-      verified: true,
-    ),
-    MeshContact(
-      alias: 'David Chen (Out-of-Area SMS)',
-      destHex: 'bb22cc33dd44ee55ff66778899001122',
-      x25519Hex:
-          '6666666666666666666666666666666666666666666666666666666666666666',
-      publicSubtitle: 'Starlink 2-Way GSM-7 SMS Relay • 3/hr quota',
-      seniorSubtitle: 'Routes automatically via neighborhood satellite text',
-      verified: true,
-      isOutOfTownSms: true,
-    ),
-    MeshContact(
-      alias: 'Dan (Neighbor — Apt 4B)',
-      destHex: 'aa11bb22cc33dd44ee55ff6677889900',
-      x25519Hex:
-          '5555555555555555555555555555555555555555555555555555555555555555',
-      publicSubtitle: '1 hop • -3 dB SNR • Unverified Nearby (QoS P2)',
-      seniorSubtitle: 'New neighbor connection nearby',
-      verified: false,
-    ),
-  ];
 
   final Map<String, bool> _readinessChecks = <String, bool>{
     'Offline Phone Attestation Certificates Synced': true,
@@ -190,63 +150,76 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
   void initState() {
     super.initState();
     _bridge = widget.bridge ?? CellFallMeshBridge();
+    _transport =
+        widget.transport ?? MeshTransportController(bridge: _bridge);
+    _relayUrlCtrl = TextEditingController(text: _transport.relayWsUrl);
+    _transport.addListener(_onTransportChanged);
+
+    if (widget.autoStartTransports) {
+      unawaited(_bootLiveTransports());
+    }
+  }
+
+  Future<void> _bootLiveTransports() async {
+    await _transport.startAndroidBleAndWifiDirect(requestPerms: true);
+    await _transport.startUdpMesh();
+    await _transport.connectRelayWebSocket();
+  }
+
+  void _onTransportChanged() {
+    if (mounted) {
+      setState(() {
+        if (_selectedContactIdx >= _transport.contacts.length) {
+          _selectedContactIdx = 0;
+        }
+      });
+    }
   }
 
   @override
   void dispose() {
+    _transport.removeListener(_onTransportChanged);
+    if (widget.transport == null) {
+      _transport.dispose();
+    }
     if (widget.bridge == null) {
       _bridge.dispose();
     }
+    _relayUrlCtrl.dispose();
     _msgCtrl.dispose();
     super.dispose();
   }
 
-  void _broadcastTriage(String headline) {
-    final summary =
-        '✓✓ Broadcast Sent: "$headline" — Nearby nodes & contacts notified.';
+  void _broadcastTriage({required int triageCode, required String headline}) {
     setState(() {
       _showHelpConfirm = false;
-      _latestConfirmationBanner = summary;
-      _messages.insert(0, summary);
+      _latestConfirmationBanner =
+          '✓✓ Broadcast Sent: "$headline" — Nearby nodes & contacts notified.';
     });
+    unawaited(
+        _transport.broadcastTriage(triageCode: triageCode, headline: headline));
   }
 
   void _sendMessageText(String rawText) {
     final text = rawText.trim();
     if (text.isEmpty) return;
-    final peer = _contacts[_selectedContactIdx];
-
-    if (peer.isOutOfTownSms) {
-      if (_smsQuotaLeft <= 0) return;
-      setState(() {
-        _smsQuotaLeft -= 1;
-        _msgCtrl.clear();
-        final summary =
-            'To ${peer.alias}: "$text" — ✓✓ Relayed via Starlink SMS ($_smsQuotaLeft left this hour).';
-        _latestConfirmationBanner = summary;
-        _messages.insert(0, summary);
-      });
-      return;
-    }
-
-    final wireHex = _bridge.sealDirectMessage(
-      recipientDestHex: peer.destHex,
-      recipientX25519Hex: peer.x25519Hex,
-      plaintext: text,
-      qosLevel: peer.verified ? 1 : 2,
-    );
+    final peer = _transport.contacts[_selectedContactIdx];
     _msgCtrl.clear();
-    final summary = widget.seniorMode
-        ? 'To ${peer.alias}: "$text" — ✓ Saved on your home radio (arrives even if their phone is off).'
-        : 'To ${peer.alias}: "$text" — ✓ Sealed (${wireHex.length ~/ 2}B Dual-X25519 AEAD + DTN custody).';
-    setState(() {
-      _latestConfirmationBanner = summary;
-      _messages.insert(0, summary);
-      _operatorLog.insert(
-        0,
-        '[TX -> ${peer.alias}] ${wireHex.length ~/ 2}B Dual-X25519 AEAD frame',
-      );
-    });
+    unawaited(
+      _transport
+          .sendDirectMessage(
+        peer: peer,
+        rawText: text,
+        seniorMode: widget.seniorMode,
+      )
+          .then((summary) {
+        if (mounted && summary != null) {
+          setState(() {
+            _latestConfirmationBanner = summary;
+          });
+        }
+      }),
+    );
   }
 
   @override
@@ -280,9 +253,7 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
             child: Align(
               alignment: Alignment.centerLeft,
               child: Text(
-                widget.seniorMode
-                    ? '✓ Connected to Neighborhood Radio — Working while cell towers are down'
-                    : 'Connected • 20 Nearby Nodes • 7% Airtime • Starlink SMS Ready',
+                _transport.buildStatusSummary(seniorMode: widget.seniorMode),
                 style:
                     const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
               ),
@@ -320,7 +291,8 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
   }
 
   Widget _buildMessagingAndTriageTab() {
-    final activePeer = _contacts[_selectedContactIdx];
+    final contacts = _transport.contacts;
+    final activePeer = contacts[_selectedContactIdx];
     return ListView(
       key: const Key('main-scroll-view'),
       padding: const EdgeInsets.all(14),
@@ -333,8 +305,10 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
                   height: 62,
                   child: ElevatedButton.icon(
                     key: const Key('btn-im-okay'),
-                    onPressed: () =>
-                        _broadcastTriage('I am OKAY and safe at home.'),
+                    onPressed: () => _broadcastTriage(
+                      triageCode: 0,
+                      headline: 'I am OKAY and safe at home.',
+                    ),
                     icon: const Icon(Icons.check_circle_outline),
                     label: const Text("I'm Okay"),
                   ),
@@ -362,8 +336,10 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
             children: <Widget>[
               ElevatedButton.icon(
                 key: const Key('btn-pub-safe'),
-                onPressed: () =>
-                    _broadcastTriage('SAFE at current location'),
+                onPressed: () => _broadcastTriage(
+                  triageCode: 0,
+                  headline: 'SAFE at current location',
+                ),
                 icon: const Icon(Icons.check_circle_outline, size: 18),
                 label: const Text("I'm Safe"),
               ),
@@ -373,7 +349,10 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
                   if (widget.sosConfirmGuard) {
                     setState(() => _showHelpConfirm = true);
                   } else {
-                    _broadcastTriage('URGENT MEDICAL SOS');
+                    _broadcastTriage(
+                      triageCode: 1,
+                      headline: 'URGENT MEDICAL SOS',
+                    );
                   }
                 },
                 icon: const Icon(Icons.medical_services_outlined, size: 18),
@@ -381,15 +360,19 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
               ),
               OutlinedButton.icon(
                 key: const Key('btn-pub-hazard'),
-                onPressed: () =>
-                    _broadcastTriage('HAZARD / ROAD BLOCKED nearby'),
+                onPressed: () => _broadcastTriage(
+                  triageCode: 2,
+                  headline: 'HAZARD / ROAD BLOCKED nearby',
+                ),
                 icon: const Icon(Icons.warning_amber_rounded, size: 18),
                 label: const Text('Hazard'),
               ),
               OutlinedButton.icon(
                 key: const Key('btn-pub-shelter'),
-                onPressed: () =>
-                    _broadcastTriage('SHELTER / WATER OPEN here'),
+                onPressed: () => _broadcastTriage(
+                  triageCode: 3,
+                  headline: 'SHELTER / WATER OPEN here',
+                ),
                 icon: const Icon(Icons.night_shelter_outlined, size: 18),
                 label: const Text('Shelter'),
               ),
@@ -424,7 +407,9 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
                   ElevatedButton(
                     key: const Key('btn-confirm-medical'),
                     onPressed: () => _broadcastTriage(
-                        'URGENT MEDICAL HELP NEEDED AT MY HOME'),
+                      triageCode: 1,
+                      headline: 'URGENT MEDICAL HELP NEEDED AT MY HOME',
+                    ),
                     child: const Text('Send Urgent Medical Alert'),
                   ),
                   TextButton(
@@ -445,8 +430,8 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
           style: const TextStyle(fontWeight: FontWeight.bold),
         ),
         const SizedBox(height: 6),
-        ...List<Widget>.generate(_contacts.length, (i) {
-          final c = _contacts[i];
+        ...List<Widget>.generate(contacts.length, (i) {
+          final c = contacts[i];
           final selected = i == _selectedContactIdx;
           return Card(
             shape: RoundedRectangleBorder(
@@ -464,8 +449,8 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
                 c.alias,
                 style: const TextStyle(fontWeight: FontWeight.bold),
               ),
-              subtitle: Text(
-                  widget.seniorMode ? c.seniorSubtitle : c.publicSubtitle),
+              subtitle:
+                  Text(widget.seniorMode ? c.seniorSubtitle : c.publicSubtitle),
               trailing: Chip(
                 label: Text(
                   c.verified ? '✓ Verified' : 'Unverified',
@@ -528,7 +513,7 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
           ],
         ),
         const SizedBox(height: 12),
-        ..._messages.map(
+        ..._transport.messages.map(
           (m) => Card(
             child: Padding(
               padding: const EdgeInsets.all(12),
@@ -551,10 +536,128 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
 
   Widget _buildReadinessAndDiagnosticsTab() {
     return ListView(
+      key: const Key('readiness-scroll-view'),
       padding: const EdgeInsets.all(14),
       children: <Widget>[
         const Text(
-          'Pre-Outage Readiness & Mesh Identity',
+          'Live Off-Grid Physical Radios',
+          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+        ),
+        const SizedBox(height: 8),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                SwitchListTile(
+                  key: const Key('btn-toggle-android-ble'),
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    'BLE GATT & Wi-Fi Direct Radio',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  subtitle: Text(
+                    _transport.bleRunning
+                        ? 'Active • ${_transport.blePeersConnected} BLE peer(s) • Wi-Fi P2P ${_transport.wifiDirectRunning ? "Scanning" : "Idle"}'
+                        : 'Dual-role BLE GATT (${_bridge.localNode.bleServiceUuid.substring(0, 8)}…) + Android Wi-Fi Direct',
+                  ),
+                  value: _transport.bleRunning || _transport.wifiDirectRunning,
+                  onChanged: (enable) {
+                    if (enable) {
+                      unawaited(_transport.startAndroidBleAndWifiDirect());
+                    } else {
+                      unawaited(_transport.stopAndroidBleAndWifiDirect());
+                    }
+                  },
+                ),
+                if (_transport.wifiDirectPeers.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 4),
+                  ..._transport.wifiDirectPeers.map(
+                    (p) => ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(p.deviceName),
+                      subtitle: Text(p.deviceAddress),
+                      trailing: OutlinedButton(
+                        onPressed: () => unawaited(
+                            _transport.connectWifiDirectPeer(p.deviceAddress)),
+                        child: const Text('Link P2P'),
+                      ),
+                    ),
+                  ),
+                ],
+                const Divider(),
+                SwitchListTile(
+                  key: const Key('btn-toggle-udp-mesh'),
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    'Local Wi-Fi / HaLow UDP 19150 Mesh',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  subtitle: Text(
+                    _transport.udpRunning
+                        ? 'Listening on UDP port ${_transport.udpBoundPort} (1400B MTU)'
+                        : 'High-bandwidth 1400B local subnet & Wi-Fi P2P datagram bus',
+                  ),
+                  value: _transport.udpRunning,
+                  onChanged: (enable) {
+                    if (enable) {
+                      unawaited(_transport.startUdpMesh());
+                    } else {
+                      unawaited(_transport.stopUdpMesh());
+                    }
+                  },
+                ),
+                const Divider(),
+                const Text(
+                  'Pocket / Home Relay ("Emergency-Text-Network" 192.168.4.1)',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: TextField(
+                        key: const Key('input-relay-ws-url'),
+                        controller: _relayUrlCtrl,
+                        decoration: const InputDecoration(
+                          isDense: true,
+                          labelText: 'Relay / Gateway WebSocket URL',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    ElevatedButton(
+                      key: const Key('btn-connect-relay-ws'),
+                      onPressed: () {
+                        if (_transport.relayConnected) {
+                          unawaited(_transport.disconnectRelayWebSocket());
+                        } else {
+                          unawaited(_transport.connectRelayWebSocket(
+                              url: _relayUrlCtrl.text));
+                        }
+                      },
+                      child: Text(
+                          _transport.relayConnected ? 'Disconnect' : 'Sync'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  _transport.relayConnected
+                      ? '✓ Relay Synced (${_transport.relayBatteryVolts}V • ${_transport.activeRepeaters} Repeaters)'
+                      : 'DTN Outbox: ${_transport.pendingDtnWireHex.length} encrypted frame(s) queued for next radio contact',
+                  style: const TextStyle(fontSize: 12.5),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        const Text(
+          'Pre-Outage Readiness Checklist',
           style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
         ),
         const SizedBox(height: 8),
@@ -576,9 +679,15 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
                 'Backup: ${_bridge.localNode.quickPhrase}\n'
                 'Engine: ${_bridge.localNode.nativeRustBacked ? "Native Rust FFI" : "Dart Sim"}',
               ),
+              trailing: OutlinedButton(
+                key: const Key('btn-send-announce'),
+                onPressed: () =>
+                    unawaited(_transport.broadcastSignedAnnounce()),
+                child: const Text('Announce'),
+              ),
             ),
           ),
-          ..._operatorLog.map((line) => Padding(
+          ..._transport.operatorLog.map((line) => Padding(
                 padding: const EdgeInsets.symmetric(vertical: 3),
                 child: Text(line, style: const TextStyle(fontSize: 12)),
               )),

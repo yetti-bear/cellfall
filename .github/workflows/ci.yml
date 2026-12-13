@@ -29,3 +29,12 @@ jobs:
           cargo check --manifest-path firmware/hal-sx1262/Cargo.toml --target thumbv7em-none-eabihf
       - name: Run 1,000-Node RF Outage SLO Benchmark
         run: cargo run --release -p mesh-sim -- --scenario all --assert-slos
+      - name: Build Native FFI & Run Flutter UI + Multi-Transport Integration Tests
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Verify Flutter Analyze & 6-Test Transport Suite
+        run: |
+          cargo build --release -p mesh-ffi
+          cd mobile-app && flutter pub get && flutter analyze && flutter test
+
