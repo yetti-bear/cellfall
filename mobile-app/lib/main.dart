@@ -536,6 +536,15 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
             ),
           ),
         ),
+        const SizedBox(height: 8),
+        const Padding(
+          padding: EdgeInsets.symmetric(vertical: 4, horizontal: 4),
+          child: Text(
+            'Safety Notice: CellFall™ is a peer-to-peer community off-grid radio tool and is NOT a replacement for 911 or official emergency dispatch. Always contact 911 first whenever cellular or landline service is available.',
+            key: Key('non-911-disclaimer'),
+            style: TextStyle(fontSize: 12),
+          ),
+        ),
       ],
     );
   }

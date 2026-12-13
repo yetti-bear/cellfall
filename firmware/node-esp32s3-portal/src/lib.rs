@@ -214,9 +214,70 @@ impl Esp32PortalController {
     }
 }
 
+pub mod board_heltec_v3;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::board_heltec_v3::*;
+    use core::convert::Infallible;
+
+    #[derive(Default)]
+    struct MockPin {
+        high: bool,
+    }
+    impl embedded_hal::digital::ErrorType for MockPin {
+        type Error = Infallible;
+    }
+    impl embedded_hal::digital::OutputPin for MockPin {
+        fn set_low(&mut self) -> Result<(), Self::Error> {
+            self.high = false;
+            Ok(())
+        }
+        fn set_high(&mut self) -> Result<(), Self::Error> {
+            self.high = true;
+            Ok(())
+        }
+    }
+    impl embedded_hal_async::digital::Wait for MockPin {
+        async fn wait_for_high(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        async fn wait_for_low(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        async fn wait_for_rising_edge(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        async fn wait_for_falling_edge(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        async fn wait_for_any_edge(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MockI2c {
+        writes: Vec<Vec<u8>>,
+    }
+    impl embedded_hal::i2c::ErrorType for MockI2c {
+        type Error = Infallible;
+    }
+    impl embedded_hal::i2c::I2c for MockI2c {
+        fn transaction(
+            &mut self,
+            _address: u8,
+            operations: &mut [embedded_hal::i2c::Operation<'_>],
+        ) -> Result<(), Self::Error> {
+            for op in operations {
+                if let embedded_hal::i2c::Operation::Write(bytes) = op {
+                    self.writes.push(bytes.to_vec());
+                }
+            }
+            Ok(())
+        }
+    }
 
     #[test]
     fn relay_defaults_to_public_mode_short_tap_wakes_wifi_and_2s_hold_broadcasts_im_okay() {
@@ -225,17 +286,14 @@ mod tests {
         assert!(!ctrl.default_senior_mode);
         assert!(!ctrl.wifi_ap_enabled());
 
-        // Caregiver can optionally pre-enable default Senior-First Mode on a dedicated home box
         ctrl.set_default_senior_mode(true);
         assert!(ctrl.default_senior_mode);
         ctrl.set_default_senior_mode(false);
 
-        // Short 300ms tap wakes Wi-Fi portal without sending SOS
         let short_frames = ctrl.handle_physical_button(300, 0, 88, 45_523_064, -122_676_483, 10_000);
         assert!(short_frames.is_empty());
         assert!(ctrl.wifi_ap_enabled());
 
-        // 2.5-second hold sends P0 "I AM OKAY" over 915 MHz LoRa and shows OLED confirmation!
         let hold_frames =
             ctrl.handle_physical_button(2_500, 0, 88, 45_523_064, -122_676_483, 15_000);
         assert_eq!(hold_frames.len(), 1);
@@ -246,5 +304,64 @@ mod tests {
 
         let oled = ctrl.render_oled_lines(88, 20_000);
         assert_eq!(oled.line1, "SENT: I AM OKAY!");
+    }
+
+    #[test]
+    fn heltec_v3_ssd1306_oled_captive_dns_http_and_battery_divider_work() {
+        // 1. 18650 ADC divider (800 mV on GPIO1 * 4.90 = 3920 mV -> ~73%)
+        let vbat = adc_mv_to_vbat_mv(800);
+        assert_eq!(vbat, 3920);
+        assert!((70..=76).contains(&vbat_mv_to_percent(vbat)));
+
+        // 2. SSD1306 128x64 I2C init + 4-line rasterizer
+        let mut oled = Ssd1306Oled::new(MockI2c::default(), MockPin { high: false }, MockPin { high: true });
+        oled.init().unwrap();
+        assert!(!oled.vext_active_low.high, "Vext GPIO36 must be driven LOW to power OLED");
+        let lines = OledScreenLines {
+            line1: String::from("SENT: I AM OKAY!"),
+            line2: String::from("Contacts notified"),
+            line3: String::from("over 915MHz mesh."),
+            line4: String::from("Node Battery: 94%"),
+        };
+        oled.draw_lines(&lines).unwrap();
+        // Init cmd + window cmd + 16 x 64-byte GDDRAM chunks = 18 I2C writes, non-zero pixels rendered
+        assert_eq!(oled.i2c.writes.len(), 18);
+        assert!(oled.framebuffer.iter().any(|&b| b != 0));
+
+        // 3. Captive DNS wildcard reply -> 192.168.4.1
+        let fake_dns_query = [
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x07, b'c', b'a', b'p', b't', b'i', b'v', b'e', 0x00, 0x00, 0x01, 0x00, 0x01,
+        ];
+        let mut dns_out = [0u8; 512];
+        let n = encode_captive_dns_wildcard_reply(&fake_dns_query, &mut dns_out).unwrap();
+        assert_eq!(&dns_out[n - 4..n], &[192, 168, 4, 1]);
+
+        // 4. Captive HTTP probe 302 redirect & gzipped WASM route
+        let bundle = PortalAssetBundle {
+            index_html_gz: &[0x1f, 0x8b, 0x08],
+            styles_css_gz: &[0x1f, 0x8b, 0x08],
+            app_js_gz: &[0x1f, 0x8b, 0x08],
+            mesh_wasm_gz: &[0x1f, 0x8b, 0x08, 0xAA],
+        };
+        assert_eq!(
+            route_captive_http_request(b"GET /hotspot-detect.html HTTP/1.1\r\n", &bundle),
+            CaptiveHttpResponse::CaptiveRedirect302 {
+                location: "http://192.168.4.1/"
+            }
+        );
+        assert_eq!(
+            route_captive_http_request(b"GET /mesh_wasm.wasm HTTP/1.1\r\n", &bundle),
+            CaptiveHttpResponse::GzippedAsset {
+                content_type: "application/wasm",
+                body_gz: &[0x1f, 0x8b, 0x08, 0xAA]
+            }
+        );
+
+        #[cfg(feature = "embed-portal-dist")]
+        {
+            assert!(EMBEDDED_PORTAL_DIST.total_flash_bytes() < 200 * 1024);
+            assert_eq!(&EMBEDDED_PORTAL_DIST.mesh_wasm_gz[..2], &[0x1f, 0x8b]);
+        }
     }
 }

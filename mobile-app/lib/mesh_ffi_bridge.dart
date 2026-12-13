@@ -84,6 +84,12 @@ class CellFallMeshBridge {
       }
     }
 
+    if (_lib == null && Platform.isAndroid) {
+      try {
+        _lib = ffi.DynamicLibrary.open('libmesh_ffi.so');
+      } catch (_) {}
+    }
+
     if (_lib != null) {
       final nodeNew =
           _lib!.lookupFunction<_NodeNewNative, _NodeNewNative>('cellfall_node_new_random');

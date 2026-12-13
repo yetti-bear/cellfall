@@ -57,6 +57,11 @@ void main() {
     await tester.pump();
     expect(find.textContaining('Checking in from Hawthorne'),
         findsAtLeastNWidgets(1));
+
+    await tester.drag(
+        find.byKey(const Key('main-scroll-view')), const Offset(0, -400));
+    await tester.pump();
+    expect(find.byKey(const Key('non-911-disclaimer')), findsOneWidget);
   });
 
   testWidgets(

@@ -1,0 +1,34 @@
+# Managed by LaunchHub (`launchhub sync --visibility private`).
+# Calls private reusable workflows in yetti-bear/launch-hub.
+name: LaunchHub Store & IP Pipeline (CellFall™)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      promote_to_production:
+        description: 'Run gated production promotion job after beta staging'
+        required: false
+        default: 'false'
+        type: boolean
+
+jobs:
+  ip-guard:
+    uses: yetti-bear/launch-hub/.github/workflows/reusable-ip-disclosure-guard.yml@main
+    with:
+      repo_visibility: private
+
+  store-release:
+    needs: ip-guard
+    uses: yetti-bear/launch-hub/.github/workflows/reusable-flutter-store-release.yml@main
+    with:
+      app_root: 'mobile-app'
+      android_enabled: true
+      ios_enabled: false
+      windows_enabled: false
+      android_track: 'closed'
+      winget_id: ''
+      promote_production: ${{ github.event_name == 'workflow_dispatch' && inputs.promote_to_production == true }}
+    secrets: inherit

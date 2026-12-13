@@ -54,7 +54,40 @@ Broadcasts the plain-English **`Emergency-Text-Network`** Wi-Fi Captive Portal (
 
 ---
 
-## 4. PCB Silkscreen & Enclosure Marking + Trademark Notice
+## 4. 1-Command USB-C Flashing & Hardware Pinout Verification
+
+> **Antenna Safety Warning**: Always screw the 915 MHz SMA / IPEX antenna onto your `Heltec V3` or `RAK4631` **before** plugging in a USB-C cable or battery so the `SX1262` `+22 dBm` PA never transmits into an open load.
+
+### A. Flashing Role B — `Heltec WiFi LoRa 32 (V3 / V3.2)` (`ESP32-S3 + SX1262 + SSD1306 OLED`)
+- **Verified BSP (`firmware/node-esp32s3-portal/src/board_heltec_v3.rs`)**:
+  - `SX1262 SPI2`: `NSS=GPIO8`, `SCK=GPIO9`, `MOSI=GPIO10`, `MISO=GPIO11`, `RST=GPIO12`, `BUSY=GPIO13`, `DIO1=GPIO14`
+  - `SSD1306 128x64 OLED`: `Vext=GPIO36` (active-LOW), `SDA=GPIO17`, `SCL=GPIO18`, `RST=GPIO21` (`I2C 0x3C`)
+  - `Physical Button & VBAT`: `USER=GPIO0` (`< 2s` wakes Wi-Fi `Emergency-Text-Network`; `>= 2s` sends `P0` `"I'M OKAY"` over 915 MHz LoRa), `VBAT=GPIO1` (`4.90x` divider)
+- **Build & Flash Command**:
+  ```bash
+  # Dry-run verify (<200 KB WASM portal build + Flash ROM embed + BSP tests):
+  ./scripts/flash_heltec_v3.sh --check-only
+
+  # Flash attached Heltec V3 over USB-C:
+  ./scripts/flash_heltec_v3.sh /dev/ttyACM0
+  ```
+
+### B. Flashing Role A — `RAKwireless WisBlock RAK4631` (`nRF52840 + SX1262` USB Drag-and-Drop UF2)
+- **Verified BSP (`firmware/node-nrf52-solar/src/board_rak4631.rs`)**:
+  - `SX1262 SPI`: `NSS=P1.10`, `SCK=P1.11`, `MOSI=P1.12`, `MISO=P1.13`, `NRST=P1.06`, `BUSY=P1.14`, `DIO1=P1.15`, **`ANT_SW_PWR=P1.05` (active-HIGH SKY13373 RF switch)**
+  - `LiFePO4 Solar Rails & QSPI DTN`: `VBAT=P0.05` (`1.73x` divider), `3V3_S_EN=P1.02` (`< +1°C` cold-charge cutoff), `MX25R1635F` `2 MB` QSPI NOR flash (`256 B` checksummed DTN slots)
+- **Build & Zero-Probe UF2 Flash Command**:
+  ```bash
+  # Cross-compile Cortex-M4F release & emit target/uf2/cellfall_rak4631_solar.uf2 (Family 0xADA52840):
+  ./scripts/flash_rak4631.sh --check-only
+
+  # Double-tap RST on RAK19007 over USB-C and flash automatically onto mounted RAK4631 drive:
+  ./scripts/flash_rak4631.sh
+  ```
+
+---
+
+## 5. PCB Silkscreen & Enclosure Marking + Trademark Notice
 
 - Mark physical enclosures and custom PCB silkscreens as **`CELLFALL™ // EMERGENCY RADIO`** (do not use `®` until USPTO federal registration issues).
 - **CellFall™** and **CELLFALL™** are trademarks of Yetti-Bear.

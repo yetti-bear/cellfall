@@ -5,6 +5,11 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "ESP32-S3 + SX1262 (Heltec V3 / T-Beam Supreme) BLE + button-woken Wi-Fi Captive-Portal relay firmware"
 
+[features]
+default = []
+# Embeds compiled gzipped web-portal/dist/*.gz assets directly into ESP32-S3 Flash ROM.
+embed-portal-dist = []
+
 [dependencies]
 mesh-core = { path = "../../crates/mesh-core", default-features = false }
 hal-sx1262 = { path = "../hal-sx1262" }
