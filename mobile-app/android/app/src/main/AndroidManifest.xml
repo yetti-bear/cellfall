@@ -5,9 +5,12 @@
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
-    <!-- Off-grid BLE & Wi-Fi P2P mesh permissions (neverForLocation avoids Play Background Location gate) -->
+    <!-- Legacy Android <= 12 (API <= 32) BLE scan & Wi-Fi Direct peer discovery compatibility (`F-07`);
+         Android 13+ uses neverForLocation BLUETOOTH_SCAN + NEARBY_WIFI_DEVICES without location access. -->
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="32" />
     <uses-permission
         android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation" />
@@ -20,17 +23,19 @@
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
     <uses-feature android:name="android.hardware.wifi" android:required="false" />
     <uses-feature android:name="android.hardware.wifi.direct" android:required="false" />
 
-    <!-- Off-grid local relays (192.168.4.1 / 192.168.49.1) operate without public CA TLS during blackouts;
-         all payloads are end-to-end encrypted via Dual-X25519 + ChaCha20-Poly1305 in mesh-core. -->
+    <!-- Global cleartext disabled (`F-11`); off-grid local relay IPs (192.168.4.1 / 192.168.49.1) are
+         explicitly allowlisted in @xml/network_security_config while payloads remain Dual-X25519 E2EE. -->
     <application
         android:label="CellFall™"
         android:name="${applicationName}"
-        android:usesCleartextTraffic="true"
+        android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:icon="@mipmap/ic_launcher">
         <activity
             android:name=".MainActivity"
@@ -50,6 +55,12 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".MeshForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />

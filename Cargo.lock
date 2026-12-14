@@ -588,11 +588,13 @@ name = "mesh-gateway"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "ed25519-dalek",
  "futures-util",
  "mesh-core",
  "rand",
  "serde",
  "serde_json",
+ "subtle",
  "tokio",
  "tokio-tungstenite",
 ]

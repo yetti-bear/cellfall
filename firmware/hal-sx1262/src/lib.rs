@@ -1,26 +1,31 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use embedded_hal::delay::DelayNs;
 use embedded_hal::digital::OutputPin;
 use embedded_hal_async::digital::Wait;
-use embedded_hal_async::spi::SpiDevice;
+use embedded_hal_async::spi::{Operation, SpiDevice};
 use mesh_core::airtime::LoRaModulation;
 use mesh_core::wire::LORA_MAX_FRAME_LEN;
 
-/// Semtech SX1262 SPI Command Opcodes (Datasheet Rev 2.1 Section 13).
+/// Semtech SX1262 SPI Command Opcodes & Errata Registers (Datasheet Rev 2.1 §13 & §15).
 pub mod opcodes {
     pub const CLEAR_IRQ_STATUS: u8 = 0x02;
+    pub const CLEAR_DEVICE_ERRORS: u8 = 0x07;
     pub const SET_DIO_IRQ_PARAMS: u8 = 0x08;
+    pub const WRITE_REGISTER: u8 = 0x0D;
     pub const WRITE_BUFFER: u8 = 0x0E;
     pub const GET_IRQ_STATUS: u8 = 0x12;
     pub const GET_RX_BUFFER_STATUS: u8 = 0x13;
     pub const GET_PACKET_STATUS: u8 = 0x14;
+    pub const READ_REGISTER: u8 = 0x1D;
     pub const READ_BUFFER: u8 = 0x1E;
     pub const SET_STANDBY: u8 = 0x80;
     pub const SET_RX: u8 = 0x82;
     pub const SET_TX: u8 = 0x83;
     pub const SET_RF_FREQUENCY: u8 = 0x86;
     pub const SET_CAD_PARAMS: u8 = 0x88;
+    pub const CALIBRATE: u8 = 0x89;
     pub const SET_PACKET_TYPE: u8 = 0x8A;
     pub const SET_MODULATION_PARAMS: u8 = 0x8B;
     pub const SET_PACKET_PARAMS: u8 = 0x8C;
@@ -28,9 +33,16 @@ pub mod opcodes {
     pub const SET_BUFFER_BASE_ADDRESS: u8 = 0x8F;
     pub const SET_RX_DUTY_CYCLE: u8 = 0x94;
     pub const SET_PA_CONFIG: u8 = 0x95;
+    pub const SET_REGULATOR_MODE: u8 = 0x96;
     pub const SET_DIO3_AS_TCXO_CTRL: u8 = 0x97;
+    pub const CALIBRATE_IMAGE: u8 = 0x98;
     pub const SET_DIO2_AS_RF_SWITCH_CTRL: u8 = 0x9D;
     pub const SET_CAD: u8 = 0xC5;
+
+    /// Semtech SX1262 Errata §15.1: 500 kHz LoRa BW Sensitivity Optimization register.
+    pub const REG_TX_MODULATION: u16 = 0x0889;
+    /// Semtech SX1262 Errata §15.2: Better Resistance to Antenna Mismatch PA clamp register.
+    pub const REG_TX_CLAMP_CONFIG: u16 = 0x08D8;
 }
 
 pub const IRQ_TX_DONE: u16 = 1 << 0;
@@ -40,31 +52,49 @@ pub const IRQ_CAD_DONE: u16 = 1 << 7;
 pub const IRQ_CAD_DETECTED: u16 = 1 << 8;
 pub const IRQ_TIMEOUT: u16 = 1 << 9;
 
+/// Zero-cost no-op `DelayNs` adapter for host unit tests without hardware timers.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HostNoopDelay;
+
+impl DelayNs for HostNoopDelay {
+    fn delay_ns(&mut self, _ns: u32) {}
+}
+
 /// Sub-GHz unlicensed ISM regulatory region table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RfRegion {
-    /// FCC Part 15.247 North America (902.0–928.0 MHz, max +22 dBm integrated SX1262 PA / +30 dBm ext PA).
+    /// FCC Part 15.247 North America (902.0–928.0 MHz, >= 500 kHz DTS channels, max +22 dBm SX1262 PA).
     Us915,
-    /// Australia / New Zealand (915.0–928.0 MHz).
+    /// Australia / New Zealand (915.0–928.0 MHz, 500 kHz DTS channels).
     Au915,
-    /// ETSI EN 300 220 Europe (869.4–869.65 MHz high-power 27 dBm / 10% sub-band).
+    /// ETSI EN 300 220 Europe (869.4–869.65 MHz 250 kHz sub-band).
     Eu868,
 }
 
 impl RfRegion {
-    /// Computes deterministic channel center frequency in Hz from a slot index (`0..64` on US915).
+    /// Computes deterministic channel center frequency in Hz from a slot index (`D-04`, `D-06`),
+    /// preserving `>= 500 kHz` guard from ISM band edges for `500 kHz` DTS channels.
     pub const fn channel_freq_hz(self, slot: u8) -> u32 {
         match self {
             Self::Us915 => {
-                // 64 x 250 kHz channels centered from 903.0 MHz to 926.75 MHz inside 902–928 MHz ISM.
-                let idx = (slot % 64) as u32;
-                903_000_000 + (idx * 375_000) % 24_000_000
+                // 48 non-overlapping 500 kHz DTS channels centered 902.75 MHz .. 926.25 MHz
+                // (occupied +-250 kHz spectrum stays strictly inside 902.50..926.50 MHz).
+                let idx = (slot % 48) as u32;
+                902_750_000 + (idx * 500_000)
             }
             Self::Au915 => {
-                let idx = (slot % 32) as u32;
-                915_500_000 + (idx * 375_000) % 12_000_000
+                // 23 non-overlapping 500 kHz DTS channels centered 915.75 MHz .. 926.75 MHz
+                let idx = (slot % 23) as u32;
+                915_750_000 + (idx * 500_000)
             }
             Self::Eu868 => 869_525_000,
+        }
+    }
+
+    pub const fn image_cal_bytes(self) -> (u8, u8) {
+        match self {
+            Self::Us915 | Self::Au915 => (0xE1, 0xE9), // 902–928 MHz band image calibration
+            Self::Eu868 => (0xD7, 0xDB),               // 863–870 MHz band image calibration
         }
     }
 
@@ -98,23 +128,19 @@ pub enum RadioError<SpiE, PinE> {
     FrameTooLarge,
 }
 
-/// Portable `#![no_std]` async Semtech SX1262 driver for `nRF52840` (`RAK4631`) and `ESP32-S3` (`Heltec V3`).
-pub struct Sx1262Radio<SPI, NRST, BUSY, DIO1> {
+/// Portable `#![no_std]` async Semtech SX1262 driver for `nRF52840` (`RAK4631`) and `ESP32-S3` (`Heltec V3`),
+/// implementing full Semtech Rev 2.1 datasheet bring-up and Errata §15.1 / §15.2 workarounds (`D-07`, `D-08`).
+pub struct Sx1262Radio<SPI, NRST, BUSY, DIO1, DELAY = HostNoopDelay> {
     spi: SPI,
     nrst: NRST,
     busy: BUSY,
     dio1: DIO1,
+    delay: DELAY,
     region: RfRegion,
     modulation: LoRaModulation,
 }
 
-impl<SPI, NRST, BUSY, DIO1, SpiE, PinE> Sx1262Radio<SPI, NRST, BUSY, DIO1>
-where
-    SPI: SpiDevice<Error = SpiE>,
-    NRST: OutputPin<Error = PinE>,
-    BUSY: Wait<Error = PinE>,
-    DIO1: Wait<Error = PinE>,
-{
+impl<SPI, NRST, BUSY, DIO1> Sx1262Radio<SPI, NRST, BUSY, DIO1, HostNoopDelay> {
     pub fn new(
         spi: SPI,
         nrst: NRST,
@@ -128,58 +154,153 @@ where
             nrst,
             busy,
             dio1,
+            delay: HostNoopDelay,
             region,
             modulation,
         }
+    }
+}
+
+impl<SPI, NRST, BUSY, DIO1, DELAY, SpiE, PinE> Sx1262Radio<SPI, NRST, BUSY, DIO1, DELAY>
+where
+    SPI: SpiDevice<Error = SpiE>,
+    NRST: OutputPin<Error = PinE>,
+    BUSY: Wait<Error = PinE>,
+    DIO1: Wait<Error = PinE>,
+    DELAY: DelayNs,
+{
+    pub fn new_with_delay(
+        spi: SPI,
+        nrst: NRST,
+        busy: BUSY,
+        dio1: DIO1,
+        delay: DELAY,
+        region: RfRegion,
+        modulation: LoRaModulation,
+    ) -> Self {
+        Self {
+            spi,
+            nrst,
+            busy,
+            dio1,
+            delay,
+            region,
+            modulation,
+        }
+    }
+
+    pub const fn modulation(&self) -> LoRaModulation {
+        self.modulation
     }
 
     async fn wait_ready(&mut self) -> Result<(), RadioError<SpiE, PinE>> {
         self.busy.wait_for_low().await.map_err(RadioError::Pin)
     }
 
-    /// Initializes TCXO (DIO3 1.8V on RAK4631/Heltec V3), DIO2 RF switch, +22 dBm high-efficiency PA,
-    /// US915 channel frequency, and LoRa SF9/SF11 modulation parameters.
+    async fn read_register(&mut self, addr: u16) -> Result<u8, RadioError<SpiE, PinE>> {
+        let a = addr.to_be_bytes();
+        let mut cmd = [opcodes::READ_REGISTER, a[0], a[1], 0x00, 0x00];
+        self.wait_ready().await?;
+        self.spi
+            .transaction(&mut [Operation::TransferInPlace(&mut cmd)])
+            .await
+            .map_err(RadioError::Spi)?;
+        Ok(cmd[4])
+    }
+
+    async fn write_register(&mut self, addr: u16, val: u8) -> Result<(), RadioError<SpiE, PinE>> {
+        let a = addr.to_be_bytes();
+        self.wait_ready().await?;
+        self.spi
+            .write(&[opcodes::WRITE_REGISTER, a[0], a[1], val])
+            .await
+            .map_err(RadioError::Spi)
+    }
+
+    /// Full Semtech SX1262 Rev 2.1 datasheet + Errata §15.1 & §15.2 hardware bring-up (`D-07`):
+    /// 1. `200 us` active-LOW `NRESET` pulse (`>= 100 us` spec) + `BUSY` wait.
+    /// 2. `STDBY_RC` + `SetRegulatorMode(0x01)` high-efficiency DC-DC buck (`118 mA` TX, `4.6 mA` RX).
+    /// 3. `DIO3` `1.8V` TCXO enable (`5 ms` stabilization) followed by mandatory `Calibrate(0x7F)`
+    ///    and `ClearDeviceErrors` (`XOSC_START_ERR` clear) + band-matched `CalibrateImage`.
+    /// 4. `DIO2` RF switch, `LoRa` packet engine, Errata §15.2 `TxClampConfig (0x08D8 |= 0x1E)`,
+    ///    `+22 dBm` PA configuration, channel PLL lock, and Errata §15.1 `500 kHz` modulation config.
     pub async fn init(&mut self, default_slot: u8) -> Result<(), RadioError<SpiE, PinE>> {
         self.nrst.set_low().map_err(RadioError::Pin)?;
+        self.delay.delay_us(200);
         self.nrst.set_high().map_err(RadioError::Pin)?;
+        self.delay.delay_us(150);
         self.wait_ready().await?;
 
-        // STDBY_RC
+        // 1. STDBY_RC
         self.spi
             .write(&[opcodes::SET_STANDBY, 0x00])
             .await
             .map_err(RadioError::Spi)?;
-        // DIO3 as 1.8V TCXO supply (5ms startup delay = 320 * 15.625us = 0x000140)
+
+        // 2. Enable internal DC-DC buck regulator (0x01) instead of LDO default!
+        self.wait_ready().await?;
+        self.spi
+            .write(&[opcodes::SET_REGULATOR_MODE, 0x01])
+            .await
+            .map_err(RadioError::Spi)?;
+
+        // 3. DIO3 as 1.8V TCXO supply (5ms startup delay = 320 * 15.625us = 0x000140)
         self.wait_ready().await?;
         self.spi
             .write(&[opcodes::SET_DIO3_AS_TCXO_CTRL, 0x02, 0x00, 0x01, 0x40])
             .await
             .map_err(RadioError::Spi)?;
-        // DIO2 automatic RF TX/RX switch
+
+        // 4. Mandatory post-TCXO full block calibration (RC64k, RC13M, PLL, ADC, Image = 0x7F) + ClearDeviceErrors
+        self.wait_ready().await?;
+        self.spi
+            .write(&[opcodes::CALIBRATE, 0x7F])
+            .await
+            .map_err(RadioError::Spi)?;
+        self.wait_ready().await?;
+        self.spi
+            .write(&[opcodes::CLEAR_DEVICE_ERRORS, 0x00, 0x00])
+            .await
+            .map_err(RadioError::Spi)?;
+
+        // 5. Regional ISM image rejection calibration (902-928 MHz -> 0xE1, 0xE9)
+        let (im1, im2) = self.region.image_cal_bytes();
+        self.wait_ready().await?;
+        self.spi
+            .write(&[opcodes::CALIBRATE_IMAGE, im1, im2])
+            .await
+            .map_err(RadioError::Spi)?;
+
+        // 6. DIO2 automatic RF TX/RX switch
         self.wait_ready().await?;
         self.spi
             .write(&[opcodes::SET_DIO2_AS_RF_SWITCH_CTRL, 0x01])
             .await
             .map_err(RadioError::Spi)?;
-        // PacketType = LoRa (0x01)
+
+        // 7. PacketType = LoRa (0x01) & FIFO base addresses
         self.wait_ready().await?;
         self.spi
             .write(&[opcodes::SET_PACKET_TYPE, 0x01])
             .await
             .map_err(RadioError::Spi)?;
-        // Buffer base addresses: TX=0x00, RX=0x00
         self.wait_ready().await?;
         self.spi
             .write(&[opcodes::SET_BUFFER_BASE_ADDRESS, 0x00, 0x00])
             .await
             .map_err(RadioError::Spi)?;
-        // SX1262 optimal +22 dBm PA config: paDutyCycle=0x04, hpMax=0x07, deviceSel=0x00 (SX1262), paLut=0x01
+
+        // 8. Semtech SX1262 Errata §15.2: PA Over-Voltage Clamp Protection (0x08D8 |= 0x1E)
+        let clamp = self.read_register(opcodes::REG_TX_CLAMP_CONFIG).await?;
+        self.write_register(opcodes::REG_TX_CLAMP_CONFIG, clamp | 0x1E)
+            .await?;
+
+        // 9. SX1262 optimal +22 dBm PA config: paDutyCycle=0x04, hpMax=0x07, deviceSel=0x00, paLut=0x01
         self.wait_ready().await?;
         self.spi
             .write(&[opcodes::SET_PA_CONFIG, 0x04, 0x07, 0x00, 0x01])
             .await
             .map_err(RadioError::Spi)?;
-        // TX Power clamped to regional limit (+22 dBm), rampTime = 200us (0x04)
         let dbm = self.region.max_sx1262_tx_dbm() as u8;
         self.wait_ready().await?;
         self.spi
@@ -216,7 +337,7 @@ where
             125_000 => 0x04,
             250_000 => 0x05,
             500_000 => 0x06,
-            _ => 0x05,
+            _ => 0x06,
         };
         let cr_reg = m.coding_rate_denom.saturating_sub(4).clamp(1, 4);
         let ldro = u8::from(m.low_data_rate_opt);
@@ -230,13 +351,24 @@ where
                 ldro,
             ])
             .await
-            .map_err(RadioError::Spi)
+            .map_err(RadioError::Spi)?;
+
+        // Semtech SX1262 Errata §15.1: Clear bit 2 of RegTxModulation (0x0889) for 500 kHz LoRa BW,
+        // or set bit 2 for < 500 kHz BW (`D-07`).
+        let tx_mod = self.read_register(opcodes::REG_TX_MODULATION).await?;
+        let patched = if m.bandwidth_hz == 500_000 {
+            tx_mod & !0x04
+        } else {
+            tx_mod | 0x04
+        };
+        self.write_register(opcodes::REG_TX_MODULATION, patched)
+            .await
     }
 
     /// Runs hardware Channel Activity Detection (4-symbol LoRa CAD) prior to transmitting!
     pub async fn channel_clear_cad(&mut self) -> Result<bool, RadioError<SpiE, PinE>> {
         self.clear_irq(0xFFFF).await?;
-        let irq_mask = (IRQ_CAD_DONE | IRQ_CAD_DETECTED).to_be_bytes();
+        let irq_mask = (IRQ_CAD_DONE | IRQ_CAD_DETECTED | IRQ_TIMEOUT).to_be_bytes();
         self.wait_ready().await?;
         self.spi
             .write(&[
@@ -252,7 +384,6 @@ where
             ])
             .await
             .map_err(RadioError::Spi)?;
-        // CAD_ON_4_SYMB (0x02), cadDetPeak = SF + 13, cadDetMin = 10, CAD_ONLY (0x00)
         let peak = self.modulation.spreading_factor + 13;
         self.wait_ready().await?;
         self.spi
@@ -268,10 +399,13 @@ where
         self.dio1.wait_for_high().await.map_err(RadioError::Pin)?;
         let irq = self.read_irq().await?;
         self.clear_irq(0xFFFF).await?;
+        if (irq & IRQ_TIMEOUT) != 0 {
+            return Err(RadioError::Timeout);
+        }
         Ok((irq & IRQ_CAD_DETECTED) == 0)
     }
 
-    /// Transmits a CellFall wire frame (`<= 220 bytes`) after verifying hardware CAD is clear.
+    /// Transmits a CellFall™ wire frame (`<= 220 bytes`, `ToA <= 285 ms < 400 ms` FCC §15.247) after CAD check.
     pub async fn transmit_frame(&mut self, frame: &[u8]) -> Result<(), RadioError<SpiE, PinE>> {
         if frame.len() > LORA_MAX_FRAME_LEN {
             return Err(RadioError::FrameTooLarge);
@@ -281,7 +415,6 @@ where
         }
 
         let pre = self.modulation.preamble_symbols.to_be_bytes();
-        // Explicit header (0x00), payload_len, CRC ON (0x01), Standard IQ (0x00)
         self.wait_ready().await?;
         self.spi
             .write(&[
@@ -324,10 +457,10 @@ where
             .await
             .map_err(RadioError::Spi)?;
 
-        // 3-second hardware watchdog TX timeout (192,000 * 15.625us = 0x02EE00)
+        // 1-second hardware watchdog TX timeout (64,000 * 15.625us = 0x00FA00)
         self.wait_ready().await?;
         self.spi
-            .write(&[opcodes::SET_TX, 0x02, 0xEE, 0x00])
+            .write(&[opcodes::SET_TX, 0x00, 0xFA, 0x00])
             .await
             .map_err(RadioError::Spi)?;
 
@@ -341,14 +474,15 @@ where
         }
     }
 
-    /// Enters ultra-low-power SX1262 RX Duty-Cycle mode (~4.8–9.5 mA combined system current on nRF52840!)
-    /// and awaits the next incoming LoRa packet.
+    /// Enters Semtech AN1200.36 preamble-matched RX Duty-Cycle mode (`rxPeriod = 6.0 ms`, `sleepPeriod = 6.0 ms`)
+    /// so `2 * T_rx + T_sleep = 18.0 ms < 20.7 ms` (`16-symbol` `DTS_SF9_500K` preamble, `D-08`)!
     pub async fn receive_duty_cycle(
         &mut self,
         out_buf: &mut [u8; LORA_MAX_FRAME_LEN],
     ) -> Result<RxMetadata, RadioError<SpiE, PinE>> {
+        self.configure_rx_packet_params().await?;
         self.clear_irq(0xFFFF).await?;
-        let mask = (IRQ_RX_DONE | IRQ_CRC_ERR).to_be_bytes();
+        let mask = (IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_TIMEOUT).to_be_bytes();
         self.wait_ready().await?;
         self.spi
             .write(&[
@@ -365,24 +499,88 @@ where
             .await
             .map_err(RadioError::Spi)?;
 
-        // Duty cycle: rxPeriod=3ms (192 steps), sleepPeriod=5ms (320 steps) -> catches 8-12 symbol preamble reliably!
+        // rxPeriod = 6.0 ms (384 * 15.625us = 0x000180), sleepPeriod = 6.0 ms (0x000180)
         self.wait_ready().await?;
         self.spi
             .write(&[
                 opcodes::SET_RX_DUTY_CYCLE,
                 0x00,
-                0x00,
-                0xC0,
+                0x01,
+                0x80,
                 0x00,
                 0x01,
-                0x40,
+                0x80,
             ])
             .await
             .map_err(RadioError::Spi)?;
 
+        self.finish_rx_readout(out_buf).await
+    }
+
+    /// Bounded continuous RX slice (`timeout_ms <= 262_000 ms`) using SX1262 hardware `SetRx` RTC timer
+    /// so firmware loops always return periodically to service `poll_timers` and `originate_announce` (`B-02`).
+    pub async fn receive_bounded(
+        &mut self,
+        timeout_ms: u32,
+        out_buf: &mut [u8; LORA_MAX_FRAME_LEN],
+    ) -> Result<RxMetadata, RadioError<SpiE, PinE>> {
+        self.configure_rx_packet_params().await?;
+        self.clear_irq(0xFFFF).await?;
+        let mask = (IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_TIMEOUT).to_be_bytes();
+        self.wait_ready().await?;
+        self.spi
+            .write(&[
+                opcodes::SET_DIO_IRQ_PARAMS,
+                mask[0],
+                mask[1],
+                mask[0],
+                mask[1],
+                0,
+                0,
+                0,
+                0,
+            ])
+            .await
+            .map_err(RadioError::Spi)?;
+
+        let steps = (timeout_ms.clamp(10, 260_000).saturating_mul(64)).min(0x00FF_FFFE);
+        let sb = steps.to_be_bytes();
+        self.wait_ready().await?;
+        self.spi
+            .write(&[opcodes::SET_RX, sb[1], sb[2], sb[3]])
+            .await
+            .map_err(RadioError::Spi)?;
+
+        self.finish_rx_readout(out_buf).await
+    }
+
+    async fn configure_rx_packet_params(&mut self) -> Result<(), RadioError<SpiE, PinE>> {
+        let pre = self.modulation.preamble_symbols.to_be_bytes();
+        self.wait_ready().await?;
+        self.spi
+            .write(&[
+                opcodes::SET_PACKET_PARAMS,
+                pre[0],
+                pre[1],
+                0x00,
+                LORA_MAX_FRAME_LEN as u8,
+                0x01,
+                0x00,
+            ])
+            .await
+            .map_err(RadioError::Spi)
+    }
+
+    async fn finish_rx_readout(
+        &mut self,
+        out_buf: &mut [u8; LORA_MAX_FRAME_LEN],
+    ) -> Result<RxMetadata, RadioError<SpiE, PinE>> {
         self.dio1.wait_for_high().await.map_err(RadioError::Pin)?;
         let irq = self.read_irq().await?;
         self.clear_irq(0xFFFF).await?;
+        if (irq & IRQ_TIMEOUT) != 0 {
+            return Err(RadioError::Timeout);
+        }
         if (irq & IRQ_CRC_ERR) != 0 {
             return Err(RadioError::CrcError);
         }
@@ -447,15 +645,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn us915_channels_stay_strictly_inside_fcc_part_15_band() {
+    fn us915_500khz_dts_channels_stay_strictly_inside_fcc_part_15_band_with_guard() {
         for slot in 0..64 {
             let hz = RfRegion::Us915.channel_freq_hz(slot);
+            // Center frequency +- 250 kHz must stay strictly inside 902.0..=928.0 MHz!
             assert!(
                 (902_500_000..=927_500_000).contains(&hz),
-                "slot {slot} out of FCC 902-928 MHz band: {hz}"
+                "slot {slot} out of FCC 902-928 MHz 500kHz guard band: {hz}"
             );
         }
-        // 915.0 MHz -> 915e6 * 2^25 / 32e6 = 959,447,040 steps
         assert_eq!(freq_hz_to_pll_steps(915_000_000), 959_447_040);
+        // Verify max 220B LoRa frame ToA on DTS_SF9_500K (16-sym preamble) is < 400 ms FCC dwell limit!
+        let max_toa_us = LoRaModulation::DTS_SF9_500K.time_on_air_us(LORA_MAX_FRAME_LEN);
+        assert!(
+            max_toa_us < 400_000,
+            "220B DTS_SF9_500K ToA {max_toa_us} us must be < 400,000 us"
+        );
+        // Verify Semtech AN1200.36 RX duty-cycle lock invariant: T_preamble > 2*T_rx + T_sleep (18.0 ms)
+        let t_sym_us = ((1u64 << 9) * 1_000_000) / 500_000;
+        let t_preamble_us =
+            (LoRaModulation::DTS_SF9_500K.preamble_symbols as u64) * t_sym_us;
+        assert!(
+            t_preamble_us + (4 * t_sym_us) > 18_000,
+            "Preamble duration must exceed 2*6ms + 6ms = 18ms duty cycle window"
+        );
     }
 }

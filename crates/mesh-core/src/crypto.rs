@@ -8,11 +8,15 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
 use crate::wire::{DestinationId, WireError};
 
-/// Fixed 32-byte domain key used to key-hash normalized E.164 phone numbers inside offline certs.
-pub const PHONE_ATTESTATION_DOMAIN_KEY: &[u8; 32] = b"cellfall.e164.attestation.v1.key";
-
-/// Default 16-bit BLAKE3 micro-Proof-of-Work required on unverified `P2Public` frames.
+/// Default 16-bit BLAKE3 micro-Proof-of-Work required on frames from unverified sources.
 pub const DEFAULT_PUBLIC_POW_BITS: u8 = 16;
+
+/// Number of words in a `96-bit` (`12-byte`) salted memory-hard Captive-Portal transfer phrase (`A-03`).
+pub const TRANSFER_PHRASE_WORDS: usize = 12;
+
+/// Memory-hard `#![no_std]` Balloon-style mixing parameters (`32 KiB` = `1024 x 32B` blocks, `8` passes = `8,192` dependent mixes).
+const BALLOON_BLOCKS: usize = 1024;
+const BALLOON_PASSES: u32 = 8;
 
 /// 3-tier offline contact verification badge displayed in native & captive-portal UIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -37,7 +41,54 @@ pub enum CryptoError {
     InsufficientProofOfWork,
 }
 
-/// Node cryptographic identity (`Ed25519` signing + `X25519` Diffie-Hellman) derived from a 32B seed.
+/// `#![no_std]` Balloon-style `32 KiB` memory-hard KDF (`A-03`, `A-04`).
+/// Defeats GPU register-only brute-force and rainbow tables while fitting inside `nRF52840` / `WASM` RAM budgets.
+pub fn balloon_kdf_32k(domain: &[u8], salt: &[u8], secret: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(BALLOON_BLOCKS);
+    let mut counter = 0u32;
+
+    // 1. Expand phase
+    let mut h0 = blake3::Hasher::new();
+    h0.update(domain);
+    h0.update(&counter.to_le_bytes());
+    h0.update(salt);
+    h0.update(secret);
+    buf.push(*h0.finalize().as_bytes());
+    counter += 1;
+
+    for i in 1..BALLOON_BLOCKS {
+        let mut h = blake3::Hasher::new();
+        h.update(domain);
+        h.update(&counter.to_le_bytes());
+        h.update(&buf[i - 1]);
+        buf.push(*h.finalize().as_bytes());
+        counter += 1;
+    }
+
+    // 2. Data-dependent random-access mixing passes
+    for pass in 0..BALLOON_PASSES {
+        for i in 0..BALLOON_BLOCKS {
+            let prev = buf[(i + BALLOON_BLOCKS - 1) % BALLOON_BLOCKS];
+            let dep_idx = (u32::from_le_bytes([prev[0], prev[1], prev[2], prev[3]]) as usize
+                ^ ((pass as usize) * 131 + i * 17))
+                % BALLOON_BLOCKS;
+            let other = buf[dep_idx];
+
+            let mut hm = blake3::Hasher::new();
+            hm.update(&counter.to_le_bytes());
+            hm.update(salt);
+            hm.update(&prev);
+            hm.update(&buf[i]);
+            hm.update(&other);
+            buf[i] = *hm.finalize().as_bytes();
+            counter = counter.wrapping_add(1);
+        }
+    }
+
+    buf[BALLOON_BLOCKS - 1]
+}
+
+/// Node cryptographic identity (`Ed25519` signing + `X25519` Diffie-Hellman) derived from a 32B CSPRNG seed.
 #[derive(Clone)]
 pub struct IdentityKeypair {
     master_seed: [u8; 32],
@@ -68,17 +119,30 @@ impl IdentityKeypair {
         }
     }
 
-    /// Key-stretches a 6-word Captive-Portal quick emergency phrase (65,536 BLAKE3 rounds)
-    /// so iOS Captive Network Assistant users can hand off keys to full Safari without cloud servers.
-    pub fn from_quick_phrase(phrase: &str) -> Result<Self, CryptoError> {
-        let mut indices = [0u8; 6];
+    /// Encodes `12` random bytes (`96 bits` of entropy, `bytes[0..4]` acting as per-phrase salt)
+    /// into a `12-word` Captive-Portal transfer/backup phrase (`A-03`).
+    pub fn encode_transfer_phrase(entropy_12b: &[u8; TRANSFER_PHRASE_WORDS]) -> String {
+        let mut s = String::with_capacity(84);
+        for (i, &b) in entropy_12b.iter().enumerate() {
+            if i > 0 {
+                s.push('-');
+            }
+            s.push_str(EMERGENCY_WORDLIST[b as usize]);
+        }
+        s
+    }
+
+    /// Stretches a `12-word` (`96-bit`) Captive-Portal transfer phrase using the `32 KiB` Balloon KDF
+    /// with the first 4 phrase bytes bound as an explicit per-identity salt (`A-03`).
+    pub fn from_transfer_phrase(phrase: &str) -> Result<Self, CryptoError> {
+        let mut indices = [0u8; TRANSFER_PHRASE_WORDS];
         let mut count = 0usize;
         for token in phrase.split(|c: char| c.is_whitespace() || c == '-') {
             let trimmed = token.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if count >= 6 {
+            if count >= TRANSFER_PHRASE_WORDS {
                 return Err(CryptoError::InvalidSeedPhrase);
             }
             let lower = trimmed.to_ascii_lowercase();
@@ -89,31 +153,13 @@ impl IdentityKeypair {
             indices[count] = idx as u8;
             count += 1;
         }
-        if count != 6 {
+        if count != TRANSFER_PHRASE_WORDS {
             return Err(CryptoError::InvalidSeedPhrase);
         }
 
-        let mut state = blake3::derive_key("cellfall.quickphrase.v1.init", &indices);
-        for round in 0u32..65_536 {
-            let mut h = blake3::Hasher::new();
-            h.update(&state);
-            h.update(&indices);
-            h.update(&round.to_le_bytes());
-            state = *h.finalize().as_bytes();
-        }
-        Ok(Self::from_seed(state))
-    }
-
-    /// Deterministic 6-word quick recovery phrase derived from the first 6 bytes of a seed.
-    pub fn encode_quick_phrase(entropy_6b: &[u8; 6]) -> String {
-        let mut s = String::with_capacity(42);
-        for (i, &b) in entropy_6b.iter().enumerate() {
-            if i > 0 {
-                s.push('-');
-            }
-            s.push_str(EMERGENCY_WORDLIST[b as usize]);
-        }
-        s
+        let per_phrase_salt = &indices[0..4];
+        let seed = balloon_kdf_32k(b"cellfall.transferphrase.v2", per_phrase_salt, &indices);
+        Ok(Self::from_seed(seed))
     }
 
     pub const fn master_seed(&self) -> &[u8; 32] {
@@ -148,12 +194,14 @@ pub fn compute_destination_id(ed25519_pub: &[u8; 32], x25519_pub: &[u8; 32]) -> 
     DestinationId(id)
 }
 
-/// Signed discovery `ANNOUNCE` payload (`<= 159 bytes`, fits in a single 176B LoRa frame).
+/// Signed discovery `ANNOUNCE` payload (`<= 162 bytes`, fits in a single `172 B` `Wire v2` LoRa payload)
+/// carrying a monotonic `announce_seq` to defeat replay & hop-count forgery (`B-08`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnnouncePayload {
     pub ed25519_pub: [u8; 32],
     pub x25519_pub: [u8; 32],
     pub capabilities: u8,
+    pub announce_seq: u32,
     pub timestamp_s: u32,
     pub alias: String,
     pub signature: [u8; 64],
@@ -169,23 +217,33 @@ impl AnnouncePayload {
     pub fn sign_new(
         id: &IdentityKeypair,
         capabilities: u8,
+        announce_seq: u32,
         timestamp_s: u32,
         alias: &str,
     ) -> Self {
-        let alias_bytes = alias.as_bytes();
-        let trimmed_len = alias_bytes.len().min(24);
-        let clean_alias = core::str::from_utf8(&alias_bytes[..trimmed_len])
-            .unwrap_or("node");
+        let mut trimmed_len = alias.len().min(24);
+        while trimmed_len > 0 && !alias.is_char_boundary(trimmed_len) {
+            trimmed_len -= 1;
+        }
+        let clean_alias = &alias[..trimmed_len];
         let ed25519_pub = id.ed25519_public_bytes();
         let x25519_pub = id.x25519_public_bytes();
 
-        let body = Self::signing_body(&ed25519_pub, &x25519_pub, capabilities, timestamp_s, clean_alias);
+        let body = Self::signing_body(
+            &ed25519_pub,
+            &x25519_pub,
+            capabilities,
+            announce_seq,
+            timestamp_s,
+            clean_alias,
+        );
         let signature = id.sign(&body);
 
         Self {
             ed25519_pub,
             x25519_pub,
             capabilities,
+            announce_seq,
             timestamp_s,
             alias: String::from(clean_alias),
             signature,
@@ -196,15 +254,17 @@ impl AnnouncePayload {
         ed25519_pub: &[u8; 32],
         x25519_pub: &[u8; 32],
         capabilities: u8,
+        announce_seq: u32,
         timestamp_s: u32,
         alias: &str,
     ) -> Vec<u8> {
         let ab = alias.as_bytes();
-        let mut v = Vec::with_capacity(32 + 32 + 1 + 4 + 1 + ab.len() + 18);
-        v.extend_from_slice(b"cellfall.announce1");
+        let mut v = Vec::with_capacity(32 + 32 + 1 + 4 + 4 + 1 + ab.len() + 18);
+        v.extend_from_slice(b"cellfall.announce2");
         v.extend_from_slice(ed25519_pub);
         v.extend_from_slice(x25519_pub);
         v.push(capabilities);
+        v.extend_from_slice(&announce_seq.to_be_bytes());
         v.extend_from_slice(&timestamp_s.to_be_bytes());
         v.push(ab.len() as u8);
         v.extend_from_slice(ab);
@@ -223,6 +283,7 @@ impl AnnouncePayload {
             &self.ed25519_pub,
             &self.x25519_pub,
             self.capabilities,
+            self.announce_seq,
             self.timestamp_s,
             &self.alias,
         );
@@ -232,10 +293,11 @@ impl AnnouncePayload {
 
     pub fn encode(&self) -> Vec<u8> {
         let ab = self.alias.as_bytes();
-        let mut out = Vec::with_capacity(70 + ab.len() + 64);
+        let mut out = Vec::with_capacity(74 + ab.len() + 64);
         out.extend_from_slice(&self.ed25519_pub);
         out.extend_from_slice(&self.x25519_pub);
         out.push(self.capabilities);
+        out.extend_from_slice(&self.announce_seq.to_be_bytes());
         out.extend_from_slice(&self.timestamp_s.to_be_bytes());
         out.push(ab.len() as u8);
         out.extend_from_slice(ab);
@@ -244,7 +306,7 @@ impl AnnouncePayload {
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, WireError> {
-        if buf.len() < 32 + 32 + 1 + 4 + 1 + 64 {
+        if buf.len() < 32 + 32 + 1 + 4 + 4 + 1 + 64 {
             return Err(WireError::MalformedPayload);
         }
         let mut ed25519_pub = [0u8; 32];
@@ -252,19 +314,21 @@ impl AnnouncePayload {
         let mut x25519_pub = [0u8; 32];
         x25519_pub.copy_from_slice(&buf[32..64]);
         let capabilities = buf[64];
-        let timestamp_s = u32::from_be_bytes([buf[65], buf[66], buf[67], buf[68]]);
-        let alias_len = buf[69] as usize;
-        if alias_len > 24 || buf.len() != 70 + alias_len + 64 {
+        let announce_seq = u32::from_be_bytes([buf[65], buf[66], buf[67], buf[68]]);
+        let timestamp_s = u32::from_be_bytes([buf[69], buf[70], buf[71], buf[72]]);
+        let alias_len = buf[73] as usize;
+        if alias_len > 24 || buf.len() != 74 + alias_len + 64 {
             return Err(WireError::MalformedPayload);
         }
-        let alias_str = core::str::from_utf8(&buf[70..70 + alias_len])
+        let alias_str = core::str::from_utf8(&buf[74..74 + alias_len])
             .map_err(|_| WireError::MalformedPayload)?;
         let mut signature = [0u8; 64];
-        signature.copy_from_slice(&buf[70 + alias_len..]);
+        signature.copy_from_slice(&buf[74 + alias_len..]);
         Ok(Self {
             ed25519_pub,
             x25519_pub,
             capabilities,
+            announce_seq,
             timestamp_s,
             alias: String::from(alias_str),
             signature,
@@ -272,21 +336,39 @@ impl AnnouncePayload {
     }
 }
 
-/// Dual-X25519 Authenticated End-to-End Encryption (`ephemeral-static || static-static`).
-/// Overhead is just `48 bytes` (`32B ephem_pub + 16B Poly1305 tag`), leaving `128 bytes` of
-/// plaintext per unfragmented 220-byte LoRa frame while providing sender authentication and
-/// per-packet ephemeral forward uniqueness without prior interactive round-trips!
+/// Hedged Dual-X25519 Authenticated End-to-End Encryption (`ephemeral-static || static-static`).
+///
+/// Overhead is `48 bytes` (`32B ephem_pub + 16B Poly1305 tag`).
+/// - **Nonce-Misuse Hedging (`A-01`)**: Mixes `caller_entropy`, `sender.master_seed`, `recipient_pub`, `aad`,
+///   and `BLAKE3(plaintext)` into the ephemeral X25519 secret scalar so even catastrophic caller RNG repetition
+///   never reuses a `(ChaCha20 key, Poly1305 key, nonce)` tuple or leaks `ephem_secret`.
+/// - **Explicit Sender & AAD Binding (`A-06`)**: Binds `(ephem_pub, sender_pub, recipient_pub, dh_es, dh_ss, aad)`
+///   into the BLAKE3 XOF key schedule.
 pub const AEAD_OVERHEAD: usize = 32 + 16;
+pub const SIGNED_AEAD_OVERHEAD: usize = AEAD_OVERHEAD + 64;
 
 pub fn seal_message(
     sender: &IdentityKeypair,
     recipient_x25519_pub: &[u8; 32],
-    ephemeral_random: [u8; 32],
+    caller_entropy: [u8; 32],
     aad: &[u8],
     plaintext: &[u8],
 ) -> Vec<u8> {
     let recipient_pk = X25519PublicKey::from(*recipient_x25519_pub);
-    let ephem_secret = StaticSecret::from(ephemeral_random);
+    let sender_pub = sender.x25519_public_bytes();
+
+    // Synthetic hedged ephemeral scalar prevents two-time-pad / Poly1305 reuse under faulty caller entropy (A-01).
+    let mut hedge = blake3::Hasher::new();
+    hedge.update(b"cellfall.hedged.ephem.v2");
+    hedge.update(&caller_entropy);
+    hedge.update(&sender.master_seed);
+    hedge.update(&sender_pub);
+    hedge.update(recipient_x25519_pub);
+    hedge.update(aad);
+    hedge.update(blake3::hash(plaintext).as_bytes());
+    let hedged_scalar = *hedge.finalize().as_bytes();
+
+    let ephem_secret = StaticSecret::from(hedged_scalar);
     let ephem_public = X25519PublicKey::from(&ephem_secret);
 
     let dh_es = ephem_secret.diffie_hellman(&recipient_pk);
@@ -294,9 +376,11 @@ pub fn seal_message(
 
     let (key_bytes, nonce_bytes) = derive_aead_key_nonce(
         ephem_public.as_bytes(),
+        &sender_pub,
         recipient_x25519_pub,
         dh_es.as_bytes(),
         dh_ss.as_bytes(),
+        aad,
     );
 
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&key_bytes));
@@ -331,9 +415,11 @@ pub fn open_message(
 
     let (key_bytes, nonce_bytes) = derive_aead_key_nonce(
         &ephem_bytes,
+        sender_x25519_pub,
         &recipient.x25519_public_bytes(),
         dh_es.as_bytes(),
         dh_ss.as_bytes(),
+        aad,
     );
 
     let ct_len = envelope.len() - AEAD_OVERHEAD;
@@ -347,18 +433,69 @@ pub fn open_message(
     Ok(buffer)
 }
 
+/// KCI-resistant authenticated E2EE wrapper (`A-06`) appending a 64-byte `Ed25519` sender signature
+/// so compromise of `recipient`'s static X25519 key cannot forge messages from verified contacts.
+pub fn seal_signed_message(
+    sender: &IdentityKeypair,
+    recipient_x25519_pub: &[u8; 32],
+    caller_entropy: [u8; 32],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let mut env = seal_message(sender, recipient_x25519_pub, caller_entropy, aad, plaintext);
+    let mut transcript = Vec::with_capacity(20 + aad.len() + env.len());
+    transcript.extend_from_slice(b"cellfall.kci.sig.v2:");
+    transcript.extend_from_slice(aad);
+    transcript.extend_from_slice(&env);
+    let sig = sender.sign(&transcript);
+    env.extend_from_slice(&sig);
+    env
+}
+
+pub fn open_signed_message(
+    recipient: &IdentityKeypair,
+    sender_ed25519_pub: &[u8; 32],
+    sender_x25519_pub: &[u8; 32],
+    aad: &[u8],
+    signed_envelope: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if signed_envelope.len() < SIGNED_AEAD_OVERHEAD {
+        return Err(CryptoError::MalformedEnvelope);
+    }
+    let split = signed_envelope.len() - 64;
+    let env = &signed_envelope[..split];
+    let mut sig_bytes = [0u8; 64];
+    sig_bytes.copy_from_slice(&signed_envelope[split..]);
+
+    let vk = VerifyingKey::from_bytes(sender_ed25519_pub)
+        .map_err(|_| CryptoError::InvalidPublicKey)?;
+    let mut transcript = Vec::with_capacity(20 + aad.len() + env.len());
+    transcript.extend_from_slice(b"cellfall.kci.sig.v2:");
+    transcript.extend_from_slice(aad);
+    transcript.extend_from_slice(env);
+    vk.verify(&transcript, &Signature::from_bytes(&sig_bytes))
+        .map_err(|_| CryptoError::SignatureVerificationFailed)?;
+
+    open_message(recipient, sender_x25519_pub, aad, env)
+}
+
 fn derive_aead_key_nonce(
     ephem_pub: &[u8; 32],
+    sender_pub: &[u8; 32],
     recipient_pub: &[u8; 32],
     dh_es: &[u8; 32],
     dh_ss: &[u8; 32],
+    aad: &[u8],
 ) -> ([u8; 32], [u8; 12]) {
     let mut h = blake3::Hasher::new();
-    h.update(b"cellfall.aead.dual-x25519.v1");
+    h.update(b"cellfall.aead.dual-x25519.v2");
     h.update(ephem_pub);
+    h.update(sender_pub);
     h.update(recipient_pub);
     h.update(dh_es);
     h.update(dh_ss);
+    h.update(&(aad.len() as u32).to_be_bytes());
+    h.update(aad);
     let mut xof = h.finalize_xof();
     let mut key = [0u8; 32];
     let mut nonce = [0u8; 12];
@@ -367,8 +504,8 @@ fn derive_aead_key_nonce(
     (key, nonce)
 }
 
-/// Normalizes human phone strings (`"(503) 555-0199"` -> `"+15035550199"`) and returns 16B keyed hash.
-pub fn normalize_and_hash_phone(raw_phone: &str) -> Option<[u8; 16]> {
+/// Normalizes human phone strings (`"(503) 555-0199"` -> `b"+15035550199"`).
+pub fn normalize_e164_phone(raw_phone: &str) -> Option<Vec<u8>> {
     let mut digits = Vec::with_capacity(16);
     let has_plus = raw_phone.trim_start().starts_with('+');
     for ch in raw_phone.chars() {
@@ -377,31 +514,36 @@ pub fn normalize_and_hash_phone(raw_phone: &str) -> Option<[u8; 16]> {
         }
     }
     if digits.len() == 10 && !has_plus {
-        // Default North America +1 when 10-digit national number is entered.
         let mut na = Vec::with_capacity(12);
         na.push(b'+');
         na.push(b'1');
         na.extend_from_slice(&digits);
-        digits = na;
+        Some(na)
     } else if digits.len() >= 10 && digits.len() <= 15 {
         let mut intl = Vec::with_capacity(digits.len() + 1);
         intl.push(b'+');
         intl.extend_from_slice(&digits);
-        digits = intl;
+        Some(intl)
     } else {
-        return None;
+        None
     }
+}
 
-    let digest = blake3::keyed_hash(PHONE_ATTESTATION_DOMAIN_KEY, &digits);
+/// Computes a salted `32 KiB` Balloon memory-hard 16-byte commitment to an E.164 phone number (`A-04`).
+pub fn compute_salted_phone_commit(phone_salt: &[u8; 16], raw_phone: &str) -> Option<[u8; 16]> {
+    let norm = normalize_e164_phone(raw_phone)?;
+    let full = balloon_kdf_32k(b"cellfall.e164.commit.v2", phone_salt, &norm);
     let mut out = [0u8; 16];
-    out.copy_from_slice(&digest.as_bytes()[..16]);
+    out.copy_from_slice(&full[..16]);
     Some(out)
 }
 
-/// 148-byte pre-outage signed certificate proving ownership of an E.164 phone number 100% offline.
+/// `164-byte` pre-outage signed certificate proving ownership of an E.164 phone number 100% offline,
+/// using a random per-certificate 16-byte salt + `32 KiB` memory-hard commitment (`A-04`, `A-07`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhoneAttestationCert {
-    pub phone_hash: [u8; 16],
+    pub phone_salt: [u8; 16],
+    pub phone_commit: [u8; 16],
     pub ed25519_pub: [u8; 32],
     pub x25519_pub: [u8; 32],
     pub issued_day: u16,
@@ -410,19 +552,24 @@ pub struct PhoneAttestationCert {
 }
 
 impl PhoneAttestationCert {
-    pub const ENCODED_LEN: usize = 16 + 32 + 32 + 2 + 2 + 64; // 148 bytes (fits 176B LoRa MTU!)
+    pub const ENCODED_LEN: usize = 16 + 16 + 32 + 32 + 2 + 2 + 64; // 164 bytes (<= 172B v2 LoRa MTU!)
 
-    pub fn issue(
+    pub fn issue_with_salt(
         issuer_root: &IdentityKeypair,
+        phone_salt: [u8; 16],
         raw_phone: &str,
         subject_ed25519_pub: [u8; 32],
         subject_x25519_pub: [u8; 32],
         issued_day: u16,
         expires_day: u16,
     ) -> Option<Self> {
-        let phone_hash = normalize_and_hash_phone(raw_phone)?;
+        if expires_day < issued_day {
+            return None;
+        }
+        let phone_commit = compute_salted_phone_commit(&phone_salt, raw_phone)?;
         let body = Self::signing_body(
-            &phone_hash,
+            &phone_salt,
+            &phone_commit,
             &subject_ed25519_pub,
             &subject_x25519_pub,
             issued_day,
@@ -430,7 +577,8 @@ impl PhoneAttestationCert {
         );
         let issuer_sig = issuer_root.sign(&body);
         Some(Self {
-            phone_hash,
+            phone_salt,
+            phone_commit,
             ed25519_pub: subject_ed25519_pub,
             x25519_pub: subject_x25519_pub,
             issued_day,
@@ -440,19 +588,21 @@ impl PhoneAttestationCert {
     }
 
     fn signing_body(
-        phone_hash: &[u8; 16],
+        phone_salt: &[u8; 16],
+        phone_commit: &[u8; 16],
         ed25519_pub: &[u8; 32],
         x25519_pub: &[u8; 32],
         issued_day: u16,
         expires_day: u16,
-    ) -> [u8; 104] {
-        let mut b = [0u8; 104];
-        b[0..20].copy_from_slice(b"cellfall.phonecert.1");
-        b[20..36].copy_from_slice(phone_hash);
-        b[36..68].copy_from_slice(ed25519_pub);
-        b[68..100].copy_from_slice(x25519_pub);
-        b[100..102].copy_from_slice(&issued_day.to_be_bytes());
-        b[102..104].copy_from_slice(&expires_day.to_be_bytes());
+    ) -> [u8; 120] {
+        let mut b = [0u8; 120];
+        b[0..20].copy_from_slice(b"cellfall.phonecert.2");
+        b[20..36].copy_from_slice(phone_salt);
+        b[36..52].copy_from_slice(phone_commit);
+        b[52..84].copy_from_slice(ed25519_pub);
+        b[84..116].copy_from_slice(x25519_pub);
+        b[116..118].copy_from_slice(&issued_day.to_be_bytes());
+        b[118..120].copy_from_slice(&expires_day.to_be_bytes());
         b
     }
 
@@ -462,13 +612,14 @@ impl PhoneAttestationCert {
         expected_phone: Option<&str>,
         current_day: u16,
     ) -> Result<DestinationId, CryptoError> {
-        if current_day > self.expires_day {
+        // Enforce both not-before (`issued_day`) and not-after (`expires_day`) bounds (A-07).
+        if current_day < self.issued_day || current_day > self.expires_day {
             return Err(CryptoError::CertificateExpired);
         }
         if let Some(phone_str) = expected_phone {
-            let target_hash =
-                normalize_and_hash_phone(phone_str).ok_or(CryptoError::PhoneMismatch)?;
-            if self.phone_hash.ct_eq(&target_hash).unwrap_u8() != 1 {
+            let target_commit = compute_salted_phone_commit(&self.phone_salt, phone_str)
+                .ok_or(CryptoError::PhoneMismatch)?;
+            if self.phone_commit.ct_eq(&target_commit).unwrap_u8() != 1 {
                 return Err(CryptoError::PhoneMismatch);
             }
         }
@@ -476,7 +627,8 @@ impl PhoneAttestationCert {
             .map_err(|_| CryptoError::InvalidPublicKey)?;
         let sig = Signature::from_bytes(&self.issuer_sig);
         let body = Self::signing_body(
-            &self.phone_hash,
+            &self.phone_salt,
+            &self.phone_commit,
             &self.ed25519_pub,
             &self.x25519_pub,
             self.issued_day,
@@ -490,12 +642,13 @@ impl PhoneAttestationCert {
 
     pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
         let mut out = [0u8; Self::ENCODED_LEN];
-        out[0..16].copy_from_slice(&self.phone_hash);
-        out[16..48].copy_from_slice(&self.ed25519_pub);
-        out[48..80].copy_from_slice(&self.x25519_pub);
-        out[80..82].copy_from_slice(&self.issued_day.to_be_bytes());
-        out[82..84].copy_from_slice(&self.expires_day.to_be_bytes());
-        out[84..148].copy_from_slice(&self.issuer_sig);
+        out[0..16].copy_from_slice(&self.phone_salt);
+        out[16..32].copy_from_slice(&self.phone_commit);
+        out[32..64].copy_from_slice(&self.ed25519_pub);
+        out[64..96].copy_from_slice(&self.x25519_pub);
+        out[96..98].copy_from_slice(&self.issued_day.to_be_bytes());
+        out[98..100].copy_from_slice(&self.expires_day.to_be_bytes());
+        out[100..164].copy_from_slice(&self.issuer_sig);
         out
     }
 
@@ -503,18 +656,21 @@ impl PhoneAttestationCert {
         if buf.len() != Self::ENCODED_LEN {
             return Err(WireError::MalformedPayload);
         }
-        let mut phone_hash = [0u8; 16];
-        phone_hash.copy_from_slice(&buf[0..16]);
+        let mut phone_salt = [0u8; 16];
+        phone_salt.copy_from_slice(&buf[0..16]);
+        let mut phone_commit = [0u8; 16];
+        phone_commit.copy_from_slice(&buf[16..32]);
         let mut ed25519_pub = [0u8; 32];
-        ed25519_pub.copy_from_slice(&buf[16..48]);
+        ed25519_pub.copy_from_slice(&buf[32..64]);
         let mut x25519_pub = [0u8; 32];
-        x25519_pub.copy_from_slice(&buf[48..80]);
-        let issued_day = u16::from_be_bytes([buf[80], buf[81]]);
-        let expires_day = u16::from_be_bytes([buf[82], buf[83]]);
+        x25519_pub.copy_from_slice(&buf[64..96]);
+        let issued_day = u16::from_be_bytes([buf[96], buf[97]]);
+        let expires_day = u16::from_be_bytes([buf[98], buf[99]]);
         let mut issuer_sig = [0u8; 64];
-        issuer_sig.copy_from_slice(&buf[84..148]);
+        issuer_sig.copy_from_slice(&buf[100..164]);
         Ok(Self {
-            phone_hash,
+            phone_salt,
+            phone_commit,
             ed25519_pub,
             x25519_pub,
             issued_day,
@@ -524,7 +680,101 @@ impl PhoneAttestationCert {
     }
 }
 
-/// Solves a leading-zero-bit `BLAKE3` micro-Proof-of-Work puzzle to gate unverified `P2Public` packets.
+/// Domain-separated, time-bounded signed official hazard bulletin (`A-09`, `B-10`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedBulletin {
+    pub issued_unix_s: u32,
+    pub expires_unix_s: u32,
+    pub text: String,
+    pub signature: [u8; 64],
+}
+
+impl SignedBulletin {
+    pub const MAX_TEXT_BYTES: usize = 96; // 8 + 1 + 96 + 64 = 169B <= 172B v2 LoRa payload!
+
+    pub fn sign_new(
+        authority: &IdentityKeypair,
+        issued_unix_s: u32,
+        ttl_s: u32,
+        raw_text: &str,
+    ) -> Self {
+        let mut len = raw_text.len().min(Self::MAX_TEXT_BYTES);
+        while len > 0 && !raw_text.is_char_boundary(len) {
+            len -= 1;
+        }
+        let clean = &raw_text[..len];
+        let expires_unix_s = issued_unix_s.saturating_add(ttl_s);
+        let body = Self::signing_body(issued_unix_s, expires_unix_s, clean);
+        let signature = authority.sign(&body);
+        Self {
+            issued_unix_s,
+            expires_unix_s,
+            text: String::from(clean),
+            signature,
+        }
+    }
+
+    fn signing_body(issued_unix_s: u32, expires_unix_s: u32, text: &str) -> Vec<u8> {
+        let tb = text.as_bytes();
+        let mut v = Vec::with_capacity(20 + 8 + 1 + tb.len());
+        v.extend_from_slice(b"cellfall.bulletin.v2");
+        v.extend_from_slice(&issued_unix_s.to_be_bytes());
+        v.extend_from_slice(&expires_unix_s.to_be_bytes());
+        v.push(tb.len() as u8);
+        v.extend_from_slice(tb);
+        v
+    }
+
+    pub fn verify(
+        &self,
+        pinned_authority_ed25519: &[u8; 32],
+        now_unix_s: u32,
+    ) -> Result<(), CryptoError> {
+        if now_unix_s < self.issued_unix_s || now_unix_s > self.expires_unix_s {
+            return Err(CryptoError::CertificateExpired);
+        }
+        let vk = VerifyingKey::from_bytes(pinned_authority_ed25519)
+            .map_err(|_| CryptoError::InvalidPublicKey)?;
+        let body = Self::signing_body(self.issued_unix_s, self.expires_unix_s, &self.text);
+        vk.verify(&body, &Signature::from_bytes(&self.signature))
+            .map_err(|_| CryptoError::SignatureVerificationFailed)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let tb = self.text.as_bytes();
+        let mut out = Vec::with_capacity(9 + tb.len() + 64);
+        out.extend_from_slice(&self.issued_unix_s.to_be_bytes());
+        out.extend_from_slice(&self.expires_unix_s.to_be_bytes());
+        out.push(tb.len() as u8);
+        out.extend_from_slice(tb);
+        out.extend_from_slice(&self.signature);
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, WireError> {
+        if buf.len() < 9 + 64 {
+            return Err(WireError::MalformedPayload);
+        }
+        let issued_unix_s = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let expires_unix_s = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let text_len = buf[8] as usize;
+        if text_len > Self::MAX_TEXT_BYTES || buf.len() != 9 + text_len + 64 {
+            return Err(WireError::MalformedPayload);
+        }
+        let text = core::str::from_utf8(&buf[9..9 + text_len])
+            .map_err(|_| WireError::MalformedPayload)?;
+        let mut signature = [0u8; 64];
+        signature.copy_from_slice(&buf[9 + text_len..]);
+        Ok(Self {
+            issued_unix_s,
+            expires_unix_s,
+            text: String::from(text),
+            signature,
+        })
+    }
+}
+
+/// Solves a leading-zero-bit `BLAKE3` micro-Proof-of-Work puzzle to gate unverified packets (`A-05`).
 pub fn solve_micro_pow(context: &[u8], difficulty_bits: u8) -> u32 {
     if difficulty_bits == 0 {
         return 0;
@@ -543,7 +793,7 @@ pub fn verify_micro_pow(context: &[u8], nonce: u32, difficulty_bits: u8) -> bool
         return true;
     }
     let mut h = blake3::Hasher::new();
-    h.update(b"cellfall.pow.v1");
+    h.update(b"cellfall.pow.v2");
     h.update(context);
     h.update(&nonce.to_be_bytes());
     let digest = h.finalize();

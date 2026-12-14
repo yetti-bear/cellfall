@@ -1,69 +1,155 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# CellFall™ 1-Command UF2 Builder & Drag-and-Drop USB-C Flasher for RAKwireless WisBlock RAK4631 (nRF52840 + SX1262)
+# CellFall™ 1-Command Bare-Metal ELF -> Flat Binary -> UF2 Builder & USB-C Flasher for RAK4631 (nRF52840 + SX1262)
 # Usage:
-#   ./scripts/flash_rak4631.sh --check-only              # Verifies bare-metal Cortex-M4F target, BSP tests, & generates UF2 test image
+#   ./scripts/flash_rak4631.sh --check-only              # Cross-compiles Cortex-M4F ELF, asserts vector table, & emits UF2
 #   ./scripts/flash_rak4631.sh [/media/$USER/RAK4631]    # Copies UF2 firmware directly onto mounted RAK4631 bootloader drive
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MOUNT_OR_FLAG="${1:-auto}"
+FW_DIR="${ROOT_DIR}/firmware/node-nrf52-solar"
 OUT_DIR="${ROOT_DIR}/target/uf2"
+BIN_OUT="${OUT_DIR}/cellfall_rak4631_solar.bin"
 UF2_OUT="${OUT_DIR}/cellfall_rak4631_solar.uf2"
 
-echo "=== [1/3] Running CellFall™ RAK4631 (nRF52840 + SX1262 + LiFePO4 Solar) BSP & UF2 Unit Tests ==="
-cargo test --manifest-path "${ROOT_DIR}/firmware/node-nrf52-solar/Cargo.toml"
+echo "=== [1/3] Running CellFall™ RAK4631 (nRF52840 + SX1262 + Schmitt Solar + QSPI DTN) BSP Unit Tests ==="
+cargo test --manifest-path "${FW_DIR}/Cargo.toml"
 
-echo "=== [2/3] Cross-Compiling Bare-Metal ARM Cortex-M4F (thumbv7em-none-eabihf) Release Artifact ==="
-cargo build \
-  --manifest-path "${ROOT_DIR}/firmware/node-nrf52-solar/Cargo.toml" \
+echo "=== [2/3] Cross-Compiling Bare-Metal ARM Cortex-M4F ELF (thumbv7em-none-eabihf, App Base 0x00026000) ==="
+RUSTFLAGS="-C link-arg=-T${FW_DIR}/memory.x -C link-arg=--nmagic" \
+  cargo build \
+  --manifest-path "${FW_DIR}/Cargo.toml" \
+  --bin rak4631_solar \
   --target thumbv7em-none-eabihf \
   --release
 
 mkdir -p "${OUT_DIR}"
-RLIB_PATH="$(ls -1 "${ROOT_DIR}"/firmware/node-nrf52-solar/target/thumbv7em-none-eabihf/release/libnode_nrf52_solar*.rlib | head -n 1)"
+ELF_PATH="${FW_DIR}/target/thumbv7em-none-eabihf/release/rak4631_solar"
 
-python3 - "${RLIB_PATH}" "${UF2_OUT}" <<'PY'
-import struct, sys, pathlib
+python3 - "${ELF_PATH}" "${BIN_OUT}" "${UF2_OUT}" <<'PY'
+import pathlib
+import struct
+import sys
 
-src_path = pathlib.Path(sys.argv[1])
-out_path = pathlib.Path(sys.argv[2])
-raw = src_path.read_bytes()
+elf_path = pathlib.Path(sys.argv[1])
+bin_path = pathlib.Path(sys.argv[2])
+uf2_path = pathlib.Path(sys.argv[3])
 
-# Package 256-byte chunks into Adafruit nRF52840 UF2 blocks (Family 0xADA52840, Base 0x00026000)
+elf = elf_path.read_bytes()
+
+# 1. Hard-reject archive (.rlib) or non-ARM32 ELF inputs (Red-Team D-01 CI gate!)
+if elf.startswith(b"!<arch>\n"):
+    raise SystemExit("FATAL (D-01): Input is an ar/rlib archive, not a linked Cortex-M4F ELF executable!")
+if len(elf) < 52 or elf[:4] != b"\x7fELF":
+    raise SystemExit("FATAL (D-01): Input is not a valid ELF32 binary!")
+
+ei_class, ei_data = elf[4], elf[5]
+if ei_class != 1 or ei_data != 1:
+    raise SystemExit("FATAL (D-01): Expected 32-bit little-endian ARM ELF!")
+
+(
+    e_type,
+    e_machine,
+    _e_version,
+    e_entry,
+    e_phoff,
+    _e_shoff,
+    _e_flags,
+    _e_ehsize,
+    e_phentsize,
+    e_phnum,
+    _e_shentsize,
+    _e_shnum,
+    _e_shstrndx,
+) = struct.unpack_from("<HHIIIIIHHHHHH", elf, 16)
+
+if e_type != 2 or e_machine != 40:
+    raise SystemExit(f"FATAL (D-01): Expected ET_EXEC (2) EM_ARM (40), got type={e_type} machine={e_machine}")
+
+# 2. Extract all loadable PT_LOAD segments by physical flash LMA (p_paddr) — equivalent to `objcopy -O binary`
+PT_LOAD = 1
+APP_BASE = 0x00026000
+BOOTLOADER_BASE = 0x000F4000
+
+segments = []
+for i in range(e_phnum):
+    off = e_phoff + i * e_phentsize
+    p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align = struct.unpack_from(
+        "<IIIIIIII", elf, off
+    )
+    if p_type == PT_LOAD and p_filesz > 0:
+        if not (APP_BASE <= p_paddr < BOOTLOADER_BASE):
+            raise SystemExit(
+                f"FATAL (D-01): PT_LOAD segment LMA 0x{p_paddr:08x} outside RAK4631 app flash [0x26000..0xF4000)!"
+            )
+        segments.append((p_paddr, elf[p_offset : p_offset + p_filesz]))
+
+if not segments:
+    raise SystemExit("FATAL (D-01): ELF contains zero non-empty PT_LOAD flash segments!")
+
+segments.sort(key=lambda s: s[0])
+min_addr = segments[0][0]
+max_addr = max(addr + len(data) for addr, data in segments)
+if min_addr != APP_BASE:
+    raise SystemExit(f"FATAL (D-01): Vector table must start at 0x{APP_BASE:08x}, got 0x{min_addr:08x}!")
+if max_addr > BOOTLOADER_BASE:
+    raise SystemExit(f"FATAL (D-01): Firmware end 0x{max_addr:08x} overlaps UF2 bootloader at 0x{BOOTLOADER_BASE:08x}!")
+
+flat = bytearray(b"\xff" * (max_addr - APP_BASE))
+for addr, data in segments:
+    rel = addr - APP_BASE
+    flat[rel : rel + len(data)] = data
+
+# 3. Verify ARM Cortex-M4F Vector Table at 0x00026000 (Initial MSP + Thumb-2 Reset Vector)
+if len(flat) < 64 or flat[:4] == b"\x7fELF" or flat[:8] == b"!<arch>\n":
+    raise SystemExit("FATAL (D-01): Flat image contains container header instead of raw Cortex-M vector table!")
+
+msp, reset_vec = struct.unpack_from("<II", flat, 0)
+if not (0x20006000 < msp <= 0x20040000 and (msp % 8) == 0):
+    raise SystemExit(f"FATAL (D-01): Invalid Cortex-M4F Initial MSP 0x{msp:08x} (expected 8B-aligned nRF52840 SRAM)!")
+if (reset_vec & 1) != 1 or not (APP_BASE <= (reset_vec & ~1) < max_addr):
+    raise SystemExit(
+        f"FATAL (D-01): Invalid Thumb-2 Reset vector 0x{reset_vec:08x} (entry=0x{e_entry:08x})!"
+    )
+
+bin_path.write_bytes(flat)
+
+# 4. Package complete untruncated flat image into 512-byte Adafruit nRF52840 UF2 blocks (Family 0xADA52840)
 MAGIC0 = 0x0A324655
 MAGIC1 = 0x9E5D5157
 MAGIC_END = 0x0AB16F30
 FLAG_FAMILY = 0x00002000
 FAMILY_NRF52840 = 0xADA52840
-BASE_ADDR = 0x00026000
 
-chunks = [raw[i:i+256] for i in range(0, min(len(raw), 131072), 256)]
+chunks = [bytes(flat[i : i + 256]) for i in range(0, len(flat), 256)]
 num_blocks = len(chunks)
-with out_path.open("wb") as f:
+with uf2_path.open("wb") as f:
     for idx, ch in enumerate(chunks):
-        padded = ch.ljust(476, b"\x00")
+        padded = ch.ljust(256, b"\xff").ljust(476, b"\x00")
         hdr = struct.pack(
             "<IIIIIIII",
             MAGIC0,
             MAGIC1,
             FLAG_FAMILY,
-            BASE_ADDR + idx * 256,
+            APP_BASE + idx * 256,
             256,
             idx,
             num_blocks,
             FAMILY_NRF52840,
         )
-        end = struct.pack("<I", MAGIC_END)
-        blk = hdr + padded + end
+        blk = hdr + padded + struct.pack("<I", MAGIC_END)
         assert len(blk) == 512
         f.write(blk)
 
-print(f"Generated UF2 package: {out_path} ({num_blocks} blocks, {num_blocks * 512} bytes, Family=0xADA52840)")
+print(
+    f"Verified Cortex-M4F Vector Table: MSP=0x{msp:08x}, Reset=0x{reset_vec:08x}, "
+    f"FlatBin={len(flat)}B -> UF2={uf2_path} ({num_blocks} blocks, {num_blocks * 512}B, Family=0xADA52840)"
+)
 PY
 
 if [[ "${MOUNT_OR_FLAG}" == "--check-only" ]]; then
-  echo "PASS: CellFall™ RAK4631 bare-metal build & UF2 package verified (--check-only)."
+  echo "PASS: CellFall™ RAK4631 bare-metal Cortex-M4F ELF, vector table, & UF2 verified (--check-only)."
   exit 0
 fi
 

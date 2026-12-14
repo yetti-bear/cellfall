@@ -1,7 +1,7 @@
 <!-- Managed by LaunchHub Track C (`launchhub privacy generate`). Update launchhub.yaml or vault/GOVERNANCE_DECISIONS.yaml instead of hand-forking. -->
 # CellFall™ — Privacy Policy & Legal Notice
 
-**Effective Date:** 2026-12-12  
+**Effective Date:** 2026-12-14  
 **Application:** CellFall™ (`cellfall`)  
 **Publisher:** YettiBear Studio (WA LLC Pending Formation) (Washington State, USA)  
 **Privacy Architecture:** Tier 0 — Zero-Server / Local-First / Subpoena-Empty  
@@ -13,12 +13,14 @@ CellFall™ is built as a **local-first, zero-server** application. YettiBear St
 
 ## 2. Data Stored Locally on Your Device
 
-- Local cryptographic mesh identity keys (Ed25519/X25519), trusted family contacts, and store-and-forward emergency messages kept solely on your device and local relay node.
+- Local cryptographic mesh identity seeds (Ed25519/X25519), 12-word offline transfer phrases, trusted contacts, and store-and-forward DTN outbox frames kept solely on your device and local relay hardware.
+- Direct messages (UnicastData) are end-to-end encrypted via Dual-X25519 + ChaCha20-Poly1305; local off-grid repeaters temporarily buffer encrypted frames (and pseudonymous 128-bit routing DestinationIds) for up to 72 hours until signed DeliveryAckReceipt confirmation.
+- Emergency SOS / Triage broadcasts (P0Sos) are transmitted in cleartext over local 915 MHz LoRa, BLE, and Wi-Fi Direct radio waves so nearby neighbors and rescuers can receive life-safety alerts without pre-shared keys; optional GPS coordinates are coarsened to neighborhood precision (~1.1 km / 0.01 deg) before RF broadcast.
 - Zero central developer servers, zero analytics, zero ads, and zero cloud tracking.
 
 ## 3. Third-Party Services & External Links
 
-- Optional community-operated Starlink/SMS emergency gateways (user-configured only; outbound carrier SMS uses strict GSM-7 ASCII CellFall(TM) formatting).
+- Optional community-operated Starlink/SMS emergency gateways (explicitly user-configured only; verifies Ed25519-signed check-in requests, enforces 3/hr rate limits, and relays strict 7-bit GSM-7 ASCII CellFall(TM) texts with 24-hour 6-digit phone-bound reply codes to user-selected phone numbers).
 
 ## 4. Emergency Communications & Life-Safety Disclaimer
 

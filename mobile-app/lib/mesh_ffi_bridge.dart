@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:ffi/ffi.dart';
 
 typedef _NodeNewNative = ffi.Pointer<ffi.Void> Function();
+typedef _NodeFromSeedNative = ffi.Pointer<ffi.Void> Function(ffi.Pointer<Utf8>);
 typedef _NodeFreeNative = ffi.Void Function(ffi.Pointer<ffi.Void>);
 typedef _NodeFreeDart = void Function(ffi.Pointer<ffi.Void>);
 typedef _NodeInfoNative = ffi.Pointer<Utf8> Function(ffi.Pointer<ffi.Void>);
@@ -66,6 +67,12 @@ typedef _InspectFrameNative = ffi.Pointer<Utf8> Function(
   ffi.Pointer<Utf8>,
 );
 
+typedef _SignSmsRelayNative = ffi.Pointer<Utf8> Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+);
+
 const String kBrandName = 'CellFall™';
 const String kBrandUpper = 'CELLFALL™';
 const String kDefaultBleServiceUuid = 'cf110001-9150-4e58-8e2e-ce11fa110001';
@@ -80,7 +87,8 @@ class NodeIdentityInfo {
   final String destinationId;
   final String ed25519PubHex;
   final String x25519PubHex;
-  final String quickPhrase;
+  final String seedHex;
+  final String transferPhrase;
   final String bleServiceUuid;
   final String bleWriteCharUuid;
   final String bleNotifyCharUuid;
@@ -88,13 +96,16 @@ class NodeIdentityInfo {
   final String relayCaptiveHost;
   final bool nativeRustBacked;
 
+  String get quickPhrase => transferPhrase;
+
   const NodeIdentityInfo({
     this.brandName = kBrandName,
     this.brandUpper = kBrandUpper,
     required this.destinationId,
     required this.ed25519PubHex,
     required this.x25519PubHex,
-    required this.quickPhrase,
+    required this.seedHex,
+    required this.transferPhrase,
     this.bleServiceUuid = kDefaultBleServiceUuid,
     this.bleWriteCharUuid = kDefaultBleWriteCharUuid,
     this.bleNotifyCharUuid = kDefaultBleNotifyCharUuid,
@@ -104,8 +115,11 @@ class NodeIdentityInfo {
   });
 }
 
-/// Bridges Flutter UI and live BLE / Wi-Fi Direct / Relay transports to `libmesh_ffi`
-/// (`mesh-core` `#![no_std]` Rust engine) via `dart:ffi`.
+/// Fail-closed Dart FFI bridge to `libmesh_ffi` (`mesh-core` `#![no_std]` Rust engine).
+///
+/// Refuses to synthesize a shared static identity or transmit unencrypted `'2c000100...'`
+/// frames if the native library cannot be loaded (`F-01`), and supports restoring a persisted
+/// 32-byte CSPRNG identity seed across restarts (`F-08`).
 class CellFallMeshBridge {
   ffi.DynamicLibrary? _lib;
   ffi.Pointer<ffi.Void>? _handle;
@@ -118,15 +132,22 @@ class CellFallMeshBridge {
   _BuildAnnounceDart? _buildAnnounce;
   _BuildSosDart? _buildSos;
   _InspectFrameNative? _inspectFrame;
+  _SignSmsRelayNative? _signSmsRelay;
 
   late final NodeIdentityInfo localNode;
 
-  CellFallMeshBridge({String? explicitLibraryPath}) {
+  CellFallMeshBridge({
+    String? explicitLibraryPath,
+    String? seedHex,
+    bool allowCandidateFallback = true,
+  }) {
     final candidates = <String>[
       if (explicitLibraryPath != null) explicitLibraryPath,
-      '../target/release/libmesh_ffi.so',
-      '../target/debug/libmesh_ffi.so',
-      'libmesh_ffi.so',
+      if (explicitLibraryPath == null || allowCandidateFallback) ...<String>[
+        '../target/release/libmesh_ffi.so',
+        '../target/debug/libmesh_ffi.so',
+        'libmesh_ffi.so',
+      ],
     ];
 
     for (final path in candidates) {
@@ -136,65 +157,88 @@ class CellFallMeshBridge {
       }
     }
 
-    if (_lib == null && Platform.isAndroid) {
+    if (_lib == null &&
+        Platform.isAndroid &&
+        (explicitLibraryPath == null || allowCandidateFallback)) {
       try {
         _lib = ffi.DynamicLibrary.open('libmesh_ffi.so');
       } catch (_) {}
     }
 
-    if (_lib != null) {
-      final nodeNew = _lib!
-          .lookupFunction<_NodeNewNative, _NodeNewNative>('cellfall_node_new_random');
-      _nodeFree =
-          _lib!.lookupFunction<_NodeFreeNative, _NodeFreeDart>('cellfall_node_free');
-      _nodeInfo = _lib!
-          .lookupFunction<_NodeInfoNative, _NodeInfoNative>('cellfall_node_info_json');
-      _strFree =
-          _lib!.lookupFunction<_StrFreeNative, _StrFreeDart>('cellfall_string_free');
-      _sealDm =
-          _lib!.lookupFunction<_SealDmNative, _SealDmDart>('cellfall_seal_dm_hex');
-      _openDm =
-          _lib!.lookupFunction<_OpenDmNative, _OpenDmNative>('cellfall_open_dm_utf8');
-      _buildAnnounce = _lib!.lookupFunction<_BuildAnnounceNative, _BuildAnnounceDart>(
-          'cellfall_build_announce_hex');
-      _buildSos = _lib!
-          .lookupFunction<_BuildSosNative, _BuildSosDart>('cellfall_build_sos_hex');
-      _inspectFrame = _lib!.lookupFunction<_InspectFrameNative, _InspectFrameNative>(
-          'cellfall_inspect_frame_json');
-
-      _handle = nodeNew();
-      final infoPtr = _nodeInfo!(_handle!);
-      final map = jsonDecode(infoPtr.toDartString()) as Map<String, dynamic>;
-      _strFree!(infoPtr);
-
-      localNode = NodeIdentityInfo(
-        brandName: (map['brandName'] as String?) ?? kBrandName,
-        brandUpper: (map['brandUpper'] as String?) ?? kBrandUpper,
-        destinationId: map['destinationId'] as String,
-        ed25519PubHex: map['ed25519PubHex'] as String,
-        x25519PubHex: map['x25519PubHex'] as String,
-        quickPhrase: map['quickPhrase'] as String,
-        bleServiceUuid:
-            (map['bleServiceUuid'] as String?) ?? kDefaultBleServiceUuid,
-        bleWriteCharUuid:
-            (map['bleWriteCharUuid'] as String?) ?? kDefaultBleWriteCharUuid,
-        bleNotifyCharUuid:
-            (map['bleNotifyCharUuid'] as String?) ?? kDefaultBleNotifyCharUuid,
-        wifiP2pPort: (map['wifiP2pPort'] as num?)?.toInt() ?? kDefaultWifiP2pPort,
-        relayCaptiveHost:
-            (map['relayCaptiveHost'] as String?) ?? kDefaultRelayHost,
-        nativeRustBacked: true,
+    if (_lib == null) {
+      throw StateError(
+        'Native libmesh_ffi.so unavailable — refusing insecure plaintext or static-key fallback.',
       );
+    }
+
+    final nodeNew = _lib!
+        .lookupFunction<_NodeNewNative, _NodeNewNative>('cellfall_node_new_random');
+    final nodeFromSeed = _lib!.lookupFunction<_NodeFromSeedNative,
+        _NodeFromSeedNative>('cellfall_node_from_seed_hex');
+    _nodeFree =
+        _lib!.lookupFunction<_NodeFreeNative, _NodeFreeDart>('cellfall_node_free');
+    _nodeInfo = _lib!
+        .lookupFunction<_NodeInfoNative, _NodeInfoNative>('cellfall_node_info_json');
+    _strFree =
+        _lib!.lookupFunction<_StrFreeNative, _StrFreeDart>('cellfall_string_free');
+    _sealDm =
+        _lib!.lookupFunction<_SealDmNative, _SealDmDart>('cellfall_seal_dm_hex');
+    _openDm =
+        _lib!.lookupFunction<_OpenDmNative, _OpenDmNative>('cellfall_open_dm_utf8');
+    _buildAnnounce = _lib!.lookupFunction<_BuildAnnounceNative, _BuildAnnounceDart>(
+        'cellfall_build_announce_hex');
+    _buildSos =
+        _lib!.lookupFunction<_BuildSosNative, _BuildSosDart>('cellfall_build_sos_hex');
+    _inspectFrame = _lib!.lookupFunction<_InspectFrameNative, _InspectFrameNative>(
+        'cellfall_inspect_frame_json');
+    _signSmsRelay = _lib!.lookupFunction<_SignSmsRelayNative, _SignSmsRelayNative>(
+        'cellfall_sign_sms_relay_json');
+
+    if (seedHex != null && seedHex.trim().isNotEmpty) {
+      final seedPtr = seedHex.trim().toNativeUtf8();
+      final restored = nodeFromSeed(seedPtr);
+      calloc.free(seedPtr);
+      if (restored.address == 0) {
+        throw ArgumentError('Invalid 32-byte hex seed passed to CellFallMeshBridge');
+      }
+      _handle = restored;
     } else {
-      localNode = const NodeIdentityInfo(
-        destinationId: '7f3a91c04e22b8195d0a11ee42bc9901',
-        ed25519PubHex:
-            '1111111111111111111111111111111111111111111111111111111111111111',
-        x25519PubHex:
-            '2222222222222222222222222222222222222222222222222222222222222222',
-        quickPhrase: 'alder-beacon-cedar-ember-glacier-quartz',
-        nativeRustBacked: false,
-      );
+      _handle = nodeNew();
+    }
+
+    if (_handle == null || _handle!.address == 0) {
+      throw StateError('Failed to allocate native FfiNodeHandle');
+    }
+
+    final infoPtr = _nodeInfo!(_handle!);
+    final map = jsonDecode(infoPtr.toDartString()) as Map<String, dynamic>;
+    _strFree!(infoPtr);
+
+    localNode = NodeIdentityInfo(
+      brandName: (map['brandName'] as String?) ?? kBrandName,
+      brandUpper: (map['brandUpper'] as String?) ?? kBrandUpper,
+      destinationId: map['destinationId'] as String,
+      ed25519PubHex: map['ed25519PubHex'] as String,
+      x25519PubHex: map['x25519PubHex'] as String,
+      seedHex: map['seedHex'] as String,
+      transferPhrase:
+          (map['transferPhrase'] as String?) ?? (map['quickPhrase'] as String),
+      bleServiceUuid:
+          (map['bleServiceUuid'] as String?) ?? kDefaultBleServiceUuid,
+      bleWriteCharUuid:
+          (map['bleWriteCharUuid'] as String?) ?? kDefaultBleWriteCharUuid,
+      bleNotifyCharUuid:
+          (map['bleNotifyCharUuid'] as String?) ?? kDefaultBleNotifyCharUuid,
+      wifiP2pPort: (map['wifiP2pPort'] as num?)?.toInt() ?? kDefaultWifiP2pPort,
+      relayCaptiveHost:
+          (map['relayCaptiveHost'] as String?) ?? kDefaultRelayHost,
+      nativeRustBacked: true,
+    );
+  }
+
+  void _ensureActive() {
+    if (_handle == null || _handle!.address == 0) {
+      throw StateError('CellFallMeshBridge has been disposed');
     }
   }
 
@@ -204,9 +248,7 @@ class CellFallMeshBridge {
     required String plaintext,
     int qosLevel = 1,
   }) {
-    if (_handle == null || _sealDm == null) {
-      return '2c000100${utf8.encode(plaintext).map((b) => b.toRadixString(16).padLeft(2, '0')).join()}';
-    }
+    _ensureActive();
     final dstPtr = recipientDestHex.toNativeUtf8();
     final rxPtr = recipientX25519Hex.toNativeUtf8();
     final ptPtr = plaintext.toNativeUtf8();
@@ -216,6 +258,9 @@ class CellFallMeshBridge {
     calloc.free(dstPtr);
     calloc.free(rxPtr);
     calloc.free(ptPtr);
+    if (hex.isEmpty) {
+      throw ArgumentError('Native mesh-ffi rejected sealDirectMessage parameters');
+    }
     return hex;
   }
 
@@ -223,9 +268,7 @@ class CellFallMeshBridge {
     required String senderX25519Hex,
     required String wireFrameHex,
   }) {
-    if (_handle == null || _openDm == null) {
-      return '';
-    }
+    _ensureActive();
     final sxPtr = senderX25519Hex.toNativeUtf8();
     final wfPtr = wireFrameHex.toNativeUtf8();
     final outPtr = _openDm!(_handle!, sxPtr, wfPtr);
@@ -236,14 +279,12 @@ class CellFallMeshBridge {
     return pt;
   }
 
-  /// Builds an Ed25519-signed `FrameType::Announce` wire frame for BLE / Wi-Fi Direct discovery.
+  /// Builds an Ed25519-signed `FrameType::Announce` wire frame (`Wire v2` + Micro-PoW).
   String buildAnnounceHex({
     required String alias,
     int capabilities = 0x12, // CAP_DTN_MAILBOX | CAP_HIGH_BW
   }) {
-    if (_handle == null || _buildAnnounce == null) {
-      return '';
-    }
+    _ensureActive();
     final aliasPtr = alias.toNativeUtf8();
     final outPtr = _buildAnnounce!(_handle!, aliasPtr, capabilities);
     final hex = outPtr.toDartString();
@@ -253,16 +294,15 @@ class CellFallMeshBridge {
   }
 
   /// Builds a `QoSClass::P0Sos` `FrameType::SosBroadcast` wire frame (`TriageCheckIn`).
+  /// Defaults to `(0, 0)` when no live GPS fix is available instead of fabricating coordinates (`F-02`).
   String buildSosHex({
     required int triageCode,
-    int latE6 = 45523064,
-    int lonE6 = -122676483,
-    int batteryPct = 92,
+    int latE6 = 0,
+    int lonE6 = 0,
+    int batteryPct = 100,
     required String note,
   }) {
-    if (_handle == null || _buildSos == null) {
-      return '';
-    }
+    _ensureActive();
     final notePtr = note.toNativeUtf8();
     final outPtr = _buildSos!(
       _handle!,
@@ -278,14 +318,28 @@ class CellFallMeshBridge {
     return hex;
   }
 
-  /// Decodes, deduplicates, verifies, and (if addressed to this node) decrypts an inbound `WireFrame`.
+  /// Builds an Ed25519-signed `tx_sms_relay` WebSocket payload (`cellfall.sms.v2`, `C-01`).
+  String buildSignedSmsRelayJson({
+    required String toPhone,
+    required String body,
+  }) {
+    _ensureActive();
+    final phonePtr = toPhone.toNativeUtf8();
+    final bodyPtr = body.toNativeUtf8();
+    final outPtr = _signSmsRelay!(_handle!, phonePtr, bodyPtr);
+    final jsonStr = outPtr.toDartString();
+    _strFree!(outPtr);
+    calloc.free(phonePtr);
+    calloc.free(bodyPtr);
+    return jsonStr;
+  }
+
+  /// Decodes, verifies PoW/signature, deduplicates post-validation, and (if addressed to this node) decrypts an inbound `WireFrame`.
   Map<String, dynamic> inspectFrame({
     required String wireFrameHex,
     String knownSenderX25519Hex = '',
   }) {
-    if (_handle == null || _inspectFrame == null) {
-      return const <String, dynamic>{'valid': false, 'error': 'ffi_unavailable'};
-    }
+    _ensureActive();
     final wfPtr = wireFrameHex.toNativeUtf8();
     final sxPtr = knownSenderX25519Hex.toNativeUtf8();
     final outPtr = _inspectFrame!(_handle!, wfPtr, sxPtr);
@@ -297,7 +351,7 @@ class CellFallMeshBridge {
   }
 
   void dispose() {
-    if (_handle != null && _nodeFree != null) {
+    if (_handle != null && _handle!.address != 0 && _nodeFree != null) {
       _nodeFree!(_handle!);
       _handle = null;
     }

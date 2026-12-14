@@ -1,16 +1,17 @@
 //! Hardware Board Support Package (BSP) & Drag-and-Drop UF2 Packager for
-//! **RAKwireless WisBlock RAK4631** (`Nordic nRF52840` + `Semtech SX1262` on `RAK19007` Solar Base).
+//! **RAKwireless WisBlock RAK4631** (`Nordic nRF52840` + `Semtech SX1262` on `RAK19007` Base).
 //!
-//! Provides:
-//! 1. Verified RAK4631 (`nRF52840` <-> `SX1262` + `MX25R1635F` QSPI NOR Flash) pin mapping (`pins`),
-//!    including critical **`P1.05` (`LORA_ANT_SW_PWR`)** active-HIGH RF switch power control.
-//! 2. `Rak4631PowerRails` managing `ANT_SW_PWR` and `< +1°C` cold-weather `LiFePO4` solar charge cutoff.
-//! 3. `nRF52840` 12-bit SAADC `LiFePO4` voltage conversion (`1.73x` `RAK19007` battery divider).
-//! 4. Persistent `MX25R1635F` QSPI NOR-flash DTN custody slot framing (`QspiDtnSlot`).
-//! 5. Adafruit nRF52 Bootloader `512-byte` `.uf2` block encoder (`0xADA52840` family ID, `0x26000` app base).
+//! Hardware Power & Battery Architecture (`D-05`):
+//! - `RAK19007`'s onboard charger IC is a `4.20 V` Li-Ion charger; NEVER attach a bare `3.2 V` (`3.65 V` max)
+//!   `LiFePO4` cell directly to `RAK19007`'s `VBAT` JST connector!
+//! - Supported field configurations:
+//!   1. **External `3.6 V` `LiFePO4` Solar MPPT (`CN3058E` / `BQ25185`)** feeding the `3V3` / protected rail,
+//!      with `WB_IO2` (`P1.02`, `3V3_S` switched rail / external MPPT `CE` gate) enforcing Schmitt-trigger
+//!      cold-temperature charge inhibit (`enable >= +3°C`, `inhibit < +1°C`).
+//!   2. **Protected `3.7 V` (`4.2 V` max) Industrial Li-Ion Cell** on `RAK19007` `VBAT` with `10 kΩ` NTC thermistor.
 
-use embedded_hal::digital::OutputPin;
 use crate::SolarTelemetry;
+use embedded_hal::digital::OutputPin;
 
 /// Verified RAKwireless WisBlock RAK4631 (`nRF52840` port*32 + pin numbering) hardware pin table.
 pub mod pins {
@@ -27,13 +28,13 @@ pub mod pins {
     pub const LORA_BUSY: u8 = nrf_pin(1, 14); // P1.14 (46)
     pub const LORA_DIO1: u8 = nrf_pin(1, 15); // P1.15 (47)
     /// CRITICAL on RAK4631: Active-HIGH power supply to the SKY13373 RF antenna switch!
-    /// Without driving P1.05 HIGH, SX1262 RF output is attenuated by >25 dB.
     pub const LORA_ANT_SW_PWR: u8 = nrf_pin(1, 5); // P1.05 (37)
 
     // RAK19007 WisBlock Base Board Battery SAADC, Switched 3V3_S Rail, & Status LEDs:
     pub const VBAT_AIN3: u8 = nrf_pin(0, 5); // P0.05 / AIN3 (1.73x divider)
     pub const SOLAR_VBUS_AIN2: u8 = nrf_pin(0, 4); // P0.04 / AIN2
-    pub const WB_IO2_3V3_S_EN: u8 = nrf_pin(1, 2); // P1.02 (34) — controls cold-temp LiFePO4 charge gate / sensor rail
+    /// RAK19007 `WB_IO2` (`P1.02`): switches `3V3_S` peripheral rail & external `LiFePO4` MPPT `CE` gate (`D-05`).
+    pub const WB_IO2_3V3_S_EN: u8 = nrf_pin(1, 2); // P1.02 (34)
     pub const LED_GREEN: u8 = nrf_pin(1, 3); // P1.03 (35)
     pub const LED_BLUE: u8 = nrf_pin(1, 4); // P1.04 (36)
 
@@ -47,17 +48,19 @@ pub mod pins {
 }
 
 /// Converts 12-bit `nRF52840` SAADC raw count (`0..4095`, `0.6V` internal ref, `1/5` gain = `3000 mV` full-scale)
-/// across the RAK19007 `1.73x` (`1MΩ / 1.37MΩ`) divider into `LiFePO4` battery millivolts.
+/// across the RAK19007 `1.73x` (`1MΩ / 1.5MΩ` nominal) divider into battery millivolts.
 pub const fn saadc_12bit_to_lifepo4_mv(raw_12bit: u16) -> u16 {
     let clamped = if raw_12bit > 4095 { 4095 } else { raw_12bit };
     let pin_mv = (clamped as u32 * 3000) / 4095;
     ((pin_mv * 173) / 100) as u16
 }
 
-/// Hardware rail controller for RAK4631 RF Antenna Switch (`P1.05`) and Cold-Weather `LiFePO4` Solar Charge Gate (`P1.02`).
+/// Hardware rail controller for RAK4631 RF Antenna Switch (`P1.05`) and Schmitt-trigger
+/// cold-weather external `LiFePO4` MPPT charge-enable / `3V3_S` rail (`P1.02`, `D-05`).
 pub struct Rak4631PowerRails<ANTSW, CHGGATE> {
     pub ant_sw_pwr: ANTSW,
     pub charge_enable_gate: CHGGATE,
+    charging_enabled: bool,
 }
 
 impl<ANTSW, CHGGATE, PinE> Rak4631PowerRails<ANTSW, CHGGATE>
@@ -69,6 +72,7 @@ where
         Self {
             ant_sw_pwr,
             charge_enable_gate,
+            charging_enabled: false,
         }
     }
 
@@ -77,15 +81,21 @@ where
         self.ant_sw_pwr.set_high()
     }
 
-    /// Enforces LiFePO4 `< +1°C` freezing-temperature solar charge inhibit while permitting discharge down to `-20°C`.
+    /// Enforces Schmitt-trigger hysteresis (`enable >= +3°C` & `< 3600 mV`, `inhibit < +1°C` or `>= 3650 mV`)
+    /// so external `LiFePO4` MPPT gates never chatter near freezing (`D-05`).
     pub fn apply_solar_charge_policy(&mut self, telemetry: SolarTelemetry) -> Result<bool, PinE> {
-        let allow = telemetry.allow_charging();
-        if allow {
+        let next_state = if self.charging_enabled {
+            telemetry.temp_celsius >= 1 && telemetry.lifepo4_mv < 3650
+        } else {
+            telemetry.temp_celsius >= 3 && telemetry.lifepo4_mv < 3600
+        };
+        self.charging_enabled = next_state;
+        if next_state {
             self.charge_enable_gate.set_high()?;
         } else {
             self.charge_enable_gate.set_low()?;
         }
-        Ok(allow)
+        Ok(next_state)
     }
 }
 
@@ -108,7 +118,7 @@ impl QspiDtnSlot {
         if wire_frame.is_empty() || wire_frame.len() > 220 {
             return false;
         }
-        out_slot.fill(0xFF); // NOR flash erased state
+        out_slot.fill(0xFF);
         out_slot[0..2].copy_from_slice(&Self::MAGIC);
         out_slot[2] = wire_frame.len() as u8;
         out_slot[3] = qos;
@@ -138,6 +148,47 @@ impl QspiDtnSlot {
     }
 }
 
+/// Bounded circular QSPI DTN overflow ring backing the `16 KiB` SRAM `DtnMailbox` (`D-03`).
+pub struct QspiDtnRing<const SLOTS: usize> {
+    pub slots: [[u8; QspiDtnSlot::SLOT_BYTES]; SLOTS],
+    write_head: usize,
+    stored_count: usize,
+}
+
+impl<const SLOTS: usize> QspiDtnRing<SLOTS> {
+    pub const fn new() -> Self {
+        Self {
+            slots: [[0xFF; QspiDtnSlot::SLOT_BYTES]; SLOTS],
+            write_head: 0,
+            stored_count: 0,
+        }
+    }
+
+    pub const fn len(&self) -> usize {
+        self.stored_count
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.stored_count == 0
+    }
+
+    pub fn append_overflow(&mut self, qos: u8, expires_epoch_s: u32, raw_frame: &[u8]) -> bool {
+        if SLOTS == 0 {
+            return false;
+        }
+        let mut buf = [0xFFu8; QspiDtnSlot::SLOT_BYTES];
+        if !QspiDtnSlot::encode_slot(qos, expires_epoch_s, raw_frame, &mut buf) {
+            return false;
+        }
+        self.slots[self.write_head] = buf;
+        self.write_head = (self.write_head + 1) % SLOTS;
+        if self.stored_count < SLOTS {
+            self.stored_count += 1;
+        }
+        true
+    }
+}
+
 const fn fnv1a_32(bytes: &[u8]) -> u32 {
     let mut h: u32 = 0x811C_9DC5;
     let mut i = 0;
@@ -152,12 +203,11 @@ const fn fnv1a_32(bytes: &[u8]) -> u32 {
 /// Microsoft / Adafruit UF2 (`USB Flashing Format`) 512-byte block encoder for zero-probe USB-C drag-and-drop
 /// flashing onto RAK4631 (`Adafruit_nRF52_Bootloader`, Family ID `0xADA52840`, App Base `0x00026000`).
 pub mod uf2 {
-    pub const UF2_MAGIC_START0: u32 = 0x0A32_4655; // "UF2\n"
+    pub const UF2_MAGIC_START0: u32 = 0x0A32_4655;
     pub const UF2_MAGIC_START1: u32 = 0x9E5D_5157;
     pub const UF2_MAGIC_END: u32 = 0x0AB1_6F30;
     pub const UF2_FLAG_FAMILY_ID_PRESENT: u32 = 0x0000_2000;
     pub const NRF52840_UF2_FAMILY_ID: u32 = 0xADA5_2840;
-    /// Default application flash start address above Nordic S140 SoftDevice v6/v7 on RAK4631.
     pub const RAK4631_APP_FLASH_BASE: u32 = 0x0002_6000;
     pub const PAYLOAD_PER_BLOCK: usize = 256;
 

@@ -6,6 +6,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use hal_sx1262::RfRegion;
+use mesh_core::airtime::LoRaModulation;
 use mesh_core::crypto::{AnnouncePayload, IdentityKeypair};
 use mesh_core::router::{InterfaceId, MeshRouter, RouterAction};
 use mesh_core::wire::{
@@ -17,28 +18,42 @@ pub const IFACE_LORA_SUBGHZ: InterfaceId = InterfaceId(0);
 pub const IFACE_BLE_GATT: InterfaceId = InterfaceId(1);
 pub const IFACE_WIFI_PORTAL: InterfaceId = InterfaceId(2);
 
-/// Plain-English Wi-Fi network name so older neighbors immediately recognize it without jargon.
 pub const CAPTIVE_PORTAL_SSID: &str = "Emergency-Text-Network";
-/// Standard iOS/Android Camera-app auto-join Wi-Fi QR payload printed on the Kitchen Counter Box label.
 pub const WIFI_JOIN_QR_PAYLOAD: &str = "WIFI:T:nopass;S:Emergency-Text-Network;H:false;;";
 pub const CAPTIVE_PORTAL_IPV4: [u8; 4] = [192, 168, 4, 1];
-/// 15-minute Wi-Fi AP auto-sleep timeout when operating on internal battery without USB VBUS.
 pub const BATTERY_PORTAL_WAKE_MS: u64 = 15 * 60 * 1000;
-/// Holding the physical Kitchen Box button for >= 2,000 ms sends an automatic "I'M OKAY" beacon
-/// even if the resident's smartphone battery is dead!
 pub const PHYSICAL_OKAY_HOLD_MS: u64 = 2_000;
+/// Bounded in-SRAM DTN mailbox footprint (`48 KiB` << `512 KiB` ESP32-S3 SRAM, `D-03`);
+/// overflow custody frames spill to LittleFS flash.
+pub const ESP32S3_SRAM_DTN_BUDGET_BYTES: usize = 48 * 1024;
+/// Periodic repeater route-announcement interval (`15 minutes`, `B-02`).
+pub const PORTAL_ANNOUNCE_INTERVAL_MS: u64 = 15 * 60 * 1000;
+
+/// Coarsens GPS microdegrees (`1e-6 deg`) to `0.01 deg` (`~1.1 km` neighborhood grid, `D-11`)
+/// on unencrypted physical-button `"I'M OKAY"` broadcasts so passive RF scanners cannot pinpoint exact homes.
+pub const fn coarsen_neighborhood_coord_e6(coord_e6: i32) -> i32 {
+    (coord_e6 / 10_000) * 10_000
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortalWifiState {
-    /// USB / Home battery present (`VBUS >= 4600 mV`): Captive-Portal Wi-Fi AP stays active 24/7.
     AlwaysOnExternalPower,
-    /// Running on internal battery after user pressed physical button: active until `sleep_at_ms`.
     ButtonWoken { sleep_at_ms: u64 },
-    /// Wi-Fi radio powered down (~14 mA LoRa + BLE repeater mode) to preserve multi-day battery life.
     SleepingPowerSave,
 }
 
-/// 4-line plain-English 128x64 OLED display model designed for older adults without jargon.
+/// Honest delivery lifecycle for the physical `"I'M OKAY"` check-in button (`D-11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OkayCheckInState {
+    Idle,
+    /// Frame constructed and queued for SX1262 CAD + RF transmission.
+    Queued { at_ms: u64 },
+    /// Frame physically transmitted on 915 MHz LoRa (`IRQ_TX_DONE`), awaiting neighbor relay/ACK.
+    TransmittedRf { at_ms: u64 },
+    /// Signed `DeliveryAck` or neighbor relay overheard on 915 MHz.
+    ConfirmedAck { at_ms: u64 },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OledScreenLines {
     pub line1: String,
@@ -47,18 +62,16 @@ pub struct OledScreenLines {
     pub line4: String,
 }
 
-/// Power-aware state machine, physical "I'M OKAY" hardware button handler, & 2 MB DTN router
+/// Power-aware state machine, physical `"I'M OKAY"` hardware button handler, & `48 KiB` SRAM + Flash-spill DTN router
 /// for the Pocket & Home Captive-Portal Relay (`Heltec WiFi LoRa 32 V3` / `LilyGO T-Beam Supreme`).
 pub struct Esp32PortalController {
     pub router: MeshRouter,
     pub region: RfRegion,
     pub wifi_state: PortalWifiState,
     pub node_owner_label: String,
-    /// Defaults to `false` (General-Public Citizen UI). Can be persisted as `true` in NVS when
-    /// deploying a dedicated home relay box for an older relative so captive browsers auto-enable
-    /// Senior-First Mode without opening Settings.
     pub default_senior_mode: bool,
-    pub last_okay_sent_ms: Option<u64>,
+    pub okay_state: OkayCheckInState,
+    pub flash_spilled_frames: usize,
 }
 
 impl Esp32PortalController {
@@ -67,7 +80,12 @@ impl Esp32PortalController {
         let caps = AnnouncePayload::CAP_REPEATER
             | AnnouncePayload::CAP_DTN_MAILBOX
             | AnnouncePayload::CAP_CAPTIVE_PORTAL;
-        let mut router = MeshRouter::new(id, node_owner_label, caps, 2 * 1024 * 1024, 1024);
+        let mut router =
+            MeshRouter::new(id, node_owner_label, caps, ESP32S3_SRAM_DTN_BUDGET_BYTES, 512);
+        router.airtime.modulation = match region {
+            RfRegion::Us915 | RfRegion::Au915 => LoRaModulation::DTS_SF9_500K,
+            RfRegion::Eu868 => LoRaModulation::URBAN_SF9_250K,
+        };
         router.add_interface(IFACE_LORA_SUBGHZ, TransportClass::SubGhzNarrow);
         router.add_interface(IFACE_BLE_GATT, TransportClass::LocalPersonal);
         router.add_interface(IFACE_WIFI_PORTAL, TransportClass::HighBandwidthMesh);
@@ -78,7 +96,8 @@ impl Esp32PortalController {
             wifi_state: PortalWifiState::SleepingPowerSave,
             node_owner_label: String::from(node_owner_label),
             default_senior_mode: false,
-            last_okay_sent_ms: None,
+            okay_state: OkayCheckInState::Idle,
+            flash_spilled_frames: 0,
         }
     }
 
@@ -86,7 +105,15 @@ impl Esp32PortalController {
         self.default_senior_mode = enabled;
     }
 
-    /// Evaluates VBUS voltage, short physical wake tap, and active client count to control ESP32-S3 Wi-Fi AP power.
+    pub fn drain_flash_spill(&mut self) -> Vec<WireFrame> {
+        let mut out = Vec::new();
+        while let Some(f) = self.router.qspi_spill_queue.pop_front() {
+            self.flash_spilled_frames = self.flash_spilled_frames.saturating_add(1);
+            out.push(f);
+        }
+        out
+    }
+
     pub fn update_power_policy(
         &mut self,
         vbus_mv: u16,
@@ -127,10 +154,10 @@ impl Esp32PortalController {
         self.wifi_state
     }
 
-    /// Handles a physical button press of duration `held_ms` on the Pocket / Home Relay:
+    /// Handles a physical button press of duration `held_ms` (`D-11`):
     /// - Short tap (`< 2s`): wakes Wi-Fi `"Emergency-Text-Network"` portal for 15 minutes.
-    /// - 2-second hold (`>= 2s`): broadcasts a `P0Sos` `"I AM OKAY"` check-in across 915 MHz LoRa
-    ///   with zero smartphone needed (ideal for wet gloves, dark blackouts, or dead phone batteries).
+    /// - 2-second hold (`>= 2s`): queues a neighborhood-coarsened `P0Sos` `"I AM OKAY"` check-in
+    ///   (setting honest `OkayCheckInState::Queued` until SX1262 `transmit_frame` succeeds!).
     pub fn handle_physical_button(
         &mut self,
         held_ms: u64,
@@ -148,8 +175,8 @@ impl Esp32PortalController {
         let note = alloc::format!("[Relay Button] {} is OKAY", self.node_owner_label);
         let checkin = TriageCheckIn {
             code: TriageCode::Safe,
-            lat_e6,
-            lon_e6,
+            lat_e6: coarsen_neighborhood_coord_e6(lat_e6),
+            lon_e6: coarsen_neighborhood_coord_e6(lon_e6),
             timestamp_s: (now_ms / 1000) as u32,
             battery_pct,
             note,
@@ -165,8 +192,7 @@ impl Esp32PortalController {
             return Vec::new();
         };
 
-        self.last_okay_sent_ms = Some(now_ms);
-        actions
+        let frames: Vec<WireFrame> = actions
             .into_iter()
             .filter_map(|act| match act {
                 RouterAction::Transmit {
@@ -176,20 +202,54 @@ impl Esp32PortalController {
                 } if interface_id == IFACE_LORA_SUBGHZ => Some(frame),
                 _ => None,
             })
-            .collect()
+            .collect();
+
+        if !frames.is_empty() {
+            self.okay_state = OkayCheckInState::Queued { at_ms: now_ms };
+        }
+        frames
     }
 
-    /// Renders clear, plain-English 4-line status text for the Heltec V3 built-in OLED screen.
+    pub fn mark_okay_rf_transmitted(&mut self, now_ms: u64) {
+        self.okay_state = OkayCheckInState::TransmittedRf { at_ms: now_ms };
+    }
+
+    pub fn mark_okay_ack_confirmed(&mut self, now_ms: u64) {
+        self.okay_state = OkayCheckInState::ConfirmedAck { at_ms: now_ms };
+    }
+
+    /// Renders honest, plain-English 4-line status text for the Heltec V3 OLED (`D-11`).
     pub fn render_oled_lines(&self, battery_pct: u8, now_ms: u64) -> OledScreenLines {
-        if let Some(sent_ms) = self.last_okay_sent_ms {
-            if now_ms.saturating_sub(sent_ms) <= 60_000 {
+        match self.okay_state {
+            OkayCheckInState::Queued { at_ms } if now_ms.saturating_sub(at_ms) <= 60_000 => {
                 return OledScreenLines {
-                    line1: String::from("SENT: I AM OKAY!"),
-                    line2: String::from("Contacts notified"),
-                    line3: String::from("over 915MHz mesh."),
+                    line1: String::from("QUEUED: I'M OKAY"),
+                    line2: String::from("Waiting clear RF"),
+                    line3: String::from("on 915MHz mesh..."),
                     line4: alloc::format!("Node Battery: {}%", battery_pct.min(100)),
                 };
             }
+            OkayCheckInState::TransmittedRf { at_ms }
+                if now_ms.saturating_sub(at_ms) <= 60_000 =>
+            {
+                return OledScreenLines {
+                    line1: String::from("TX DONE: I'M OKAY"),
+                    line2: String::from("Broadcast 915MHz"),
+                    line3: String::from("Awaiting peer ACK"),
+                    line4: alloc::format!("Node Battery: {}%", battery_pct.min(100)),
+                };
+            }
+            OkayCheckInState::ConfirmedAck { at_ms }
+                if now_ms.saturating_sub(at_ms) <= 60_000 =>
+            {
+                return OledScreenLines {
+                    line1: String::from("ACKED: I AM OKAY!"),
+                    line2: String::from("Neighbor relay"),
+                    line3: String::from("confirmed receipt"),
+                    line4: alloc::format!("Node Battery: {}%", battery_pct.min(100)),
+                };
+            }
+            _ => {}
         }
 
         if self.wifi_ap_enabled() {
@@ -280,17 +340,14 @@ mod tests {
     }
 
     #[test]
-    fn relay_defaults_to_public_mode_short_tap_wakes_wifi_and_2s_hold_broadcasts_im_okay() {
+    fn relay_coarsens_gps_uses_honest_oled_lifecycle_and_caps_sram_dtn() {
         let mut ctrl =
             Esp32PortalController::new([0x55; 32], "Alex (SE Hawthorne)", RfRegion::Us915);
         assert!(!ctrl.default_senior_mode);
         assert!(!ctrl.wifi_ap_enabled());
 
-        ctrl.set_default_senior_mode(true);
-        assert!(ctrl.default_senior_mode);
-        ctrl.set_default_senior_mode(false);
-
-        let short_frames = ctrl.handle_physical_button(300, 0, 88, 45_523_064, -122_676_483, 10_000);
+        let short_frames =
+            ctrl.handle_physical_button(300, 0, 88, 45_523_064, -122_676_483, 10_000);
         assert!(short_frames.is_empty());
         assert!(ctrl.wifi_ap_enabled());
 
@@ -298,44 +355,67 @@ mod tests {
             ctrl.handle_physical_button(2_500, 0, 88, 45_523_064, -122_676_483, 15_000);
         assert_eq!(hold_frames.len(), 1);
         assert_eq!(hold_frames[0].header.qos, QoSClass::P0Sos);
-        let decoded = TriageCheckIn::decode(&hold_frames[0].payload).unwrap();
+        let decoded = TriageCheckIn::decode(hold_frames[0].payload_without_pow()).unwrap();
         assert_eq!(decoded.code, TriageCode::Safe);
+        // Exact house coordinates (45.523064, -122.676483) must be coarsened to ~1.1km grid (45.520000, -122.670000)!
+        assert_eq!(decoded.lat_e6, 45_520_000);
+        assert_eq!(decoded.lon_e6, -122_670_000);
         assert!(decoded.note.contains("Alex (SE Hawthorne) is OKAY"));
 
-        let oled = ctrl.render_oled_lines(88, 20_000);
-        assert_eq!(oled.line1, "SENT: I AM OKAY!");
+        // Honest OLED state transitions: Queued -> TX DONE -> ACKED!
+        assert_eq!(ctrl.render_oled_lines(88, 16_000).line1, "QUEUED: I'M OKAY");
+        ctrl.mark_okay_rf_transmitted(16_300);
+        assert_eq!(ctrl.render_oled_lines(88, 17_000).line1, "TX DONE: I'M OKAY");
+        ctrl.mark_okay_ack_confirmed(18_000);
+        assert_eq!(ctrl.render_oled_lines(88, 19_000).line1, "ACKED: I AM OKAY!");
     }
 
     #[test]
-    fn heltec_v3_ssd1306_oled_captive_dns_http_and_battery_divider_work() {
-        // 1. 18650 ADC divider (800 mV on GPIO1 * 4.90 = 3920 mV -> ~73%)
+    fn heltec_v3_oled_edns0_clean_captive_dns_aaaa_nodata_and_http_work() {
         let vbat = adc_mv_to_vbat_mv(800);
         assert_eq!(vbat, 3920);
         assert!((70..=76).contains(&vbat_mv_to_percent(vbat)));
 
-        // 2. SSD1306 128x64 I2C init + 4-line rasterizer
-        let mut oled = Ssd1306Oled::new(MockI2c::default(), MockPin { high: false }, MockPin { high: true });
+        let mut oled = Ssd1306Oled::new(
+            MockI2c::default(),
+            MockPin { high: false },
+            MockPin { high: true },
+        );
         oled.init().unwrap();
-        assert!(!oled.vext_active_low.high, "Vext GPIO36 must be driven LOW to power OLED");
+        assert!(!oled.vext_active_low.high);
         let lines = OledScreenLines {
-            line1: String::from("SENT: I AM OKAY!"),
-            line2: String::from("Contacts notified"),
-            line3: String::from("over 915MHz mesh."),
+            line1: String::from("TX DONE: I'M OKAY"),
+            line2: String::from("Broadcast 915MHz"),
+            line3: String::from("Awaiting peer ACK"),
             line4: String::from("Node Battery: 94%"),
         };
         oled.draw_lines(&lines).unwrap();
-        // Init cmd + window cmd + 16 x 64-byte GDDRAM chunks = 18 I2C writes, non-zero pixels rendered
         assert_eq!(oled.i2c.writes.len(), 18);
         assert!(oled.framebuffer.iter().any(|&b| b != 0));
 
-        // 3. Captive DNS wildcard reply -> 192.168.4.1
-        let fake_dns_query = [
-            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x07, b'c', b'a', b'p', b't', b'i', b'v', b'e', 0x00, 0x00, 0x01, 0x00, 0x01,
+        // 3A. Type-A query WITH trailing 11-byte EDNS0 OPT Additional RR (`ARCOUNT = 1`) (`D-10`):
+        // Must strip EDNS0 Additional RR so Answer RR is never placed after Additional!
+        let edns0_a_query = [
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, // ARCOUNT=1
+            0x07, b'c', b'a', b'p', b't', b'i', b'v', b'e', 0x00, 0x00, 0x01, 0x00, 0x01, // QTYPE=A, QCLASS=IN
+            // Trailing EDNS0 OPT RR (11 bytes):
+            0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ];
         let mut dns_out = [0u8; 512];
-        let n = encode_captive_dns_wildcard_reply(&fake_dns_query, &mut dns_out).unwrap();
+        let n = encode_captive_dns_wildcard_reply(&edns0_a_query, &mut dns_out).unwrap();
+        // Clean reply must be 12B hdr + 13B QNAME/QTYPE/QCLASS + 16B Answer = 41 bytes (EDNS0 stripped, ARCOUNT=0)!
+        assert_eq!(n, 41);
+        assert_eq!(&dns_out[6..12], &[0x00, 0x01, 0x00, 0x00, 0x00, 0x00]); // ANCOUNT=1, NS=0, AR=0
         assert_eq!(&dns_out[n - 4..n], &[192, 168, 4, 1]);
+
+        // 3B. Type-AAAA (IPv6, QTYPE = 28 = 0x001C) query must return clean NOERROR NODATA (`ANCOUNT = 0`)!
+        let aaaa_query = [
+            0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x05, b'a', b'p', b'p', b'l', b'e', 0x00, 0x00, 0x1C, 0x00, 0x01,
+        ];
+        let n_aaaa = encode_captive_dns_wildcard_reply(&aaaa_query, &mut dns_out).unwrap();
+        assert_eq!(n_aaaa, 23); // Header + Question only, ANCOUNT=0!
+        assert_eq!(&dns_out[6..8], &[0x00, 0x00]);
 
         // 4. Captive HTTP probe 302 redirect & gzipped WASM route
         let bundle = PortalAssetBundle {

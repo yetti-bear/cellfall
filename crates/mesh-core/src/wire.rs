@@ -3,14 +3,32 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-pub const PROTOCOL_VERSION: u8 = 1;
-pub const HEADER_LEN: usize = 44;
+use crate::crypto::{solve_micro_pow, verify_micro_pow};
+
+pub const PROTOCOL_VERSION: u8 = 2;
+pub const HEADER_LEN: usize = 48;
 pub const LORA_MAX_FRAME_LEN: usize = 220;
-pub const LORA_MAX_PAYLOAD_LEN: usize = LORA_MAX_FRAME_LEN - HEADER_LEN; // 176 bytes
+pub const LORA_MAX_PAYLOAD_LEN: usize = LORA_MAX_FRAME_LEN - HEADER_LEN; // 172 bytes
 pub const HIGH_BW_MAX_FRAME_LEN: usize = 1400;
-pub const HIGH_BW_MAX_PAYLOAD_LEN: usize = HIGH_BW_MAX_FRAME_LEN - HEADER_LEN; // 1356 bytes
+pub const HIGH_BW_MAX_PAYLOAD_LEN: usize = HIGH_BW_MAX_FRAME_LEN - HEADER_LEN; // 1352 bytes
 pub const MAX_PAYLOAD_LEN: usize = 2047; // 11-bit length field ceiling
 pub const MAX_LORA_FRAGMENTS: u8 = 4;
+
+/// Type-safe millisecond timestamp wrapper preventing seconds-vs-milliseconds unit confusion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Millis(pub u64);
+
+impl Millis {
+    pub const fn as_secs(self) -> u64 {
+        self.0 / 1000
+    }
+}
+
+impl From<u64> for Millis {
+    fn from(ms: u64) -> Self {
+        Self(ms)
+    }
+}
 
 /// 4-tier Emergency Quality of Service priority class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -20,7 +38,7 @@ pub enum QoSClass {
     P0Sos = 0,
     /// Verified E2EE direct messages & routing control (admitted up to 25% utilization).
     P1Verified = 1,
-    /// Unverified captive-portal & public traffic (requires 16-bit PoW, sheds > 18% util).
+    /// Unverified captive-portal & public traffic (sheds > 18% utilization).
     P2Public = 2,
     /// Ultra-compressed Codec2 voice memos & bulk media (< 10% util on LoRa, open on Wi-Fi/HaLow).
     P3Bulk = 3,
@@ -78,6 +96,8 @@ impl FrameFlags {
     pub const IS_ATTESTED: u8 = 1 << 1;
     pub const HAS_POW: u8 = 1 << 2;
     pub const FALLBACK_ROUTE: u8 = 1 << 3;
+    /// Transit-mutable flag stamped on `Announce` frames that crossed a `BackhaulWormhole` link.
+    pub const WORMHOLE_TRANSIT: u8 = 1 << 3;
     pub const CODEC2_VOICE: u8 = 1 << 4;
 
     pub const fn contains(self, bit: u8) -> bool {
@@ -86,6 +106,10 @@ impl FrameFlags {
 
     pub const fn with(self, bit: u8) -> Self {
         Self((self.0 | bit) & 0x1F)
+    }
+
+    pub const fn without(self, bit: u8) -> Self {
+        Self(self.0 & !bit & 0x1F)
     }
 }
 
@@ -108,9 +132,20 @@ impl DestinationId {
         true
     }
 
-    /// 32-bit next-hop hint placed in transit headers so only the designated repeater forwards.
+    /// 32-bit hop hint placed in transit headers (`next_hop_hint` / `prev_hop_hint`).
     pub const fn next_hop_hint(&self) -> u32 {
         u32::from_be_bytes([self.0[0], self.0[1], self.0[2], self.0[3]])
+    }
+
+    /// Reconstructs a synthetic hint-only `DestinationId` prefix when only a 32-bit hop hint is known.
+    pub const fn from_hint_prefix(hint: u32) -> Self {
+        let b = hint.to_be_bytes();
+        let mut out = [0u8; 16];
+        out[0] = b[0];
+        out[1] = b[1];
+        out[2] = b[2];
+        out[3] = b[3];
+        Self(out)
     }
 
     pub fn to_hex(&self) -> String {
@@ -168,7 +203,7 @@ pub enum WireError {
     MalformedPayload,
 }
 
-/// Fixed 44-byte wire frame header.
+/// Fixed 48-byte `Wire v2` frame header with dual mutable transit hints (`next_hop_hint` + `prev_hop_hint`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameHeader {
     pub version: u8,
@@ -179,21 +214,24 @@ pub struct FrameHeader {
     pub flags: FrameFlags,
     pub payload_len: u16,
     pub packet_id: u32,
+    /// Designated downstream repeater hint (`0` = managed flood / any repeater).
     pub next_hop_hint: u32,
+    /// Mutable per-hop upstream transmitter hint stamped on every RF hop so receivers learn reverse routes
+    /// over half-duplex LoRa without out-of-band link-layer MAC addresses.
+    pub prev_hop_hint: u32,
     pub destination: DestinationId,
     pub source: DestinationId,
 }
 
 impl FrameHeader {
-    /// Additional Authenticated Data (AAD) binding immutable end-to-end fields into AEAD tags.
-    /// Excludes mutable hop_limit, hop_count, FALLBACK_ROUTE flag, and next_hop_hint.
+    /// 38-byte Additional Authenticated Data (AAD) binding immutable end-to-end fields into AEAD tags.
+    /// Excludes mutable transit fields (`hop_limit`, `hop_count`, `FALLBACK_ROUTE`, `HAS_POW`, `next_hop_hint`, `prev_hop_hint`).
     pub fn aead_aad(&self) -> [u8; 38] {
         let mut aad = [0u8; 38];
         aad[0] = ((self.version & 0x03) << 6)
             | ((self.qos as u8 & 0x03) << 4)
             | (self.frame_type as u8 & 0x0F);
-        // Mask out mutable transit flag FALLBACK_ROUTE while authenticating end-to-end flags.
-        aad[1] = self.flags.0 & !FrameFlags::FALLBACK_ROUTE;
+        aad[1] = self.flags.0 & !(FrameFlags::FALLBACK_ROUTE | FrameFlags::HAS_POW);
         aad[2..6].copy_from_slice(&self.packet_id.to_be_bytes());
         aad[6..22].copy_from_slice(&self.destination.0);
         aad[22..38].copy_from_slice(&self.source.0);
@@ -216,8 +254,9 @@ impl FrameHeader {
         out[2..4].copy_from_slice(&flags_and_len.to_be_bytes());
         out[4..8].copy_from_slice(&self.packet_id.to_be_bytes());
         out[8..12].copy_from_slice(&self.next_hop_hint.to_be_bytes());
-        out[12..28].copy_from_slice(&self.destination.0);
-        out[28..44].copy_from_slice(&self.source.0);
+        out[12..16].copy_from_slice(&self.prev_hop_hint.to_be_bytes());
+        out[16..32].copy_from_slice(&self.destination.0);
+        out[32..48].copy_from_slice(&self.source.0);
         Ok(())
     }
 
@@ -240,10 +279,11 @@ impl FrameHeader {
         let payload_len = flags_and_len & 0x07FF;
         let packet_id = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
         let next_hop_hint = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        let prev_hop_hint = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
         let mut destination = [0u8; 16];
-        destination.copy_from_slice(&buf[12..28]);
+        destination.copy_from_slice(&buf[16..32]);
         let mut source = [0u8; 16];
-        source.copy_from_slice(&buf[28..44]);
+        source.copy_from_slice(&buf[32..48]);
 
         Ok(Self {
             version,
@@ -255,13 +295,28 @@ impl FrameHeader {
             payload_len,
             packet_id,
             next_hop_hint,
+            prev_hop_hint,
             destination: DestinationId(destination),
             source: DestinationId(source),
         })
     }
 }
 
-/// Complete decoded wire frame (`44B header + payload`).
+/// Canonical Micro-PoW context binding immutable header fields (`source`, `destination`, `packet_id`, `qos`, `frame_type`)
+/// and `body_without_pow` so a single mined nonce cannot be reused across `packet_id`s or QoS tiers.
+pub fn compute_pow_context(header: &FrameHeader, body_without_pow: &[u8]) -> Vec<u8> {
+    let mut ctx = Vec::with_capacity(42 + body_without_pow.len());
+    ctx.extend_from_slice(b"cf.pow2:");
+    ctx.extend_from_slice(&header.source.0);
+    ctx.extend_from_slice(&header.destination.0);
+    ctx.extend_from_slice(&header.packet_id.to_be_bytes());
+    ctx.push(header.qos as u8);
+    ctx.push(header.frame_type as u8);
+    ctx.extend_from_slice(body_without_pow);
+    ctx
+}
+
+/// Complete decoded wire frame (`48B v2 header + payload`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireFrame {
     pub header: FrameHeader,
@@ -284,7 +339,7 @@ impl WireFrame {
             return Err(WireError::PayloadTooLarge(payload.len()));
         }
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"cellfall.pktid.v1");
+        hasher.update(b"cellfall.pktid.v2");
         hasher.update(&source.0);
         hasher.update(&destination.0);
         hasher.update(&[frame_type as u8, qos as u8]);
@@ -305,11 +360,79 @@ impl WireFrame {
                 payload_len: payload.len() as u16,
                 packet_id,
                 next_hop_hint,
+                prev_hop_hint: source.next_hop_hint(),
                 destination,
                 source,
             },
             payload,
         })
+    }
+
+    /// Attaches a header-bound 4-byte trailing `BLAKE3` Micro-PoW nonce without mutating `packet_id` or `aead_aad()`.
+    pub fn attach_micro_pow(&mut self, difficulty_bits: u8) -> Result<(), WireError> {
+        if difficulty_bits == 0 {
+            return Ok(());
+        }
+        // Strip any prior PoW nonce first if re-attaching.
+        if self.header.flags.contains(FrameFlags::HAS_POW) && self.payload.len() >= 4 {
+            self.payload.truncate(self.payload.len() - 4);
+            self.header.flags = self.header.flags.without(FrameFlags::HAS_POW);
+        }
+        if self.payload.len() + 4 > MAX_PAYLOAD_LEN {
+            return Err(WireError::PayloadTooLarge(self.payload.len() + 4));
+        }
+        let ctx = compute_pow_context(&self.header, &self.payload);
+        let nonce = solve_micro_pow(&ctx, difficulty_bits);
+        self.payload.extend_from_slice(&nonce.to_be_bytes());
+        self.header.flags = self.header.flags.with(FrameFlags::HAS_POW);
+        self.header.payload_len = self.payload.len() as u16;
+        Ok(())
+    }
+
+    /// Verifies header-bound trailing Micro-PoW and returns the clean payload slice (excluding the 4-byte PoW nonce).
+    pub fn verify_pow(&self, required_bits: u8) -> Option<&[u8]> {
+        if required_bits == 0 {
+            return Some(self.payload_without_pow());
+        }
+        if !self.header.flags.contains(FrameFlags::HAS_POW) || self.payload.len() < 4 {
+            return None;
+        }
+        let body_len = self.payload.len() - 4;
+        let body = &self.payload[..body_len];
+        let nonce = u32::from_be_bytes([
+            self.payload[body_len],
+            self.payload[body_len + 1],
+            self.payload[body_len + 2],
+            self.payload[body_len + 3],
+        ]);
+        let ctx = compute_pow_context(&self.header, body);
+        if verify_micro_pow(&ctx, nonce, required_bits) {
+            Some(body)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the end-to-end payload slice with any trailing 4-byte `HAS_POW` suffix removed.
+    pub fn payload_without_pow(&self) -> &[u8] {
+        if self.header.flags.contains(FrameFlags::HAS_POW) && self.payload.len() >= 4 {
+            &self.payload[..self.payload.len() - 4]
+        } else {
+            &self.payload
+        }
+    }
+
+    /// 128-bit content digest over `(source, destination, payload_without_pow)` bound into signed `DeliveryAck` receipts.
+    pub fn content_hash16(&self) -> [u8; 16] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"cellfall.content.v2");
+        h.update(&self.header.source.0);
+        h.update(&self.header.destination.0);
+        h.update(self.payload_without_pow());
+        let d = h.finalize();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&d.as_bytes()[..16]);
+        out
     }
 
     pub fn wire_len(&self) -> usize {
@@ -357,8 +480,13 @@ pub fn fragment_payload(
     full_payload: &[u8],
     max_frame_mtu: usize,
 ) -> Result<Vec<WireFrame>, WireError> {
+    let pow_reserve = if flags.contains(FrameFlags::HAS_POW) {
+        4
+    } else {
+        0
+    };
     let chunk_cap = max_frame_mtu
-        .checked_sub(HEADER_LEN + FRAG_META_LEN)
+        .checked_sub(HEADER_LEN + FRAG_META_LEN + pow_reserve)
         .ok_or(WireError::BufferTooShort)?;
     if chunk_cap == 0 {
         return Err(WireError::BufferTooShort);
@@ -382,7 +510,7 @@ pub fn fragment_payload(
             qos,
             FrameType::Fragment,
             hop_limit,
-            flags,
+            flags.without(FrameFlags::HAS_POW),
             next_hop_hint,
             destination,
             source,
@@ -397,6 +525,7 @@ pub fn fragment_payload(
 struct PartialBundle {
     total: u8,
     created_s: u64,
+    used_bytes: usize,
     parts: BTreeMap<u8, Vec<u8>>,
 }
 
@@ -404,13 +533,16 @@ struct PartialBundle {
 #[derive(Debug)]
 pub struct FragmentAssembler {
     max_inflight: usize,
+    max_total_bytes: usize,
     inflight: BTreeMap<(DestinationId, u32), PartialBundle>,
 }
 
 impl FragmentAssembler {
     pub fn new(max_inflight: usize) -> Self {
+        let cap = max_inflight.max(4);
         Self {
-            max_inflight: max_inflight.max(4),
+            max_inflight: cap,
+            max_total_bytes: cap * HIGH_BW_MAX_FRAME_LEN * 4,
             inflight: BTreeMap::new(),
         }
     }
@@ -421,7 +553,7 @@ impl FragmentAssembler {
         frag_payload: &[u8],
         now_s: u64,
     ) -> Result<Option<Vec<u8>>, WireError> {
-        if frag_payload.len() < FRAG_META_LEN {
+        if frag_payload.len() < FRAG_META_LEN || frag_payload.len() > HIGH_BW_MAX_PAYLOAD_LEN {
             return Err(WireError::MalformedPayload);
         }
         let bundle_id = u32::from_be_bytes([
@@ -436,11 +568,16 @@ impl FragmentAssembler {
             return Err(WireError::MalformedPayload);
         }
 
-        // Evict expired bundles (> 120s old) or oldest entry if full.
+        let slice = &frag_payload[FRAG_META_LEN..];
+
+        // Evict expired bundles (> 120s old) or oldest entry if full / over byte cap.
         self.inflight
             .retain(|_, b| now_s.saturating_sub(b.created_s) <= 120);
         let key = (source, bundle_id);
-        if !self.inflight.contains_key(&key) && self.inflight.len() >= self.max_inflight {
+        let current_bytes: usize = self.inflight.values().map(|b| b.used_bytes).sum();
+        if (!self.inflight.contains_key(&key) && self.inflight.len() >= self.max_inflight)
+            || current_bytes + slice.len() > self.max_total_bytes
+        {
             if let Some(oldest_key) = self
                 .inflight
                 .iter()
@@ -454,12 +591,16 @@ impl FragmentAssembler {
         let entry = self.inflight.entry(key).or_insert_with(|| PartialBundle {
             total,
             created_s: now_s,
+            used_bytes: 0,
             parts: BTreeMap::new(),
         });
         if entry.total != total {
             return Err(WireError::MalformedPayload);
         }
-        entry.parts.insert(idx, frag_payload[FRAG_META_LEN..].to_vec());
+        if let Some(prev) = entry.parts.insert(idx, slice.to_vec()) {
+            entry.used_bytes = entry.used_bytes.saturating_sub(prev.len());
+        }
+        entry.used_bytes += slice.len();
 
         if entry.parts.len() == total as usize {
             let done = self.inflight.remove(&key).unwrap();
@@ -476,7 +617,7 @@ impl FragmentAssembler {
     }
 }
 
-/// Structured emergency check-in / triage status (`<= 120 bytes` compact binary encoding).
+/// Structured emergency check-in / triage status (`<= 111 bytes` compact binary encoding).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TriageCode {
@@ -509,9 +650,15 @@ pub struct TriageCheckIn {
 }
 
 impl TriageCheckIn {
+    pub const MAX_NOTE_BYTES: usize = 96;
+
     pub fn encode(&self) -> Vec<u8> {
-        let note_bytes = self.note.as_bytes();
-        let note_len = note_bytes.len().min(96);
+        // UTF-8 safe char-boundary truncation so non-ASCII emergency notes never fail decode (F-09).
+        let mut note_len = self.note.len().min(Self::MAX_NOTE_BYTES);
+        while note_len > 0 && !self.note.is_char_boundary(note_len) {
+            note_len -= 1;
+        }
+        let note_bytes = &self.note.as_bytes()[..note_len];
         let mut out = Vec::with_capacity(15 + note_len);
         out.push(self.code as u8);
         out.extend_from_slice(&self.lat_e6.to_be_bytes());
@@ -519,7 +666,7 @@ impl TriageCheckIn {
         out.extend_from_slice(&self.timestamp_s.to_be_bytes());
         out.push(self.battery_pct.min(100));
         out.push(note_len as u8);
-        out.extend_from_slice(&note_bytes[..note_len]);
+        out.extend_from_slice(note_bytes);
         out
     }
 
@@ -533,18 +680,18 @@ impl TriageCheckIn {
         let timestamp_s = u32::from_be_bytes([buf[9], buf[10], buf[11], buf[12]]);
         let battery_pct = buf[13];
         let note_len = buf[14] as usize;
-        if buf.len() < 15 + note_len {
+        if note_len > Self::MAX_NOTE_BYTES || buf.len() < 15 + note_len {
             return Err(WireError::MalformedPayload);
         }
-        let note = core::str::from_utf8(&buf[15..15 + note_len])
-            .map_err(|_| WireError::MalformedPayload)?;
+        // Lossy UTF-8 fallback guarantees a corrupted RF bit in a note never drops a life-safety SOS.
+        let note = String::from_utf8_lossy(&buf[15..15 + note_len]).into_owned();
         Ok(Self {
             code,
             lat_e6,
             lon_e6,
             timestamp_s,
             battery_pct,
-            note: String::from(note),
+            note,
         })
     }
 }

@@ -1,38 +1,32 @@
-use mesh_core::crypto::IdentityKeypair;
-use mesh_core::wire::{
-    DestinationId, FrameFlags, FrameType, QoSClass, WireFrame, LORA_MAX_PAYLOAD_LEN,
-};
+use mesh_core::crypto::{IdentityKeypair, SignedBulletin};
+use mesh_core::wire::{DestinationId, FrameFlags, FrameType, QoSClass, WireFrame};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HazardBulletin {
+    pub bulletin_id: u32,
     pub source: String,
     pub summary: String,
     pub issued_at: String,
+    pub issued_epoch_s: u32,
+    pub expires_epoch_s: u32,
 }
 
-/// Compresses and cryptographically signs an authoritative NWS/USGS bulletin into a single
-/// `< 176-byte` LoRa `FrameType::Bulletin` wire frame: `[msg_len(1) || msg_utf8 || ed25519_sig(64)]`.
+/// Compresses and cryptographically signs an authoritative NWS/USGS bulletin using domain-separated
+/// `SignedBulletin` v2 (`issued_at_s` + `expires_at_s` replay protection, `A-09`) inside a single
+/// `<= 220-byte` `WireFrame v2` LoRa packet.
 pub fn sign_compact_bulletin(
     gateway_key: &IdentityKeypair,
     bulletin: &HazardBulletin,
     nonce: u32,
 ) -> WireFrame {
     let text = format!("{}: {}", bulletin.source, bulletin.summary);
-    let max_text = LORA_MAX_PAYLOAD_LEN - 65; // 111 bytes text + 1B len + 64B Ed25519 sig = 176B!
-    let mut cut = text.len().min(max_text);
-    while !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let slice = text[..cut].as_bytes();
-    let sig = gateway_key.sign(slice);
-
-    let mut payload = Vec::with_capacity(1 + slice.len() + 64);
-    payload.push(slice.len() as u8);
-    payload.extend_from_slice(slice);
-    payload.extend_from_slice(&sig);
-
-    WireFrame::new(
+    let ttl_s = bulletin
+        .expires_epoch_s
+        .saturating_sub(bulletin.issued_epoch_s)
+        .max(3600);
+    let signed = SignedBulletin::sign_new(gateway_key, bulletin.issued_epoch_s, ttl_s, &text);
+    let mut frame = WireFrame::new(
         QoSClass::P1Verified,
         FrameType::Bulletin,
         5,
@@ -41,7 +35,9 @@ pub fn sign_compact_bulletin(
         DestinationId::BROADCAST,
         gateway_key.destination_id(),
         nonce,
-        payload,
+        signed.encode(),
     )
-    .expect("compact bulletin fits 176B LoRa MTU")
+    .expect("SignedBulletin v2 fits 172B Wire v2 LoRa payload MTU");
+    frame.header.prev_hop_hint = gateway_key.destination_id().next_hop_hint();
+    frame
 }

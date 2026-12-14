@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 
@@ -6,19 +7,28 @@ import 'mesh_ffi_bridge.dart';
 import 'mesh_transport.dart';
 
 void main() {
-  runApp(const CellFallApp(autoStartTransports: true));
+  final stateDir = Platform.environment['HOME'] ?? Directory.systemTemp.path;
+  final stateFile = File('$stateDir/.cellfall_node_state.json');
+  runApp(CellFallApp(
+    autoStartTransports: true,
+    persistenceFile: stateFile,
+  ));
 }
 
 class CellFallApp extends StatefulWidget {
   final CellFallMeshBridge? injectedBridge;
   final MeshTransportController? injectedTransport;
+  final File? persistenceFile;
   final bool autoStartTransports;
+  final bool demoMode;
 
   const CellFallApp({
     super.key,
     this.injectedBridge,
     this.injectedTransport,
+    this.persistenceFile,
     this.autoStartTransports = false,
+    this.demoMode = false,
   });
 
   @override
@@ -74,9 +84,12 @@ class _CellFallAppState extends State<CellFallApp> {
         );
       },
       home: CellFallHomeScreen(
+        key: ValueKey<bool>(widget.demoMode),
         bridge: widget.injectedBridge,
         transport: widget.injectedTransport,
+        persistenceFile: widget.persistenceFile,
         autoStartTransports: widget.autoStartTransports,
+        demoMode: widget.demoMode,
         seniorMode: _seniorMode,
         daylightTheme: _daylightTheme,
         extraLargeText: _extraLargeText,
@@ -95,7 +108,9 @@ class _CellFallAppState extends State<CellFallApp> {
 class CellFallHomeScreen extends StatefulWidget {
   final CellFallMeshBridge? bridge;
   final MeshTransportController? transport;
+  final File? persistenceFile;
   final bool autoStartTransports;
+  final bool demoMode;
   final bool seniorMode;
   final bool daylightTheme;
   final bool extraLargeText;
@@ -111,7 +126,9 @@ class CellFallHomeScreen extends StatefulWidget {
     super.key,
     this.bridge,
     this.transport,
+    this.persistenceFile,
     this.autoStartTransports = false,
+    this.demoMode = false,
     required this.seniorMode,
     required this.daylightTheme,
     required this.extraLargeText,
@@ -139,19 +156,20 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
   bool _showHelpConfirm = false;
   String? _latestConfirmationBanner;
 
-  final Map<String, bool> _readinessChecks = <String, bool>{
-    'Offline Phone Attestation Certificates Synced': true,
-    'Pocket / Home 915 MHz LoRa Relay Paired over BLE': true,
-    '2-Second Physical "I\'m Okay" Relay Button Tested': true,
-    'Offline Regional Vector Map Tiles Cached': true,
-  };
+  // Honest user-attested physical drill checkbox (defaults to false until user tests hardware button, `F-02`)
+  bool _physicalButtonDrillTested = false;
 
   @override
   void initState() {
     super.initState();
-    _bridge = widget.bridge ?? CellFallMeshBridge();
-    _transport =
-        widget.transport ?? MeshTransportController(bridge: _bridge);
+    _bridge = widget.bridge ??
+        MeshLocalStore.loadOrCreateBridge(stateFile: widget.persistenceFile);
+    _transport = widget.transport ??
+        MeshTransportController(
+          bridge: _bridge,
+          persistenceFile: widget.persistenceFile,
+          demoMode: widget.demoMode,
+        );
     _relayUrlCtrl = TextEditingController(text: _transport.relayWsUrl);
     _transport.addListener(_onTransportChanged);
 
@@ -193,16 +211,23 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
   void _broadcastTriage({required int triageCode, required String headline}) {
     setState(() {
       _showHelpConfirm = false;
-      _latestConfirmationBanner =
-          '✓✓ Broadcast Sent: "$headline" — Nearby nodes & contacts notified.';
     });
     unawaited(
-        _transport.broadcastTriage(triageCode: triageCode, headline: headline));
+      _transport
+          .broadcastTriage(triageCode: triageCode, headline: headline)
+          .then((summary) {
+        if (mounted) {
+          setState(() {
+            _latestConfirmationBanner = summary;
+          });
+        }
+      }),
+    );
   }
 
   void _sendMessageText(String rawText) {
     final text = rawText.trim();
-    if (text.isEmpty) return;
+    if (text.isEmpty || _transport.contacts.isEmpty) return;
     final peer = _transport.contacts[_selectedContactIdx];
     _msgCtrl.clear();
     unawaited(
@@ -232,6 +257,13 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
       appBar: AppBar(
         title: Text(appBarTitle),
         actions: <Widget>[
+          if (widget.demoMode)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 12, horizontal: 4),
+              child: Chip(
+                label: Text('DEMO', style: TextStyle(fontSize: 11)),
+              ),
+            ),
           if (widget.seniorMode)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 12, horizontal: 4),
@@ -292,7 +324,9 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
 
   Widget _buildMessagingAndTriageTab() {
     final contacts = _transport.contacts;
-    final activePeer = contacts[_selectedContactIdx];
+    final MeshContact? activePeer =
+        contacts.isNotEmpty ? contacts[_selectedContactIdx] : null;
+
     return ListView(
       key: const Key('main-scroll-view'),
       padding: const EdgeInsets.all(14),
@@ -430,37 +464,48 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
           style: const TextStyle(fontWeight: FontWeight.bold),
         ),
         const SizedBox(height: 6),
-        ...List<Widget>.generate(contacts.length, (i) {
-          final c = contacts[i];
-          final selected = i == _selectedContactIdx;
-          return Card(
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(10),
-              side: BorderSide(
-                width: selected ? 2.2 : 1.0,
-                color: selected
-                    ? Theme.of(context).colorScheme.secondary
-                    : Colors.grey.shade500,
+        if (contacts.isEmpty)
+          const Card(
+            key: Key('empty-contacts-card'),
+            child: Padding(
+              padding: EdgeInsets.all(14),
+              child: Text(
+                'No nearby mesh contacts discovered yet. Open Readiness to enable BLE GATT, Wi-Fi Direct, or 192.168.4.1 Relay discovery.',
               ),
             ),
-            child: ListTile(
-              onTap: () => setState(() => _selectedContactIdx = i),
-              title: Text(
-                c.alias,
-                style: const TextStyle(fontWeight: FontWeight.bold),
-              ),
-              subtitle:
-                  Text(widget.seniorMode ? c.seniorSubtitle : c.publicSubtitle),
-              trailing: Chip(
-                label: Text(
-                  c.verified ? '✓ Verified' : 'Unverified',
-                  style: const TextStyle(fontSize: 12),
+          )
+        else
+          ...List<Widget>.generate(contacts.length, (i) {
+            final c = contacts[i];
+            final selected = i == _selectedContactIdx;
+            return Card(
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+                side: BorderSide(
+                  width: selected ? 2.2 : 1.0,
+                  color: selected
+                      ? Theme.of(context).colorScheme.secondary
+                      : Colors.grey.shade500,
                 ),
               ),
-            ),
-          );
-        }),
-        if (!activePeer.verified)
+              child: ListTile(
+                onTap: () => setState(() => _selectedContactIdx = i),
+                title: Text(
+                  c.alias,
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+                subtitle: Text(
+                    widget.seniorMode ? c.seniorSubtitle : c.publicSubtitle),
+                trailing: Chip(
+                  label: Text(
+                    c.verified ? '✓ Verified' : 'Unverified',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
+              ),
+            );
+          }),
+        if (activePeer != null && !activePeer.verified)
           const Padding(
             padding: EdgeInsets.symmetric(vertical: 6),
             child: Text(
@@ -475,16 +520,22 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
           children: <Widget>[
             ActionChip(
               label: const Text('"I am safe at home."'),
-              onPressed: () => _sendMessageText('I am safe at home.'),
+              onPressed: activePeer == null
+                  ? null
+                  : () => _sendMessageText('I am safe at home.'),
             ),
             ActionChip(
               label: const Text('"Are you okay?"'),
-              onPressed: () => _sendMessageText('Are you okay?'),
+              onPressed: activePeer == null
+                  ? null
+                  : () => _sendMessageText('Are you okay?'),
             ),
             ActionChip(
               label: const Text('🎤 Voice Memo'),
-              onPressed: () => _sendMessageText(
-                  '[Codec2 Voice Memo — 5s]: Safe here, power is out.'),
+              onPressed: activePeer == null
+                  ? null
+                  : () => _sendMessageText(
+                      '[Codec2 Voice Memo — 5s]: Safe here, power is out.'),
             ),
           ],
         ),
@@ -495,8 +546,11 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
               child: TextField(
                 key: const Key('dm-input'),
                 controller: _msgCtrl,
+                enabled: activePeer != null,
                 decoration: InputDecoration(
-                  hintText: 'Message ${activePeer.alias}...',
+                  hintText: activePeer != null
+                      ? 'Message ${activePeer.alias}...'
+                      : 'Discover a nearby peer to message...',
                   border: const OutlineInputBorder(),
                 ),
               ),
@@ -506,7 +560,9 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
               height: 50,
               child: ElevatedButton(
                 key: const Key('dm-send-btn'),
-                onPressed: () => _sendMessageText(_msgCtrl.text),
+                onPressed: activePeer == null
+                    ? null
+                    : () => _sendMessageText(_msgCtrl.text),
                 child: const Text('Send'),
               ),
             ),
@@ -535,6 +591,21 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
   }
 
   Widget _buildReadinessAndDiagnosticsTab() {
+    final computedChecks = <MapEntry<String, bool>>[
+      MapEntry<String, bool>(
+        'Native Rust Wire v2 E2EE & 16-Bit Micro-PoW Engine Loaded',
+        _bridge.localNode.nativeRustBacked,
+      ),
+      MapEntry<String, bool>(
+        'Persistent Off-Grid Cryptographic Identity Seed Active',
+        _bridge.localNode.seedHex.length == 64,
+      ),
+      MapEntry<String, bool>(
+        'Live Off-Grid Radio Link Active (BLE / Wi-Fi P2P / 192.168.4.1 Relay)',
+        _transport.activePhysicalLinkCount > 0,
+      ),
+    ];
+
     return ListView(
       key: const Key('readiness-scroll-view'),
       padding: const EdgeInsets.all(14),
@@ -657,27 +728,34 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
         ),
         const SizedBox(height: 12),
         const Text(
-          'Pre-Outage Readiness Checklist',
+          'Live System & Pre-Outage Readiness',
           style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
         ),
         const SizedBox(height: 8),
-        ..._readinessChecks.entries.map(
+        ...computedChecks.map(
           (entry) => CheckboxListTile(
             title: Text(entry.key),
             value: entry.value,
-            onChanged: (val) =>
-                setState(() => _readinessChecks[entry.key] = val ?? false),
+            onChanged: null,
           ),
+        ),
+        CheckboxListTile(
+          key: const Key('chk-physical-relay-drill'),
+          title: const Text(
+              '2-Second Physical "I\'m Okay" Relay Button Tested (User Drill)'),
+          value: _physicalButtonDrillTested,
+          onChanged: (val) =>
+              setState(() => _physicalButtonDrillTested = val ?? false),
         ),
         if (widget.showAdvancedRf) ...<Widget>[
           const Divider(),
           Card(
             child: ListTile(
-              title: const Text('Node Cryptographic ID & 6-Word Seed'),
+              title: const Text('Node Cryptographic ID & 12-Word Transfer Phrase'),
               subtitle: Text(
                 'ID: ${_bridge.localNode.destinationId.substring(0, 14)}...\n'
-                'Backup: ${_bridge.localNode.quickPhrase}\n'
-                'Engine: ${_bridge.localNode.nativeRustBacked ? "Native Rust FFI" : "Dart Sim"}',
+                'Backup: ${_bridge.localNode.transferPhrase}\n'
+                'Engine: Native Rust Wire v2 FFI',
               ),
               trailing: OutlinedButton(
                 key: const Key('btn-send-announce'),

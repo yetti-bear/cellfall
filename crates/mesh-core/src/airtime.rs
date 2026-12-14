@@ -35,12 +35,12 @@ impl LoRaModulation {
         low_data_rate_opt: false,
     };
 
-    /// FCC Part 15.247 wide-channel DTS preset (`500 kHz`, `SF9`, `CR 4/5`, ~7.0 kbps).
+    /// FCC Part 15.247 wide-channel DTS preset (`500 kHz`, `SF9`, `CR 4/5`, ~7.0 kbps, 16-sym preamble for RX duty-cycle lock).
     pub const DTS_SF9_500K: Self = Self {
         bandwidth_hz: 500_000,
         spreading_factor: 9,
         coding_rate_denom: 5,
-        preamble_symbols: 8,
+        preamble_symbols: 16,
         low_data_rate_opt: false,
     };
 
