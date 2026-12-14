@@ -6,10 +6,21 @@ import 'package:flutter/material.dart';
 import 'mesh_ffi_bridge.dart';
 import 'mesh_transport.dart';
 
-void main() {
-  final stateDir = Platform.environment['HOME'] ?? Directory.systemTemp.path;
-  final stateFile = File('$stateDir/.cellfall_node_state.json');
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final stateFile = await MeshTransportController.resolvePlatformStateFile();
+  CellFallMeshBridge? bootBridge;
+  String? bootVaultError;
+  try {
+    bootBridge = await MeshTransportController.loadOrCreateAndroidAwareBridge(
+      stateFile: stateFile,
+    );
+  } on CorruptNodeStateException catch (e) {
+    bootVaultError = e.message;
+  }
   runApp(CellFallApp(
+    injectedBridge: bootBridge,
+    initialVaultError: bootVaultError,
     autoStartTransports: true,
     persistenceFile: stateFile,
   ));
@@ -19,6 +30,7 @@ class CellFallApp extends StatefulWidget {
   final CellFallMeshBridge? injectedBridge;
   final MeshTransportController? injectedTransport;
   final File? persistenceFile;
+  final String? initialVaultError;
   final bool autoStartTransports;
   final bool demoMode;
 
@@ -27,6 +39,7 @@ class CellFallApp extends StatefulWidget {
     this.injectedBridge,
     this.injectedTransport,
     this.persistenceFile,
+    this.initialVaultError,
     this.autoStartTransports = false,
     this.demoMode = false,
   });
@@ -84,10 +97,11 @@ class _CellFallAppState extends State<CellFallApp> {
         );
       },
       home: CellFallHomeScreen(
-        key: ValueKey<bool>(widget.demoMode),
+        key: ValueKey<String>('${widget.demoMode}_${widget.initialVaultError ?? ""}'),
         bridge: widget.injectedBridge,
         transport: widget.injectedTransport,
         persistenceFile: widget.persistenceFile,
+        initialVaultError: widget.initialVaultError,
         autoStartTransports: widget.autoStartTransports,
         demoMode: widget.demoMode,
         seniorMode: _seniorMode,
@@ -109,6 +123,7 @@ class CellFallHomeScreen extends StatefulWidget {
   final CellFallMeshBridge? bridge;
   final MeshTransportController? transport;
   final File? persistenceFile;
+  final String? initialVaultError;
   final bool autoStartTransports;
   final bool demoMode;
   final bool seniorMode;
@@ -127,6 +142,7 @@ class CellFallHomeScreen extends StatefulWidget {
     this.bridge,
     this.transport,
     this.persistenceFile,
+    this.initialVaultError,
     this.autoStartTransports = false,
     this.demoMode = false,
     required this.seniorMode,
@@ -146,48 +162,101 @@ class CellFallHomeScreen extends StatefulWidget {
 }
 
 class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
-  late final CellFallMeshBridge _bridge;
-  late final MeshTransportController _transport;
-  late final TextEditingController _relayUrlCtrl;
+  CellFallMeshBridge? _bridge;
+  MeshTransportController? _transport;
+  TextEditingController? _relayUrlCtrl;
   final TextEditingController _msgCtrl = TextEditingController();
+  final TextEditingController _recoveryPhraseCtrl = TextEditingController();
 
+  String? _corruptVaultError;
   int _tabIndex = 0;
   int _selectedContactIdx = 0;
   bool _showHelpConfirm = false;
   String? _latestConfirmationBanner;
-
-  // Honest user-attested physical drill checkbox (defaults to false until user tests hardware button, `F-02`)
   bool _physicalButtonDrillTested = false;
 
   @override
   void initState() {
     super.initState();
-    _bridge = widget.bridge ??
-        MeshLocalStore.loadOrCreateBridge(stateFile: widget.persistenceFile);
-    _transport = widget.transport ??
-        MeshTransportController(
-          bridge: _bridge,
-          persistenceFile: widget.persistenceFile,
-          demoMode: widget.demoMode,
-        );
-    _relayUrlCtrl = TextEditingController(text: _transport.relayWsUrl);
-    _transport.addListener(_onTransportChanged);
+    if (widget.initialVaultError != null) {
+      _corruptVaultError = widget.initialVaultError;
+      return;
+    }
+    try {
+      final loadedBridge = widget.bridge ??
+          MeshLocalStore.loadOrCreateBridge(stateFile: widget.persistenceFile);
+      final loadedTransport = widget.transport ??
+          MeshTransportController(
+            bridge: loadedBridge,
+            persistenceFile: widget.persistenceFile,
+            demoMode: widget.demoMode,
+          );
+      _bridge = loadedBridge;
+      _transport = loadedTransport;
+      _relayUrlCtrl = TextEditingController(text: loadedTransport.relayWsUrl);
+      loadedTransport.addListener(_onTransportChanged);
 
-    if (widget.autoStartTransports) {
-      unawaited(_bootLiveTransports());
+      if (widget.autoStartTransports) {
+        unawaited(_bootLiveTransports());
+      }
+    } on CorruptNodeStateException catch (e) {
+      // P2-25: Fail closed on corrupt state file — NEVER silently overwrite the citizen's identity!
+      _corruptVaultError = e.message;
+    }
+  }
+
+  void _restoreFromPhraseAfterVaultError() {
+    final phrase = _recoveryPhraseCtrl.text.trim();
+    if (phrase.isEmpty) return;
+    try {
+      final restoredBridge = CellFallMeshBridge(
+        transferPhrase: phrase,
+        restoreFromPhraseOnly: true,
+      );
+      if (widget.persistenceFile != null) {
+        MeshLocalStore.saveState(
+          stateFile: widget.persistenceFile!,
+          seedHex: restoredBridge.localNode.seedHex,
+          transferPhrase: restoredBridge.localNode.transferPhrase,
+          announceSeq: restoredBridge.localNode.announceSeq,
+          pendingOutbox: const <PendingDtnOutboxItem>[],
+          omitPlaintextSeed: Platform.isAndroid,
+        );
+      }
+      final restoredTransport = MeshTransportController(
+        bridge: restoredBridge,
+        persistenceFile: widget.persistenceFile,
+        demoMode: widget.demoMode,
+      );
+      restoredTransport.addListener(_onTransportChanged);
+      setState(() {
+        _bridge = restoredBridge;
+        _transport = restoredTransport;
+        _relayUrlCtrl =
+            TextEditingController(text: restoredTransport.relayWsUrl);
+        _corruptVaultError = null;
+      });
+    } catch (_) {
+      setState(() {
+        _corruptVaultError =
+            'Invalid 12-word CellFall™ transfer phrase. Check spelling and try again.';
+      });
     }
   }
 
   Future<void> _bootLiveTransports() async {
-    await _transport.startAndroidBleAndWifiDirect(requestPerms: true);
-    await _transport.startUdpMesh();
-    await _transport.connectRelayWebSocket();
+    final t = _transport;
+    if (t == null) return;
+    await t.startAndroidBleAndWifiDirect(requestPerms: true);
+    await t.startUdpMesh();
+    await t.connectRelayWebSocket();
   }
 
   void _onTransportChanged() {
-    if (mounted) {
+    final t = _transport;
+    if (mounted && t != null) {
       setState(() {
-        if (_selectedContactIdx >= _transport.contacts.length) {
+        if (_selectedContactIdx >= t.contacts.length) {
           _selectedContactIdx = 0;
         }
       });
@@ -196,24 +265,27 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
 
   @override
   void dispose() {
-    _transport.removeListener(_onTransportChanged);
+    _transport?.removeListener(_onTransportChanged);
     if (widget.transport == null) {
-      _transport.dispose();
+      _transport?.dispose();
     }
     if (widget.bridge == null) {
-      _bridge.dispose();
+      _bridge?.dispose();
     }
-    _relayUrlCtrl.dispose();
+    _relayUrlCtrl?.dispose();
     _msgCtrl.dispose();
+    _recoveryPhraseCtrl.dispose();
     super.dispose();
   }
 
   void _broadcastTriage({required int triageCode, required String headline}) {
+    final t = _transport;
+    if (t == null) return;
     setState(() {
       _showHelpConfirm = false;
     });
     unawaited(
-      _transport
+      t
           .broadcastTriage(triageCode: triageCode, headline: headline)
           .then((summary) {
         if (mounted) {
@@ -226,12 +298,13 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
   }
 
   void _sendMessageText(String rawText) {
+    final t = _transport;
     final text = rawText.trim();
-    if (text.isEmpty || _transport.contacts.isEmpty) return;
-    final peer = _transport.contacts[_selectedContactIdx];
+    if (t == null || text.isEmpty || t.contacts.isEmpty) return;
+    final peer = t.contacts[_selectedContactIdx];
     _msgCtrl.clear();
     unawaited(
-      _transport
+      t
           .sendDirectMessage(
         peer: peer,
         rawText: text,
@@ -249,9 +322,47 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (_corruptVaultError != null) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('$kBrandUpper // IDENTITY RECOVERY')),
+        body: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              const Text(
+                'Local Identity File Needs Recovery (Fail-Closed Protection)',
+                key: Key('corrupt-vault-title'),
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 8),
+              Text(_corruptVaultError!),
+              const SizedBox(height: 14),
+              TextField(
+                key: const Key('recovery-phrase-input'),
+                controller: _recoveryPhraseCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Enter your 12-word CellFall™ transfer phrase',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              ElevatedButton(
+                key: const Key('btn-restore-corrupt-vault'),
+                onPressed: _restoreFromPhraseAfterVaultError,
+                child: const Text('Restore My Identity'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final bridge = _bridge!;
+    final transport = _transport!;
     final appBarTitle = widget.seniorMode
-        ? '${_bridge.localNode.brandUpper} // FAMILY RADIO'
-        : '${_bridge.localNode.brandUpper} // EMERGENCY MESH';
+        ? '${bridge.localNode.brandUpper} // FAMILY RADIO'
+        : '${bridge.localNode.brandUpper} // EMERGENCY MESH';
 
     return Scaffold(
       appBar: AppBar(
@@ -285,7 +396,7 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
             child: Align(
               alignment: Alignment.centerLeft,
               child: Text(
-                _transport.buildStatusSummary(seniorMode: widget.seniorMode),
+                transport.buildStatusSummary(seniorMode: widget.seniorMode),
                 style:
                     const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
               ),
@@ -296,8 +407,8 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
       body: IndexedStack(
         index: _tabIndex,
         children: <Widget>[
-          _buildMessagingAndTriageTab(),
-          _buildReadinessAndDiagnosticsTab(),
+          _buildMessagingAndTriageTab(transport),
+          _buildReadinessAndDiagnosticsTab(bridge, transport),
           _buildSettingsTab(),
         ],
       ),
@@ -322,8 +433,8 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
     );
   }
 
-  Widget _buildMessagingAndTriageTab() {
-    final contacts = _transport.contacts;
+  Widget _buildMessagingAndTriageTab(MeshTransportController transport) {
+    final contacts = transport.contacts;
     final MeshContact? activePeer =
         contacts.isNotEmpty ? contacts[_selectedContactIdx] : null;
 
@@ -569,7 +680,7 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
           ],
         ),
         const SizedBox(height: 12),
-        ..._transport.messages.map(
+        ...transport.messages.map(
           (m) => Card(
             child: Padding(
               padding: const EdgeInsets.all(12),
@@ -590,19 +701,22 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
     );
   }
 
-  Widget _buildReadinessAndDiagnosticsTab() {
+  Widget _buildReadinessAndDiagnosticsTab(
+    CellFallMeshBridge bridge,
+    MeshTransportController transport,
+  ) {
     final computedChecks = <MapEntry<String, bool>>[
       MapEntry<String, bool>(
         'Native Rust Wire v2 E2EE & 16-Bit Micro-PoW Engine Loaded',
-        _bridge.localNode.nativeRustBacked,
+        bridge.localNode.nativeRustBacked,
       ),
       MapEntry<String, bool>(
         'Persistent Off-Grid Cryptographic Identity Seed Active',
-        _bridge.localNode.seedHex.length == 64,
+        bridge.localNode.seedHex.length == 64,
       ),
       MapEntry<String, bool>(
         'Live Off-Grid Radio Link Active (BLE / Wi-Fi P2P / 192.168.4.1 Relay)',
-        _transport.activePhysicalLinkCount > 0,
+        transport.activePhysicalLinkCount > 0,
       ),
     ];
 
@@ -629,22 +743,22 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
                     style: TextStyle(fontWeight: FontWeight.bold),
                   ),
                   subtitle: Text(
-                    _transport.bleRunning
-                        ? 'Active • ${_transport.blePeersConnected} BLE peer(s) • Wi-Fi P2P ${_transport.wifiDirectRunning ? "Scanning" : "Idle"}'
-                        : 'Dual-role BLE GATT (${_bridge.localNode.bleServiceUuid.substring(0, 8)}…) + Android Wi-Fi Direct',
+                    transport.bleRunning
+                        ? 'Active • ${transport.blePeersConnected} BLE peer(s) • Wi-Fi P2P ${transport.wifiDirectRunning ? "Scanning" : "Idle"}'
+                        : 'Dual-role BLE GATT (${bridge.localNode.bleServiceUuid.substring(0, 8)}…) + Android Wi-Fi Direct',
                   ),
-                  value: _transport.bleRunning || _transport.wifiDirectRunning,
+                  value: transport.bleRunning || transport.wifiDirectRunning,
                   onChanged: (enable) {
                     if (enable) {
-                      unawaited(_transport.startAndroidBleAndWifiDirect());
+                      unawaited(transport.startAndroidBleAndWifiDirect());
                     } else {
-                      unawaited(_transport.stopAndroidBleAndWifiDirect());
+                      unawaited(transport.stopAndroidBleAndWifiDirect());
                     }
                   },
                 ),
-                if (_transport.wifiDirectPeers.isNotEmpty) ...<Widget>[
+                if (transport.wifiDirectPeers.isNotEmpty) ...<Widget>[
                   const SizedBox(height: 4),
-                  ..._transport.wifiDirectPeers.map(
+                  ...transport.wifiDirectPeers.map(
                     (p) => ListTile(
                       dense: true,
                       contentPadding: EdgeInsets.zero,
@@ -652,7 +766,7 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
                       subtitle: Text(p.deviceAddress),
                       trailing: OutlinedButton(
                         onPressed: () => unawaited(
-                            _transport.connectWifiDirectPeer(p.deviceAddress)),
+                            transport.connectWifiDirectPeer(p.deviceAddress)),
                         child: const Text('Link P2P'),
                       ),
                     ),
@@ -667,16 +781,16 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
                     style: TextStyle(fontWeight: FontWeight.bold),
                   ),
                   subtitle: Text(
-                    _transport.udpRunning
-                        ? 'Listening on UDP port ${_transport.udpBoundPort} (1400B MTU)'
+                    transport.udpRunning
+                        ? 'Listening on UDP port ${transport.udpBoundPort} (1400B MTU)'
                         : 'High-bandwidth 1400B local subnet & Wi-Fi P2P datagram bus',
                   ),
-                  value: _transport.udpRunning,
+                  value: transport.udpRunning,
                   onChanged: (enable) {
                     if (enable) {
-                      unawaited(_transport.startUdpMesh());
+                      unawaited(transport.startUdpMesh());
                     } else {
-                      unawaited(_transport.stopUdpMesh());
+                      unawaited(transport.stopUdpMesh());
                     }
                   },
                 ),
@@ -703,23 +817,23 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
                     ElevatedButton(
                       key: const Key('btn-connect-relay-ws'),
                       onPressed: () {
-                        if (_transport.relayConnected) {
-                          unawaited(_transport.disconnectRelayWebSocket());
+                        if (transport.relayConnected) {
+                          unawaited(transport.disconnectRelayWebSocket());
                         } else {
-                          unawaited(_transport.connectRelayWebSocket(
-                              url: _relayUrlCtrl.text));
+                          unawaited(transport.connectRelayWebSocket(
+                              url: _relayUrlCtrl?.text));
                         }
                       },
-                      child: Text(
-                          _transport.relayConnected ? 'Disconnect' : 'Sync'),
+                      child:
+                          Text(transport.relayConnected ? 'Disconnect' : 'Sync'),
                     ),
                   ],
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  _transport.relayConnected
-                      ? '✓ Relay Synced (${_transport.relayBatteryVolts}V • ${_transport.activeRepeaters} Repeaters)'
-                      : 'DTN Outbox: ${_transport.pendingDtnWireHex.length} encrypted frame(s) queued for next radio contact',
+                  transport.relayConnected
+                      ? '✓ Relay Synced (${transport.relayBatteryVolts} • ${transport.activeRepeaters} Repeaters)'
+                      : 'DTN ARQ Outbox: ${transport.pendingDtnWireHex.length} encrypted frame(s) retained awaiting signed ACK',
                   style: const TextStyle(fontSize: 12.5),
                 ),
               ],
@@ -751,21 +865,21 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
           const Divider(),
           Card(
             child: ListTile(
-              title: const Text('Node Cryptographic ID & 12-Word Transfer Phrase'),
+              title:
+                  const Text('Node Cryptographic ID & 12-Word Transfer Phrase'),
               subtitle: Text(
-                'ID: ${_bridge.localNode.destinationId.substring(0, 14)}...\n'
-                'Backup: ${_bridge.localNode.transferPhrase}\n'
+                'ID: ${bridge.localNode.destinationId.substring(0, 14)}...\n'
+                'Backup: ${bridge.localNode.transferPhrase.isEmpty ? "(Hardware-sealed 256-bit seed)" : bridge.localNode.transferPhrase}\n'
                 'Engine: Native Rust Wire v2 FFI',
               ),
               trailing: OutlinedButton(
                 key: const Key('btn-send-announce'),
-                onPressed: () =>
-                    unawaited(_transport.broadcastSignedAnnounce()),
+                onPressed: () => unawaited(transport.broadcastSignedAnnounce()),
                 child: const Text('Announce'),
               ),
             ),
           ),
-          ..._transport.operatorLog.map((line) => Padding(
+          ...transport.operatorLog.map((line) => Padding(
                 padding: const EdgeInsets.symmetric(vertical: 3),
                 child: Text(line, style: const TextStyle(fontSize: 12)),
               )),
@@ -799,29 +913,35 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
           ),
         ),
         const SizedBox(height: 8),
-        SwitchListTile(
-          key: const Key('switch-daylight-theme'),
-          title: const Text('Daylight High-Contrast Paper Theme'),
-          value: widget.daylightTheme,
-          onChanged: widget.onToggleDaylight,
-        ),
-        SwitchListTile(
-          key: const Key('switch-large-print'),
-          title: const Text('Extra-Large Print (A+)'),
-          value: widget.extraLargeText,
-          onChanged: widget.onToggleLargeText,
-        ),
-        SwitchListTile(
-          key: const Key('switch-sos-guard'),
-          title: const Text('2-Step Accidental-Tap SOS Confirmation'),
-          value: widget.sosConfirmGuard,
-          onChanged: widget.onToggleSosGuard,
-        ),
-        SwitchListTile(
-          key: const Key('switch-advanced-rf'),
-          title: const Text('Show Advanced RF & FFI Wire Diagnostics'),
-          value: widget.showAdvancedRf,
-          onChanged: widget.onToggleAdvancedRf,
+        Card(
+          child: Column(
+            children: <Widget>[
+              SwitchListTile(
+                key: const Key('switch-daylight-theme'),
+                title: const Text('Daylight High-Contrast Paper Theme'),
+                value: widget.daylightTheme,
+                onChanged: widget.onToggleDaylight,
+              ),
+              SwitchListTile(
+                key: const Key('switch-large-text'),
+                title: const Text('Extra-Large Print (A+ 1.24x)'),
+                value: widget.extraLargeText,
+                onChanged: widget.onToggleLargeText,
+              ),
+              SwitchListTile(
+                key: const Key('switch-sos-guard'),
+                title: const Text('2-Step Accidental-Tap SOS Confirmation'),
+                value: widget.sosConfirmGuard,
+                onChanged: widget.onToggleSosGuard,
+              ),
+              SwitchListTile(
+                key: const Key('switch-advanced-rf'),
+                title: const Text('Show Advanced RF & Cryptographic Diagnostics'),
+                value: widget.showAdvancedRf,
+                onChanged: widget.onToggleAdvancedRf,
+              ),
+            ],
+          ),
         ),
       ],
     );

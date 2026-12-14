@@ -3,15 +3,39 @@ name = "node-esp32s3-portal"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "ESP32-S3 + SX1262 (Heltec V3 / T-Beam Supreme) BLE + button-woken Wi-Fi Captive-Portal relay firmware"
+description = "ESP32-S3 + SX1262 (Heltec V3 / T-Beam Supreme) LoRa repeater, OLED + physical 'I'M OKAY' node, SLIP USB radio bridge, & embedded <200 KB Captive-Portal ROM"
 
 [features]
 default = []
 # Embeds compiled gzipped web-portal/dist/*.gz assets directly into ESP32-S3 Flash ROM.
 embed-portal-dist = []
+# Enables bare-metal Xtensa ESP32-S3 hardware HAL & bootable `heltec_v3` firmware binary (`P2-06`).
+esp32s3-bin = [
+    "dep:esp-hal",
+    "dep:esp-alloc",
+    "dep:esp-bootloader-esp-idf",
+    "dep:blake3",
+    "dep:nb",
+]
+
+[[bin]]
+name = "heltec_v3"
+path = "src/bin/heltec_v3.rs"
+required-features = ["esp32s3-bin"]
 
 [dependencies]
 mesh-core = { path = "../../crates/mesh-core", default-features = false }
 hal-sx1262 = { path = "../hal-sx1262" }
 embedded-hal = "1.0"
 embedded-hal-async = "1.0"
+esp-hal = { version = "1.3.0", features = ["esp32s3", "unstable"], optional = true }
+esp-alloc = { version = "0.12.0", features = ["esp32s3"], optional = true }
+esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32s3"], optional = true }
+blake3 = { version = "1.5", default-features = false, optional = true }
+nb = { version = "1.1", optional = true }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+debug = false

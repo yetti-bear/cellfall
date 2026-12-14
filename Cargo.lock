@@ -433,6 +433,7 @@ dependencies = [
  "embedded-hal",
  "embedded-hal-async",
  "mesh-core",
+ "tokio",
 ]
 
 [[package]]
@@ -578,6 +579,7 @@ dependencies = [
 name = "mesh-ffi"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "mesh-core",
  "rand",
  "serde_json",
@@ -588,6 +590,7 @@ name = "mesh-gateway"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "blake3",
  "ed25519-dalek",
  "futures-util",
  "mesh-core",
@@ -613,6 +616,7 @@ dependencies = [
 name = "mesh-wasm"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "mesh-core",
 ]
 

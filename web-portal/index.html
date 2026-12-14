@@ -39,7 +39,7 @@
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
           <label for="household-name" style="font-size:0.84rem;font-weight:700;color:var(--muted);">Name / Location:</label>
-          <input id="household-name" type="text" value="Alex (SE Hawthorne)" style="width:210px;min-height:38px;padding:6px 10px;font-size:0.88rem;" />
+          <input id="household-name" type="text" value="" placeholder="Your Name / Block" style="width:210px;min-height:38px;padding:6px 10px;font-size:0.88rem;" />
         </div>
       </div>
 
@@ -99,13 +99,22 @@
           <div class="section-title">Contacts &amp; Channels</div>
 
           <!-- Inline Offline Phone-Number Certificate Verification (General-Public Default; hidden in Senior-First Mode) -->
-          <div class="standard-only" style="margin-bottom:11px;">
+          <div class="standard-only" style="margin-bottom:10px;">
             <div style="display:flex;gap:6px;">
-              <input id="phone-search-input" type="text" placeholder="Verify by phone # e.g. (503) 555-0142"
-                value="(503) 555-0142" style="min-height:38px;padding:6px 10px;font-size:0.84rem;" />
+              <input id="phone-search-input" type="text" placeholder="Verify mesh cert by phone #..."
+                value="" style="min-height:38px;padding:6px 10px;font-size:0.84rem;" />
               <button id="btn-verify-phone" class="btn-utility" type="button" style="min-height:38px;white-space:nowrap;">Verify</button>
             </div>
             <div id="phone-verify-status" style="font-size:0.77rem;margin-top:4px;color:var(--muted);"></div>
+          </div>
+
+          <!-- User-Entered Out-of-Area Family SMS Contact (never hardcoded +15035550199, P2-31) -->
+          <div style="margin-bottom:11px;">
+            <div style="display:flex;gap:6px;">
+              <input id="sms-recipient-input" type="tel" placeholder="Out-of-area SMS phone e.g. +1..."
+                value="" style="min-height:38px;padding:6px 10px;font-size:0.84rem;" />
+              <button id="btn-add-sms-contact" class="btn-utility" type="button" style="min-height:38px;white-space:nowrap;">+ SMS</button>
+            </div>
           </div>
 
           <div id="contact-list" class="contact-list"></div>

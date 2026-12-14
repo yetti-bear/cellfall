@@ -3,10 +3,11 @@ name = "mesh-gateway"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Linux/Docker Starlink wormhole, rate-limited SMS relay, NWS/USGS feed signer, and Captive Portal host"
+description = "Linux/Docker Starlink wormhole, SLIP LoRa serial/UDP radio bridge, rate-limited SMS relay, NWS/USGS feed signer, and Captive Portal host"
 
 [dependencies]
 mesh-core = { path = "../mesh-core" }
+blake3 = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }

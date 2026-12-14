@@ -81,13 +81,19 @@ where
         self.ant_sw_pwr.set_high()
     }
 
-    /// Enforces Schmitt-trigger hysteresis (`enable >= +3°C` & `< 3600 mV`, `inhibit < +1°C` or `>= 3650 mV`)
-    /// so external `LiFePO4` MPPT gates never chatter near freezing (`D-05`).
+    /// Enforces fail-closed LiFePO4 JEITA Schmitt-trigger hysteresis (`P2-08`, `D-05`):
+    /// - Missing/faulted `SAADC` reading (`lifepo4_mv == None`) ALWAYS inhibits charging (`LOW`).
+    /// - Initial enable requires `+3°C <= temp <= +40°C` and `2500 mV <= VBAT < 3600 mV`.
+    /// - Hysteresis hold maintains charge while `+1°C <= temp <= +45°C` and `2500 mV <= VBAT < 3650 mV`.
     pub fn apply_solar_charge_policy(&mut self, telemetry: SolarTelemetry) -> Result<bool, PinE> {
-        let next_state = if self.charging_enabled {
-            telemetry.temp_celsius >= 1 && telemetry.lifepo4_mv < 3650
-        } else {
-            telemetry.temp_celsius >= 3 && telemetry.lifepo4_mv < 3600
+        let next_state = match telemetry.lifepo4_mv {
+            None => false,
+            Some(mv) if self.charging_enabled => {
+                (1..=45).contains(&telemetry.temp_celsius) && (2500..3650).contains(&mv)
+            }
+            Some(mv) => {
+                (3..=40).contains(&telemetry.temp_celsius) && (2500..3600).contains(&mv)
+            }
         };
         self.charging_enabled = next_state;
         if next_state {
@@ -99,7 +105,9 @@ where
     }
 }
 
-/// Persistent 256-byte QSPI NOR-flash DTN mailbox slot format (`16 slots` per `4,096-byte` MX25R1635F erase sector).
+/// Checksummed 256-byte NOR-flash DTN slot codec (`16 slots` per `4,096-byte` MX25R1635F erase sector).
+/// Note (`P2-17`): Active `RAK4631` custody runs strictly inside the bounded `16 KiB` SRAM `DtnMailbox`
+/// without any in-RAM shadow ring; this zero-alloc codec frames 256B records for external QSPI NOR drivers.
 /// Layout: `[Magic 0xCF 0xD7 (2B) | Len (1B) | QoS (1B) | ExpiresEpochS (4B BE) | Fnv32Checksum (4B BE) | FrameBytes (<=220B)]`
 pub struct QspiDtnSlot;
 
@@ -145,47 +153,6 @@ impl QspiDtnSlot {
             return None;
         }
         Some((qos, expires, body))
-    }
-}
-
-/// Bounded circular QSPI DTN overflow ring backing the `16 KiB` SRAM `DtnMailbox` (`D-03`).
-pub struct QspiDtnRing<const SLOTS: usize> {
-    pub slots: [[u8; QspiDtnSlot::SLOT_BYTES]; SLOTS],
-    write_head: usize,
-    stored_count: usize,
-}
-
-impl<const SLOTS: usize> QspiDtnRing<SLOTS> {
-    pub const fn new() -> Self {
-        Self {
-            slots: [[0xFF; QspiDtnSlot::SLOT_BYTES]; SLOTS],
-            write_head: 0,
-            stored_count: 0,
-        }
-    }
-
-    pub const fn len(&self) -> usize {
-        self.stored_count
-    }
-
-    pub const fn is_empty(&self) -> bool {
-        self.stored_count == 0
-    }
-
-    pub fn append_overflow(&mut self, qos: u8, expires_epoch_s: u32, raw_frame: &[u8]) -> bool {
-        if SLOTS == 0 {
-            return false;
-        }
-        let mut buf = [0xFFu8; QspiDtnSlot::SLOT_BYTES];
-        if !QspiDtnSlot::encode_slot(qos, expires_epoch_s, raw_frame, &mut buf) {
-            return false;
-        }
-        self.slots[self.write_head] = buf;
-        self.write_head = (self.write_head + 1) % SLOTS;
-        if self.stored_count < SLOTS {
-            self.stored_count += 1;
-        }
-        true
     }
 }
 

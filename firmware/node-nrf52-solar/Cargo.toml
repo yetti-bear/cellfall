@@ -10,3 +10,4 @@ mesh-core = { path = "../../crates/mesh-core", default-features = false }
 hal-sx1262 = { path = "../hal-sx1262" }
 embedded-hal = "1.0"
 embedded-hal-async = "1.0"
+blake3 = { version = "1.5", default-features = false }

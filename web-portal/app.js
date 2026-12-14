@@ -1,15 +1,20 @@
 // CellFall™ Captive-Portal Client — General-Public Citizen Default + Settings-Enabled Senior-First Mode
-// Executes Wire v2 (48B header) Hedged Dual-X25519 + ChaCha20-Poly1305 E2EE, salted Balloon-32KiB
-// PhoneAttestationCert v2 verification, and 16-bit header-bound BLAKE3 Micro-PoW inside mesh_wasm.wasm.
+// Executes Wire v2 (48B header) Hedged Dual-X25519 + ChaCha20-Poly1305 E2EE, salted Balloon-64KiBx32
+// PhoneAttestationCert v2 verification, Ed25519 DeliveryAckReceipt & SignedBulletin verification,
+// non-extractable WebCrypto IndexedDB key wrapping, and persistent IndexedDB offline DTN outbox.
 
 (function () {
   "use strict";
 
   const BRAND_NAME = "CellFall™";
   const SETTINGS_KEY = "cellfall_settings_v1";
-  const DEVICE_SEED_KEY = "cellfall_device_seed_hex_v2";
-  const TRANSFER_PHRASE_KEY = "cellfall_transfer_phrase_v2";
-  const PINNED_TRUST_ROOT_KEY = "cellfall_pinned_trust_root_v2";
+  const LEGACY_DEVICE_SEED_KEY = "cellfall_device_seed_hex_v2";
+  const LEGACY_TRANSFER_PHRASE_KEY = "cellfall_transfer_phrase_v2";
+  const PINNED_TRUST_ROOT_KEY = "cellfall_pinned_trust_root_v3";
+  const PINNED_GATEWAY_KEY = "cellfall_pinned_gateway_ed_v3";
+  const USER_SMS_CONTACTS_KEY = "cellfall_user_sms_contacts_v1";
+  const IDB_NAME = "cellfall_portal_v3";
+  const IDB_VERSION = 1;
 
   const defaultSettings = {
     seniorMode: false,
@@ -23,6 +28,8 @@
   const state = {
     wasm: null,
     mem: null,
+    idb: null,
+    vaultCryptoKey: null,
     defaultPowBits: 16,
     wireHeaderLen: 48,
     seed32: new Uint8Array(32),
@@ -30,37 +37,259 @@
     edPub: new Uint8Array(32),
     xPub: new Uint8Array(32),
     transferPhrase: "",
-    trustRootEdPub: null,
-    gatewayEdPub: null,
-    currentDay: Math.floor(Date.now() / 86400000),
+    // P2-11: Production pinned trust/gateway keys are NEVER overwritten by server `demoMode` or `currentDay`!
+    pinnedTrustRootEdPub: null,
+    pinnedGatewayEdPub: null,
+    ephemeralDemoTrustRootEdPub: null,
+    ephemeralDemoGatewayEdPub: null,
+    pinnedPeerKeys: new Map(), // destHex -> { x25519Hex, ed25519Hex, verified }
     demoMode: false,
-    cachedGeo: null, // { latE6, lonE6 } if user/browser grants geolocation; never hardcoded Portland!
+    rfLinkAttached: false,
+    wormholeConnected: false,
+    smsProviderReady: false,
+    cachedGeo: null,
     peers: [],
+    userSmsContacts: [],
     selectedPeerId: null,
     messages: [],
-    bulletins: [],
+    verifiedBulletins: [], // [{ issuedAt, verifiedText }] — ONLY WASM-verified signed text (`P2-22`)!
     smsQuotaRemaining: 3,
-    channelUtilPct: 1,
-    batteryVolts: "3.34",
+    channelUtilPct: 0,
+    batteryVolts: null, // P2-04: null unless real hardware telemetry or explicit demoMode!
     activeRepeaters: 0,
     ws: null,
-    pktCounter: 100,
+    wsReconnectMs: 1500,
+    wsReconnectTimer: null,
     operatorOpen: false,
     hasStoredSettings: false,
     settings: { ...defaultSettings },
   };
 
-  const OUT_OF_AREA_CONTACT = {
-    destHex: "sms_out_of_area_family",
-    alias: "Out-of-Area Family (Starlink SMS)",
-    isOutOfTownSms: true,
-    smsPhone: "+15035550199",
-    trustTier: "VerifiedAttested",
-    locallyVerified: true,
-    hops: 2,
-    snrDb: 8,
-    phoneHint: "Starlink 2-Way GSM-7 SMS Relay",
-  };
+  function currentBrowserDay() {
+    // P2-11: Always compute certificate validity day from local browser clock, never untrusted server JSON!
+    return Math.floor(Date.now() / 86400000) & 0xffff;
+  }
+
+  function randomU32() {
+    const arr = new Uint32Array(1);
+    crypto.getRandomValues(arr);
+    return arr[0] >>> 0;
+  }
+
+  function activeTrustRoot() {
+    return state.pinnedTrustRootEdPub || state.ephemeralDemoTrustRootEdPub;
+  }
+
+  function activeGatewayKey() {
+    return state.pinnedGatewayEdPub || state.ephemeralDemoGatewayEdPub;
+  }
+
+  // ---------------------------------------------------------------------------
+  // IndexedDB Non-Extractable WebCrypto Identity Vault (`P2-37`) & Outbox (`P2-13`)
+  // ---------------------------------------------------------------------------
+
+  function openPortalDb() {
+    return new Promise((resolve) => {
+      if (!("indexedDB" in window)) {
+        resolve(null);
+        return;
+      }
+      try {
+        const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains("vault")) {
+            db.createObjectStore("vault");
+          }
+          if (!db.objectStoreNames.contains("outbox")) {
+            db.createObjectStore("outbox", { keyPath: "id" });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
+  function idbGet(storeName, key) {
+    return new Promise((resolve) => {
+      if (!state.idb) return resolve(null);
+      try {
+        const tx = state.idb.transaction(storeName, "readonly");
+        const req = tx.objectStore(storeName).get(key);
+        req.onsuccess = () => resolve(req.result ?? null);
+        req.onerror = () => resolve(null);
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
+  function idbPut(storeName, value, key) {
+    return new Promise((resolve) => {
+      if (!state.idb) return resolve(false);
+      try {
+        const tx = state.idb.transaction(storeName, "readwrite");
+        const store = tx.objectStore(storeName);
+        if (key !== undefined) store.put(value, key);
+        else store.put(value);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      } catch (_) {
+        resolve(false);
+      }
+    });
+  }
+
+  function idbDelete(storeName, key) {
+    return new Promise((resolve) => {
+      if (!state.idb) return resolve(false);
+      try {
+        const tx = state.idb.transaction(storeName, "readwrite");
+        tx.objectStore(storeName).delete(key);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      } catch (_) {
+        resolve(false);
+      }
+    });
+  }
+
+  function idbGetAll(storeName) {
+    return new Promise((resolve) => {
+      if (!state.idb) return resolve([]);
+      try {
+        const tx = state.idb.transaction(storeName, "readonly");
+        const req = tx.objectStore(storeName).getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+        req.onerror = () => resolve([]);
+      } catch (_) {
+        resolve([]);
+      }
+    });
+  }
+
+  async function ensureVaultKey() {
+    if (state.vaultCryptoKey) return state.vaultCryptoKey;
+    if (!window.crypto || !window.crypto.subtle || !state.idb) return null;
+    try {
+      const existing = await idbGet("vault", "aes_wrapping_key");
+      if (existing) {
+        state.vaultCryptoKey = existing;
+        return existing;
+      }
+      // P2-37: `extractable = false` prevents XSS from exporting the wrapping key!
+      const generated = await crypto.subtle.generateKey(
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+      );
+      await idbPut("vault", generated, "aes_wrapping_key");
+      state.vaultCryptoKey = generated;
+      return generated;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function persistSealedIdentity(seedHex, transferPhrase) {
+    const payloadJson = JSON.stringify({ seedHex, transferPhrase });
+    const key = await ensureVaultKey();
+    if (key && state.idb) {
+      try {
+        const iv = new Uint8Array(12);
+        crypto.getRandomValues(iv);
+        const ct = await crypto.subtle.encrypt(
+          { name: "AES-GCM", iv },
+          key,
+          new TextEncoder().encode(payloadJson)
+        );
+        await idbPut("vault", { wrapped: true, iv, ct: new Uint8Array(ct) }, "identity_record");
+        try {
+          localStorage.removeItem(LEGACY_DEVICE_SEED_KEY);
+          localStorage.removeItem(LEGACY_TRANSFER_PHRASE_KEY);
+        } catch (_) {}
+        return;
+      } catch (_) {}
+    }
+    if (state.idb) {
+      await idbPut("vault", { wrapped: false, seedHex, transferPhrase }, "identity_record");
+      try {
+        localStorage.removeItem(LEGACY_DEVICE_SEED_KEY);
+        localStorage.removeItem(LEGACY_TRANSFER_PHRASE_KEY);
+      } catch (_) {}
+    }
+  }
+
+  async function loadSealedIdentity() {
+    if (state.idb) {
+      const rec = await idbGet("vault", "identity_record");
+      if (rec) {
+        if (rec.wrapped) {
+          const key = await ensureVaultKey();
+          if (key) {
+            try {
+              const pt = await crypto.subtle.decrypt(
+                { name: "AES-GCM", iv: rec.iv },
+                key,
+                rec.ct
+              );
+              return JSON.parse(new TextDecoder().decode(pt));
+            } catch (_) {
+              // Fail closed rather than silently rotating identity if vault decryption fails
+              return null;
+            }
+          }
+        } else if (rec.seedHex && rec.seedHex.length === 64) {
+          return { seedHex: rec.seedHex, transferPhrase: rec.transferPhrase || "" };
+        }
+      }
+    }
+    // One-time migration from legacy v2 localStorage if present
+    try {
+      const legacySeed = localStorage.getItem(LEGACY_DEVICE_SEED_KEY);
+      const legacyPhrase = localStorage.getItem(LEGACY_TRANSFER_PHRASE_KEY);
+      if (legacySeed && legacySeed.length === 64) {
+        await persistSealedIdentity(legacySeed, legacyPhrase || "");
+        return { seedHex: legacySeed, transferPhrase: legacyPhrase || "" };
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  async function enqueuePersistentOutbox(id, payloadObj) {
+    await idbPut("outbox", {
+      id: String(id),
+      payloadObj,
+      createdAtMs: Date.now(),
+    });
+  }
+
+  async function removePersistentOutbox(id) {
+    await idbDelete("outbox", String(id));
+  }
+
+  async function flushPersistentOutbox() {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    const queued = await idbGetAll("outbox");
+    queued.sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
+    for (const entry of queued) {
+      // Expire stale >24h browser outbox items
+      if (Date.now() - (entry.createdAtMs || 0) > 86400000) {
+        await removePersistentOutbox(entry.id);
+        continue;
+      }
+      if (entry.payloadObj) {
+        state.ws.send(JSON.stringify(entry.payloadObj));
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Settings & Accessibility
+  // ---------------------------------------------------------------------------
 
   function loadSettings() {
     try {
@@ -70,9 +299,15 @@
         state.settings = { ...defaultSettings, ...parsed };
         state.hasStoredSettings = true;
       }
+      const savedSms = localStorage.getItem(USER_SMS_CONTACTS_KEY);
+      if (savedSms) {
+        const arr = JSON.parse(savedSms);
+        if (Array.isArray(arr)) {
+          state.userSmsContacts = arr.slice(0, 16);
+        }
+      }
     } catch (_) {}
 
-    // Support caregiver accessibility preset (#senior=1); NEVER read `#seed=` from URL (`A-08`)!
     if (location.hash.includes("senior=1")) {
       activateSeniorPreset(true, false);
       state.hasStoredSettings = true;
@@ -83,6 +318,12 @@
     try {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(state.settings));
       state.hasStoredSettings = true;
+    } catch (_) {}
+  }
+
+  function saveUserSmsContacts() {
+    try {
+      localStorage.setItem(USER_SMS_CONTACTS_KEY, JSON.stringify(state.userSmsContacts));
     } catch (_) {}
   }
 
@@ -126,14 +367,26 @@
       : "Emergency Triage & Neighborhood Broadcast";
 
     const connected = state.ws && state.ws.readyState === WebSocket.OPEN;
+    const hasRadioLink = state.demoMode || state.rfLinkAttached || state.wormholeConnected;
+    const linkSummary = !connected
+      ? "Disconnected (Outbox Active)"
+      : hasRadioLink
+      ? "Relay RF Active"
+      : "Gateway Connected (No RF Radio Attached)";
+    const smsSummary = state.smsProviderReady
+      ? `Starlink SMS (${state.smsQuotaRemaining}/hr)`
+      : "SMS Uplink Off";
+
     document.getElementById("plain-connection-status").textContent = s.seniorMode
-      ? connected
+      ? connected && hasRadioLink
         ? "✓ Connected to Neighborhood Radio — Working while cell towers are down"
-        : "Connecting to Local Emergency Radio..."
-      : `${connected ? "Relay Connected" : "Local Standby"} • ${state.activeRepeaters} Nearby Nodes • ${state.channelUtilPct}% Airtime • Starlink SMS (${state.smsQuotaRemaining}/hr)`;
+        : connected
+        ? "⚠ Gateway Connected — Waiting for 915 MHz Radio Link (Saving Messages Safely)"
+        : "Reconnecting to Local Emergency Radio (Messages Saved Safely)..."
+      : `${linkSummary} • ${state.activeRepeaters} Nearby Nodes • ${state.channelUtilPct}% Airtime • ${smsSummary}`;
 
     const nameInput = document.getElementById("household-name");
-    if (nameInput && s.displayName) {
+    if (nameInput && !nameInput.value && s.displayName && s.displayName !== "Household Node") {
       nameInput.value = s.displayName;
     }
 
@@ -165,14 +418,18 @@
     if (clean.length % 2 !== 0) return new Uint8Array(0);
     const out = new Uint8Array(clean.length / 2);
     for (let i = 0; i < out.length; i++) {
-      out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+      const byteVal = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+      if (Number.isNaN(byteVal)) return new Uint8Array(0);
+      out[i] = byteVal;
     }
     return out;
   }
 
   function allocWrite(bytes) {
     const ptr = state.wasm.wasm_alloc(Math.max(bytes.length, 1));
-    new Uint8Array(state.mem.buffer, ptr, bytes.length).set(bytes);
+    if (bytes.length > 0) {
+      new Uint8Array(state.mem.buffer, ptr, bytes.length).set(bytes);
+    }
     return ptr;
   }
 
@@ -187,6 +444,9 @@
     const div = document.createElement("div");
     div.textContent = `[${ts}] ${line}`;
     el.prepend(div);
+    while (el.childNodes.length > 80) {
+      el.removeChild(el.lastChild);
+    }
   }
 
   function speakAloud(text) {
@@ -202,12 +462,12 @@
     try {
       navigator.geolocation.getCurrentPosition(
         (pos) => {
-          // Coarsen to ~1.1km (0.01 deg) for privacy on unencrypted SOS broadcasts (`D-11`, `F-02`)
+          // Euclidean 0.01-deg (~1.1 km) coarsening matching `mesh_core::wire::coarsen_coord_e6` (`§4 #5`)
           const latRaw = Math.round(pos.coords.latitude * 1e6);
           const lonRaw = Math.round(pos.coords.longitude * 1e6);
           state.cachedGeo = {
-            latE6: Math.trunc(latRaw / 10000) * 10000,
-            lonE6: Math.trunc(lonRaw / 10000) * 10000,
+            latE6: Math.round(latRaw / 10000) * 10000,
+            lonE6: Math.round(lonRaw / 10000) * 10000,
           };
         },
         () => {},
@@ -217,6 +477,7 @@
   }
 
   async function initWasm() {
+    state.idb = await openPortalDb();
     const resp = await fetch("/mesh_wasm.wasm");
     const bytes = await resp.arrayBuffer();
     const { instance } = await WebAssembly.instantiate(bytes, {});
@@ -225,45 +486,36 @@
     state.defaultPowBits = state.wasm.wasm_default_pow_bits();
     state.wireHeaderLen = state.wasm.wasm_wire_header_len();
 
-    // Load pinned trust root if previously established (`F-03`)
+    // P2-11: Load pinned production trust root & gateway bulletin signer if previously pinned
     try {
-      const pinnedHex = localStorage.getItem(PINNED_TRUST_ROOT_KEY);
-      if (pinnedHex && pinnedHex.length === 64) {
-        state.trustRootEdPub = hexToBytes(pinnedHex);
+      const pinnedRootHex = localStorage.getItem(PINNED_TRUST_ROOT_KEY);
+      if (pinnedRootHex && pinnedRootHex.length === 64) {
+        state.pinnedTrustRootEdPub = hexToBytes(pinnedRootHex);
+      }
+      const pinnedGwHex = localStorage.getItem(PINNED_GATEWAY_KEY);
+      if (pinnedGwHex && pinnedGwHex.length === 64) {
+        state.pinnedGatewayEdPub = hexToBytes(pinnedGwHex);
       }
     } catch (_) {}
 
-    // Primary long-term identity is a full 256-bit CSPRNG seed (`A-03`), never `#seed=` URL fixation (`A-08`)!
-    let savedSeedHex = null;
-    let savedPhrase = null;
-    try {
-      savedSeedHex = localStorage.getItem(DEVICE_SEED_KEY);
-      savedPhrase = localStorage.getItem(TRANSFER_PHRASE_KEY);
-    } catch (_) {}
-
-    if (!savedPhrase) {
+    const sealed = await loadSealedIdentity();
+    if (sealed && sealed.seedHex && sealed.seedHex.length === 64) {
+      state.transferPhrase = sealed.transferPhrase || "(Restored 256-bit hardware seed)";
+      applySeed32InMemory(hexToBytes(sealed.seedHex));
+    } else {
+      // Derive initial identity directly from a fresh 96-bit 12-word phrase via Balloon-32KiB (`P2-33`:
+      // phrase and `seed32` ALWAYS correspond 1:1 so restoring the displayed phrase recovers the exact identity!)
       const ent12 = new Uint8Array(12);
       crypto.getRandomValues(ent12);
       const entPtr = allocWrite(ent12);
       const outPtr = state.wasm.wasm_alloc(160);
       const len = state.wasm.wasm_encode_transfer_phrase(entPtr, outPtr, 160);
-      savedPhrase = new TextDecoder().decode(readSlice(outPtr, len));
+      const freshPhrase = new TextDecoder().decode(readSlice(outPtr, len));
       state.wasm.wasm_free(entPtr, 12);
       state.wasm.wasm_free(outPtr, 160);
-      try {
-        localStorage.setItem(TRANSFER_PHRASE_KEY, savedPhrase);
-      } catch (_) {}
+      await applyTransferPhrase(freshPhrase);
     }
-    state.transferPhrase = savedPhrase;
     document.getElementById("quick-seed-display").textContent = state.transferPhrase;
-
-    if (savedSeedHex && savedSeedHex.length === 64) {
-      applySeed32(hexToBytes(savedSeedHex));
-    } else {
-      const csprngSeed = new Uint8Array(32);
-      crypto.getRandomValues(csprngSeed);
-      applySeed32(csprngSeed);
-    }
 
     const ua = navigator.userAgent || "";
     if (ua.includes("CaptiveNetworkSupport")) {
@@ -275,7 +527,7 @@
     );
   }
 
-  function applySeed32(seedBytes) {
+  function applySeed32InMemory(seedBytes) {
     const seedPtr = allocWrite(seedBytes);
     const dstPtr = state.wasm.wasm_alloc(16);
     const edPtr = state.wasm.wasm_alloc(32);
@@ -286,9 +538,6 @@
       state.destHex = bytesToHex(readSlice(dstPtr, 16));
       state.edPub = readSlice(edPtr, 32);
       state.xPub = readSlice(xPtr, 32);
-      try {
-        localStorage.setItem(DEVICE_SEED_KEY, bytesToHex(state.seed32));
-      } catch (_) {}
     }
     state.wasm.wasm_free(seedPtr, 32);
     state.wasm.wasm_free(dstPtr, 16);
@@ -296,8 +545,9 @@
     state.wasm.wasm_free(xPtr, 32);
   }
 
-  function applyTransferPhrase(phrase) {
-    const enc = new TextEncoder().encode(phrase.trim());
+  async function applyTransferPhrase(phrase) {
+    const cleanPhrase = phrase.trim();
+    const enc = new TextEncoder().encode(cleanPhrase);
     const pPtr = allocWrite(enc);
     const seedPtr = state.wasm.wasm_alloc(32);
     const dstPtr = state.wasm.wasm_alloc(16);
@@ -313,16 +563,13 @@
       xPtr
     );
     if (rc === 0) {
-      state.transferPhrase = phrase.trim();
+      state.transferPhrase = cleanPhrase;
       state.seed32 = readSlice(seedPtr, 32);
       state.destHex = bytesToHex(readSlice(dstPtr, 16));
       state.edPub = readSlice(edPtr, 32);
       state.xPub = readSlice(xPtr, 32);
       document.getElementById("quick-seed-display").textContent = state.transferPhrase;
-      try {
-        localStorage.setItem(TRANSFER_PHRASE_KEY, state.transferPhrase);
-        localStorage.setItem(DEVICE_SEED_KEY, bytesToHex(state.seed32));
-      } catch (_) {}
+      await persistSealedIdentity(bytesToHex(state.seed32), state.transferPhrase);
     } else {
       alert(`Invalid 12-word ${BRAND_NAME} transfer phrase.`);
     }
@@ -347,15 +594,30 @@
     return sigHex;
   }
 
+  function mineSmsPowInWasm(transcript) {
+    const msgBytes = new TextEncoder().encode(transcript);
+    const msgPtr = allocWrite(msgBytes);
+    const nonce =
+      state.wasm.wasm_mine_sms_pow(msgPtr, msgBytes.length, state.defaultPowBits) >>> 0;
+    state.wasm.wasm_free(msgPtr, Math.max(msgBytes.length, 1));
+    return nonce;
+  }
+
+  /// P2-11: Verifies offline `PhoneAttestationCert v2` against locally computed browser day AND locks
+  /// the contact's `ed25519Hex` & `x25519Hex` strictly to the certificate's certified subject keys!
   function verifyPhoneCertInWasm(peer, phoneInput) {
-    if (!peer.certHex || !state.trustRootEdPub) return false;
+    const rootKey = activeTrustRoot();
+    if (!peer.certHex || !rootKey) return null;
     const certBytes = hexToBytes(peer.certHex);
-    if (certBytes.length !== state.wasm.wasm_phone_cert_len()) return false;
-    const rootPtr = allocWrite(state.trustRootEdPub);
+    if (certBytes.length !== state.wasm.wasm_phone_cert_len()) return null;
+
+    const rootPtr = allocWrite(rootKey);
     const certPtr = allocWrite(certBytes);
     const phoneBytes = new TextEncoder().encode(phoneInput || "");
     const phonePtr = allocWrite(phoneBytes);
     const outDestPtr = state.wasm.wasm_alloc(16);
+    const outEdPtr = state.wasm.wasm_alloc(32);
+    const outXPtr = state.wasm.wasm_alloc(32);
 
     const rc = state.wasm.wasm_verify_phone_cert(
       rootPtr,
@@ -363,28 +625,85 @@
       certBytes.length,
       phoneBytes.length > 0 ? phonePtr : 0,
       phoneBytes.length,
-      state.currentDay,
-      outDestPtr
+      currentBrowserDay(),
+      outDestPtr,
+      outEdPtr,
+      outXPtr
     );
     const matchedDest = bytesToHex(readSlice(outDestPtr, 16));
+    const certifiedEdHex = bytesToHex(readSlice(outEdPtr, 32));
+    const certifiedXHex = bytesToHex(readSlice(outXPtr, 32));
 
     state.wasm.wasm_free(rootPtr, 32);
     state.wasm.wasm_free(certPtr, certBytes.length);
     state.wasm.wasm_free(phonePtr, Math.max(phoneBytes.length, 1));
     state.wasm.wasm_free(outDestPtr, 16);
+    state.wasm.wasm_free(outEdPtr, 32);
+    state.wasm.wasm_free(outXPtr, 32);
 
-    return rc === 0 && matchedDest === peer.destHex;
+    if (rc !== 0 || matchedDest !== (peer.destHex || "").toLowerCase()) {
+      return null;
+    }
+    // Reject relay MITM if relay advertised a different X25519 key than the signed certificate (`P2-11`)!
+    if (peer.x25519Hex && peer.x25519Hex.toLowerCase() !== certifiedXHex) {
+      logWire(`SECURITY ALERT: Relay advertised mismatched X25519 key for ${peer.alias} — rejected!`);
+      return null;
+    }
+    return { destHex: matchedDest, ed25519Hex: certifiedEdHex, x25519Hex: certifiedXHex };
   }
 
-  function verifyBulletinInWasm(b) {
-    if (!b.signedPayloadHex || !state.gatewayEdPub) return false;
-    const gwPtr = allocWrite(state.gatewayEdPub);
+  /// P2-22: Verifies `SignedBulletin v2` in WASM and returns ONLY the authenticated UTF-8 text from the signed payload!
+  function verifyAndExtractBulletinText(b) {
+    const gwKey = activeGatewayKey();
+    if (!b || !b.signedPayloadHex || !gwKey) return null;
     const payBytes = hexToBytes(b.signedPayloadHex);
+    if (payBytes.length === 0) return null;
+
+    const gwPtr = allocWrite(gwKey);
     const payPtr = allocWrite(payBytes);
-    const nowS = Math.floor(Date.now() / 1000);
-    const rc = state.wasm.wasm_verify_bulletin(gwPtr, payPtr, payBytes.length, nowS);
+    const outTextPtr = state.wasm.wasm_alloc(512);
+    const nowS = Math.floor(Date.now() / 1000) >>> 0;
+
+    const textLen = state.wasm.wasm_verify_bulletin(
+      gwPtr,
+      payPtr,
+      payBytes.length,
+      nowS,
+      outTextPtr,
+      512
+    );
+    let verifiedText = null;
+    if (textLen > 0) {
+      verifiedText = new TextDecoder().decode(readSlice(outTextPtr, textLen));
+    }
     state.wasm.wasm_free(gwPtr, 32);
-    state.wasm.wasm_free(payPtr, Math.max(payBytes.length, 1));
+    state.wasm.wasm_free(payPtr, payBytes.length);
+    state.wasm.wasm_free(outTextPtr, 512);
+    return verifiedText;
+  }
+
+  /// P2-12: Cryptographically verifies a 148-byte `DeliveryAckReceipt` against our stored outbound `WireFrame`!
+  function verifyDeliveryAckInWasm(receiptHex, expectedDestHex, expectedPacketId, storedWireHex) {
+    const recBytes = hexToBytes(receiptHex);
+    const destBytes = hexToBytes(expectedDestHex);
+    const wireBytes = hexToBytes(storedWireHex);
+    if (recBytes.length !== 148 || destBytes.length !== 16 || wireBytes.length < state.wireHeaderLen) {
+      return false;
+    }
+    const recPtr = allocWrite(recBytes);
+    const destPtr = allocWrite(destBytes);
+    const wirePtr = allocWrite(wireBytes);
+    const rc = state.wasm.wasm_verify_delivery_ack(
+      recPtr,
+      recBytes.length,
+      destPtr,
+      expectedPacketId >>> 0,
+      wirePtr,
+      wireBytes.length
+    );
+    state.wasm.wasm_free(recPtr, recBytes.length);
+    state.wasm.wasm_free(destPtr, 16);
+    state.wasm.wasm_free(wirePtr, wireBytes.length);
     return rc === 0;
   }
 
@@ -393,6 +712,11 @@
     if (!list) return;
     list.innerHTML = "";
 
+    if (state.peers.length === 0) {
+      list.innerHTML = `<div style="color:var(--muted);font-size:0.86rem;padding:6px 2px;">No nearby mesh peers discovered yet. Add an out-of-area SMS phone number above or wait for 915 MHz peer announces.</div>`;
+      return;
+    }
+
     const senior = state.settings.seniorMode;
     state.peers.forEach((p) => {
       const btn = document.createElement("button");
@@ -400,7 +724,9 @@
       btn.className = "contact-btn" + (p.destHex === state.selectedPeerId ? " active" : "");
       const verified = Boolean(p.locallyVerified);
       const badgeLabel = p.isOutOfTownSms
-        ? `✓ SMS (${state.smsQuotaRemaining}/hr)`
+        ? state.smsProviderReady
+          ? `✓ SMS (${state.smsQuotaRemaining}/hr)`
+          : "SMS Uplink Off"
         : verified
         ? "✓ Verified Cert"
         : "Unverified";
@@ -408,13 +734,15 @@
       let subLine;
       if (senior) {
         subLine = p.isOutOfTownSms
-          ? `Routes automatically via neighborhood satellite (${state.smsQuotaRemaining} left)`
+          ? state.smsProviderReady
+            ? `Routes via neighborhood satellite (${state.smsQuotaRemaining} left)`
+            : "No satellite SMS provider attached on this relay"
           : verified
           ? "Verified contact on neighborhood radio"
           : "Nearby radio peer — confirm identity first";
       } else {
         subLine = p.isOutOfTownSms
-          ? `Starlink 2-Way GSM-7 SMS • ${state.smsQuotaRemaining}/3 left this hour`
+          ? `${p.smsPhone} • Starlink 2-Way SMS (${state.smsQuotaRemaining}/3 left)`
           : `${p.hops || 1} hops • ${p.snrDb >= 0 ? "+" : ""}${p.snrDb ?? 4} dB SNR${p.phoneHint ? " • " + p.phoneHint : ""}`;
       }
 
@@ -436,7 +764,11 @@
     state.selectedPeerId = destHex;
     renderPeers();
     const peer = state.peers.find((p) => p.destHex === destHex);
-    if (!peer) return;
+    if (!peer) {
+      document.getElementById("active-chat-title").textContent = "No Contact Selected";
+      renderMessages();
+      return;
+    }
 
     const senior = state.settings.seniorMode;
     document.getElementById("active-chat-title").textContent = senior
@@ -446,15 +778,15 @@
     const verified = Boolean(peer.locallyVerified);
 
     if (peer.isOutOfTownSms) {
-      banner.className = "plain-banner-ok";
-      banner.textContent = senior
-        ? `✓ Out-of-Area Family Text — Ed25519-signed & routed through neighborhood satellite (${state.smsQuotaRemaining} remaining this hour).`
-        : `✓ Starlink 2-Way SMS Relay — Ed25519-signed single-segment GSM-7 check-ins (${state.smsQuotaRemaining}/3 remaining this hour).`;
+      banner.className = state.smsProviderReady ? "plain-banner-ok" : "plain-banner-warn";
+      banner.textContent = state.smsProviderReady
+        ? `✓ Starlink 2-Way SMS Relay (${peer.smsPhone}) — Ed25519 + ${state.defaultPowBits}-bit PoW authenticated (${state.smsQuotaRemaining}/3 remaining this hour).`
+        : `⚠ No Carrier SMS Uplink Configured on Gateway — Direct mesh messages work, out-of-area SMS unavailable.`;
     } else if (verified) {
       banner.className = "plain-banner-ok";
       banner.textContent = senior
         ? "✓ Verified Contact — End-to-end encrypted; saved safely if their phone is temporarily off."
-        : "✓ Verified Offline Cert — Hedged Dual-X25519 + ChaCha20-Poly1305 E2EE with repeater DTN custody.";
+        : `✓ Verified Offline Cert — Hedged Dual-X25519 AEAD + ${state.defaultPowBits}-bit Micro-PoW + DTN custody.`;
     } else {
       banner.className = "plain-banner-warn";
       banner.textContent = senior
@@ -468,8 +800,8 @@
     if (!step) return "";
     const senior = state.settings.seniorMode;
     const labels = senior
-      ? ["1. Queued on Browser", "2. Sent to Home Radio", "3. Delivered (Signed ACK)"]
-      : ["1. Queued Locally", "2. Sent to 915 MHz Relay", "3. Delivered (Signed ACK)"];
+      ? ["1. Saved on Browser", "2. Transmitted to Radio", "3. Delivered (Signed ACK)"]
+      : ["1. Saved in Outbox", "2. Dispatched to 915 MHz RF", "3. Delivered (Verified Ed25519 ACK)"];
     return `
       <div class="delivery-steps" aria-label="Off-grid delivery progress">
         <span class="step-pill ${step >= 1 ? "done" : ""}">${step >= 1 ? "✓ " : ""}${labels[0]}</span>
@@ -510,34 +842,52 @@
     box.scrollTop = box.scrollHeight;
   }
 
-  function renderBulletins(bulletins) {
-    state.bulletins = bulletins;
+  /// P2-22: Renders ONLY bulletins whose `SignedBulletin v2` signature & expiry pass inside `mesh_wasm.wasm`,
+  /// displaying strictly the authenticated UTF-8 bytes extracted from the signed payload!
+  function renderBulletins(rawBulletins) {
     const el = document.getElementById("bulletin-list");
     if (!el) return;
     el.innerHTML = "";
-    bulletins.forEach((b) => {
-      const sigOk = verifyBulletinInWasm(b);
+    const verifiedList = [];
+
+    (Array.isArray(rawBulletins) ? rawBulletins : []).forEach((b) => {
+      const verifiedText = verifyAndExtractBulletinText(b);
+      if (!verifiedText) return;
+      const issuedLabel = b.issuedAt ? String(b.issuedAt).slice(0, 24) : "SIGNED";
+      verifiedList.push({ issuedAt: issuedLabel, verifiedText });
+
       const div = document.createElement("div");
       div.className = "bulletin-card";
       div.innerHTML = `
-        <div style="font-weight:800;font-size:0.9rem;">${escapeHtml(b.source)} (${escapeHtml(b.issuedAt)}) ${sigOk ? "✓ Signed" : ""}</div>
-        <div style="margin-top:3px;font-size:0.86rem;">${escapeHtml(b.summary)}</div>
+        <div style="font-weight:800;font-size:0.88rem;">✓ Ed25519 Verified Official Feed (${escapeHtml(issuedLabel)})</div>
+        <div style="margin-top:3px;font-size:0.86rem;">${escapeHtml(verifiedText)}</div>
       `;
       el.appendChild(div);
     });
+
+    state.verifiedBulletins = verifiedList;
+    if (verifiedList.length === 0) {
+      el.innerHTML = `<div style="color:var(--muted);font-size:0.85rem;">No Ed25519-verified hazard bulletins active.</div>`;
+    }
   }
 
-  function sendToSelectedPeer(text) {
+  async function sendToSelectedPeer(text) {
     const peer = state.peers.find((p) => p.destHex === state.selectedPeerId);
     if (!peer) return;
 
     if (peer.isOutOfTownSms) {
       const who = document.getElementById("household-name").value.trim() || "Household";
+      const cleanPhone = (peer.smsPhone || "").trim();
       const smsBody = `${who}: ${text}`.replace(/`/g, "'").slice(0, 118).trim();
       const nowS = Math.floor(Date.now() / 1000);
-      const transcript = `cellfall.sms.v2:${state.destHex}:${peer.smsPhone}:${nowS}:${smsBody}`;
+      const phoneByteLen = new TextEncoder().encode(cleanPhone).length;
+      const bodyByteLen = new TextEncoder().encode(smsBody).length;
+      // P2-L9 & P2-19: Canonical length-prefixed `cellfall.sms.v3` transcript + 16-bit Micro-PoW!
+      const transcript = `cellfall.sms.v3:${state.destHex}:${nowS}:${phoneByteLen}:${cleanPhone}:${bodyByteLen}:${smsBody}`;
+      const powNonce = mineSmsPowInWasm(transcript);
       const sigHex = signEd25519Utf8(transcript);
 
+      const wsOpen = state.ws && state.ws.readyState === WebSocket.OPEN;
       state.messages.push({
         peerHex: peer.destHex,
         direction: "out",
@@ -545,7 +895,9 @@
         isSos: false,
         deliveryStep: 1,
         text,
-        plainStatus: "Queued for Ed25519-authenticated Starlink SMS gateway...",
+        plainStatus: wsOpen
+          ? "Submitting Ed25519 + 16-bit PoW Starlink SMS request to gateway..."
+          : "⚠ NOT SENT — Gateway WebSocket disconnected (reconnect to send carrier SMS).",
       });
       renderMessages();
       sendWs({
@@ -553,9 +905,10 @@
         senderDestHex: state.destHex,
         senderEd25519Hex: bytesToHex(state.edPub),
         senderX25519Hex: bytesToHex(state.xPub),
-        toPhone: peer.smsPhone,
+        toPhone: cleanPhone,
         body: smsBody,
         timestampS: nowS,
+        powNonce,
         signatureHex: sigHex,
       });
       return;
@@ -563,11 +916,13 @@
 
     const verified = Boolean(peer.locallyVerified);
     const qos = verified ? 1 : 2;
-    // Always mine full router-exported 16-bit header-bound PoW on unverified frames (`A-05`)!
-    const powBits = verified ? 0 : state.defaultPowBits;
+    // P2-38: ALWAYS attach full 16-bit header-bound Micro-PoW on all outbound unicast frames so transit repeaters
+    // that do not yet hold out-of-band contact certificates admit verified P1 frames across multi-hop RF!
+    const powBits = state.defaultPowBits;
 
     const ephem = new Uint8Array(32);
     crypto.getRandomValues(ephem);
+    const nonceSalt = randomU32();
     const ptBytes = new TextEncoder().encode(text);
 
     const seedPtr = allocWrite(state.seed32);
@@ -576,9 +931,8 @@
     const ephemPtr = allocWrite(ephem);
     const ptPtr = allocWrite(ptBytes);
     const outPtr = state.wasm.wasm_alloc(512);
+    const outPktIdPtr = state.wasm.wasm_alloc(4);
 
-    state.pktCounter += 1;
-    const pktId = state.pktCounter;
     const t0 = performance.now();
     const frameLen = state.wasm.wasm_seal_unicast_frame(
       seedPtr,
@@ -587,14 +941,22 @@
       ephemPtr,
       qos,
       powBits,
-      pktId,
+      nonceSalt,
       ptPtr,
       ptBytes.length,
       outPtr,
-      512
+      512,
+      outPktIdPtr
     );
     const elapsedMs = (performance.now() - t0).toFixed(1);
     const wireBytes = readSlice(outPtr, Math.max(frameLen, 0));
+    const pktIdBytes = readSlice(outPktIdPtr, 4);
+    const pktId =
+      (pktIdBytes[0] |
+        (pktIdBytes[1] << 8) |
+        (pktIdBytes[2] << 16) |
+        (pktIdBytes[3] << 24)) >>>
+      0;
 
     state.wasm.wasm_free(seedPtr, 32);
     state.wasm.wasm_free(dstPtr, 16);
@@ -602,17 +964,27 @@
     state.wasm.wasm_free(ephemPtr, 32);
     state.wasm.wasm_free(ptPtr, Math.max(ptBytes.length, 1));
     state.wasm.wasm_free(outPtr, 512);
+    state.wasm.wasm_free(outPktIdPtr, 4);
 
     if (frameLen <= 0) return;
 
     const wireHex = bytesToHex(wireBytes);
     logWire(
-      `TX UNICAST v2 ${frameLen}B (${state.wireHeaderLen}B hdr + ${frameLen - state.wireHeaderLen}B AEAD${powBits ? `+${powBits}b-PoW` : ""}, ${elapsedMs}ms) -> hdr=${wireHex.slice(0, 24)}...`
+      `TX UNICAST v2 ${frameLen}B (pid=#${pktId}, ${state.wireHeaderLen}B hdr + ${frameLen - state.wireHeaderLen}B AEAD+${powBits}b-PoW, ${elapsedMs}ms)`
     );
+
+    const wsPayload = {
+      type: "tx_wire_frame",
+      recipientHex: peer.destHex,
+      senderX25519Hex: bytesToHex(state.xPub),
+      wireHex,
+    };
+    await enqueuePersistentOutbox(`dm_${pktId}`, wsPayload);
 
     const wsOpen = state.ws && state.ws.readyState === WebSocket.OPEN;
     state.messages.push({
       packetId: pktId,
+      wireHex,
       peerHex: peer.destHex,
       direction: "out",
       isBroadcast: false,
@@ -620,30 +992,25 @@
       deliveryStep: 1,
       text,
       plainStatus: wsOpen
-        ? `Queued & dispatching to local relay toward ${peer.alias}...`
-        : `Queued offline in browser (will transmit when relay connects)...`,
+        ? `Saved in IndexedDB outbox & dispatching to relay toward ${peer.alias}...`
+        : `Saved in persistent IndexedDB outbox — will transmit automatically when relay reconnects.`,
     });
     renderMessages();
-
-    sendWs({
-      type: "tx_wire_frame",
-      recipientHex: peer.destHex,
-      senderX25519Hex: bytesToHex(state.xPub),
-      wireHex,
-    });
+    sendWs(wsPayload);
   }
 
-  function sendSosTriage(code, plainHeadline, isUrgentAlert) {
+  async function sendSosTriage(code, plainHeadline, isUrgentAlert) {
     refreshBrowserGeolocation();
     const who = document.getElementById("household-name").value.trim() || "Citizen";
-    const geoTag = state.cachedGeo ? "coarse ~1km GPS attached" : "no GPS fix";
+    const geoTag = state.cachedGeo ? "coarse ~1.1km GPS attached" : "no GPS fix";
     const note = `${who}: ${plainHeadline}`;
     const noteBytes = new TextEncoder().encode(note);
 
     const seedPtr = allocWrite(state.seed32);
     const notePtr = allocWrite(noteBytes);
     const outPtr = state.wasm.wasm_alloc(300);
-    const nowS = Math.floor(Date.now() / 1000);
+    const nowS = Math.floor(Date.now() / 1000) >>> 0;
+    const nonceSalt = randomU32();
     const latE6 = state.cachedGeo ? state.cachedGeo.latE6 : 0;
     const lonE6 = state.cachedGeo ? state.cachedGeo.lonE6 : 0;
 
@@ -653,6 +1020,7 @@
       latE6,
       lonE6,
       nowS,
+      nonceSalt,
       86,
       notePtr,
       noteBytes.length,
@@ -666,29 +1034,44 @@
 
     if (frameLen > 0) {
       const wireHex = bytesToHex(wireBytes);
+      // Extract packet_id from Wire v2 header bytes 8..12 (little-endian)
+      const pktId =
+        (wireBytes[8] |
+          (wireBytes[9] << 8) |
+          (wireBytes[10] << 16) |
+          (wireBytes[11] << 24)) >>>
+        0;
       logWire(
-        `TX P0_SOS BROADCAST v2 ${frameLen}B (${state.defaultPowBits}b PoW, ${geoTag}) -> hdr=${wireHex.slice(0, 24)}...`
+        `TX SIGNED P0_SOS v2 ${frameLen}B (pid=#${pktId}, ${state.defaultPowBits}b PoW, ${geoTag})`
       );
+      const wsPayload = { type: "tx_sos_frame", triageLabel: plainHeadline, note, wireHex };
+      await enqueuePersistentOutbox(`sos_${pktId}`, wsPayload);
+
       const wsOpen = state.ws && state.ws.readyState === WebSocket.OPEN;
       state.messages.push({
+        packetId: pktId,
         peerHex: null,
         direction: "out",
         isBroadcast: true,
         isSos: !isUrgentAlert,
         isSosAlert: Boolean(isUrgentAlert),
-        text: isUrgentAlert ? `EMERGENCY ALERT QUEUED: "${note}"` : `CHECK-IN QUEUED: "${note}"`,
+        text: isUrgentAlert ? `EMERGENCY ALERT: "${note}"` : `CHECK-IN: "${note}"`,
         plainStatus: wsOpen
-          ? `Submitting P0 broadcast (${geoTag}) to local 915 MHz relay...`
-          : `Saved locally — waiting for 915 MHz relay connection (${geoTag}).`,
+          ? `Saved in outbox & submitting signed P0 broadcast (${geoTag}) to 915 MHz relay...`
+          : `Saved in persistent IndexedDB outbox — waiting for 915 MHz relay connection (${geoTag}).`,
       });
       renderMessages();
-      sendWs({ type: "tx_sos_frame", triageLabel: plainHeadline, note, wireHex });
+      sendWs(wsPayload);
     }
   }
 
   function decryptIncomingFrame(msg) {
     const wireBytes = hexToBytes(msg.wireHex);
-    const senderX = hexToBytes(msg.senderX25519Hex);
+    const senderDestHex = (msg.senderDestHex || "").toLowerCase();
+    // P2-11: Always prefer pinned X25519 key for known `senderDestHex` over untrusted WS JSON `senderX25519Hex`!
+    const pinned = state.pinnedPeerKeys.get(senderDestHex);
+    const resolvedXHex = pinned ? pinned.x25519Hex : msg.senderX25519Hex || "";
+    const senderX = hexToBytes(resolvedXHex);
     if (wireBytes.length < state.wireHeaderLen || senderX.length !== 32) return;
 
     const seedPtr = allocWrite(state.seed32);
@@ -714,16 +1097,10 @@
     state.wasm.wasm_free(outPtr, 512);
 
     if (plaintext !== null) {
+      // NOTE (P2-12): Receiving an inbound message NEVER auto-marks prior outbound messages as delivered!
       logWire(`RX E2EE UNICAST v2 ${wireBytes.length}B from ${msg.senderAlias} -> AEAD Verified`);
-      for (let i = state.messages.length - 1; i >= 0; i--) {
-        if (state.messages[i].peerHex === msg.senderDestHex && state.messages[i].direction === "out") {
-          state.messages[i].deliveryStep = 3;
-          state.messages[i].plainStatus = `✓✓ Delivered & E2EE reply received from ${msg.senderAlias}`;
-          break;
-        }
-      }
       state.messages.push({
-        peerHex: msg.senderDestHex,
+        peerHex: senderDestHex,
         direction: "in",
         isBroadcast: false,
         isSos: false,
@@ -734,12 +1111,49 @@
     }
   }
 
+  function scheduleWsReconnect() {
+    if (state.wsReconnectTimer) return;
+    const waitMs = state.wsReconnectMs;
+    state.wsReconnectMs = Math.min(state.wsReconnectMs * 2, 30000);
+    state.wsReconnectTimer = setTimeout(() => {
+      state.wsReconnectTimer = null;
+      connectWs();
+    }, waitMs);
+  }
+
+  function buildCombinedPeerList(verifiedMeshPeers) {
+    const smsEntries = state.userSmsContacts.map((c) => ({
+      destHex: `sms_${c.phone}`,
+      alias: c.label || `SMS: ${c.phone}`,
+      isOutOfTownSms: true,
+      smsPhone: c.phone,
+      locallyVerified: true,
+    }));
+    if (state.demoMode && smsEntries.length === 0) {
+      smsEntries.push({
+        destHex: "sms_demo_family",
+        alias: "[DEMO] Out-of-Area Family (Starlink SMS)",
+        isOutOfTownSms: true,
+        smsPhone: "+15035550142",
+        locallyVerified: true,
+      });
+    }
+    return [...verifiedMeshPeers, ...smsEntries];
+  }
+
   function connectWs() {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${location.host}/ws`);
+    let ws;
+    try {
+      ws = new WebSocket(`${proto}//${location.host}/ws`);
+    } catch (_) {
+      scheduleWsReconnect();
+      return;
+    }
     state.ws = ws;
 
     ws.addEventListener("open", () => {
+      state.wsReconnectMs = 1500;
       applySettingsToDom();
       sendWs({
         type: "register_portal_client",
@@ -747,71 +1161,150 @@
         ed25519Hex: bytesToHex(state.edPub),
         x25519Hex: bytesToHex(state.xPub),
       });
+      flushPersistentOutbox();
     });
 
     ws.addEventListener("close", () => {
       applySettingsToDom();
+      scheduleWsReconnect();
     });
 
-    ws.addEventListener("message", (ev) => {
-      const data = JSON.parse(ev.data);
+    ws.addEventListener("error", () => {
+      try {
+        ws.close();
+      } catch (_) {}
+    });
+
+    ws.addEventListener("message", async (ev) => {
+      let data;
+      try {
+        data = JSON.parse(ev.data);
+      } catch (_) {
+        return;
+      }
+
       if (data.type === "mesh_state") {
         state.demoMode = Boolean(data.demoMode);
-        if (typeof data.currentDay === "number") {
-          state.currentDay = data.currentDay;
+        state.rfLinkAttached = Boolean(data.rfLinkAttached);
+        state.wormholeConnected = Boolean(data.wormholeConnected);
+        state.smsProviderReady = Boolean(data.smsProviderReady);
+
+        // P2-11: Pin Trust Root & Gateway Bulletin Key On First Non-Demo Use;
+        // NEVER let `demoMode: true` overwrite an existing pinned production key!
+        if (data.trustRootEd25519Hex && data.trustRootEd25519Hex.length === 64) {
+          if (state.demoMode) {
+            state.ephemeralDemoTrustRootEdPub = hexToBytes(data.trustRootEd25519Hex);
+          } else if (!state.pinnedTrustRootEdPub) {
+            state.pinnedTrustRootEdPub = hexToBytes(data.trustRootEd25519Hex);
+            try {
+              localStorage.setItem(PINNED_TRUST_ROOT_KEY, data.trustRootEd25519Hex);
+            } catch (_) {}
+          }
         }
         if (data.gatewayEd25519Hex && data.gatewayEd25519Hex.length === 64) {
-          state.gatewayEdPub = hexToBytes(data.gatewayEd25519Hex);
-        }
-
-        // Pin Trust Root On First Use (`F-03`): never silently overwrite an existing pinned trust root!
-        if (data.trustRootEd25519Hex && data.trustRootEd25519Hex.length === 64) {
-          if (!state.trustRootEdPub || state.demoMode) {
-            state.trustRootEdPub = hexToBytes(data.trustRootEd25519Hex);
-            if (!state.demoMode) {
-              try {
-                localStorage.setItem(PINNED_TRUST_ROOT_KEY, data.trustRootEd25519Hex);
-              } catch (_) {}
-            }
+          if (state.demoMode) {
+            state.ephemeralDemoGatewayEdPub = hexToBytes(data.gatewayEd25519Hex);
+          } else if (!state.pinnedGatewayEdPub) {
+            state.pinnedGatewayEdPub = hexToBytes(data.gatewayEd25519Hex);
+            try {
+              localStorage.setItem(PINNED_GATEWAY_KEY, data.gatewayEd25519Hex);
+            } catch (_) {}
           }
         }
 
-        state.channelUtilPct = data.channelUtilPct ?? 1;
-        state.batteryVolts = data.batteryVolts || "3.34";
+        state.channelUtilPct = data.channelUtilPct ?? 0;
+        state.batteryVolts = typeof data.batteryVolts === "string" ? data.batteryVolts : null;
         state.activeRepeaters = data.activeRepeaters ?? 0;
 
         if (data.defaultSeniorMode === true && !state.hasStoredSettings) {
           activateSeniorPreset(true, false);
         }
 
-        // Key peers strictly by `destHex` and verify PhoneAttestationCert locally in WASM (`A-07`, `F-03`)!
+        // P2-11: Verify PhoneAttestationCert in WASM, lock contact strictly to certified `x25519Hex`,
+        // and refuse unauthenticated key replacement for any already-known `destHex`!
         const incomingPeers = Array.isArray(data.peers) ? data.peers : [];
-        const verifiedPeers = incomingPeers.map((p) => {
-          const certOk = p.certHex
-            ? verifyPhoneCertInWasm(p, p.phoneHint || "")
-            : false;
-          return {
-            ...p,
-            locallyVerified: certOk,
-          };
-        });
+        const verifiedPeers = [];
+        for (const rawPeer of incomingPeers) {
+          const destHex = (rawPeer.destHex || "").toLowerCase();
+          if (destHex.length !== 32) continue;
+          const certMatch = rawPeer.certHex
+            ? verifyPhoneCertInWasm({ ...rawPeer, destHex }, rawPeer.phoneHint || "")
+            : null;
+          const existingPin = state.pinnedPeerKeys.get(destHex);
 
-        state.peers =
-          verifiedPeers.length > 0
-            ? [verifiedPeers[0], OUT_OF_AREA_CONTACT, ...verifiedPeers.slice(1)]
-            : [OUT_OF_AREA_CONTACT];
+          if (certMatch) {
+            state.pinnedPeerKeys.set(destHex, {
+              x25519Hex: certMatch.x25519Hex,
+              ed25519Hex: certMatch.ed25519Hex,
+              verified: true,
+            });
+            verifiedPeers.push({
+              ...rawPeer,
+              destHex,
+              ed25519Hex: certMatch.ed25519Hex,
+              x25519Hex: certMatch.x25519Hex,
+              locallyVerified: true,
+            });
+          } else if (existingPin) {
+            // Never allow unauthenticated relay JSON to mutate an already-pinned peer's public keys!
+            verifiedPeers.push({
+              ...rawPeer,
+              destHex,
+              ed25519Hex: existingPin.ed25519Hex,
+              x25519Hex: existingPin.x25519Hex,
+              locallyVerified: existingPin.verified,
+            });
+          } else if ((rawPeer.x25519Hex || "").length === 64) {
+            const cleanX = rawPeer.x25519Hex.toLowerCase();
+            const cleanEd = (rawPeer.ed25519Hex || "").toLowerCase();
+            state.pinnedPeerKeys.set(destHex, {
+              x25519Hex: cleanX,
+              ed25519Hex: cleanEd,
+              verified: false,
+            });
+            verifiedPeers.push({
+              ...rawPeer,
+              destHex,
+              ed25519Hex: cleanEd,
+              x25519Hex: cleanX,
+              locallyVerified: false,
+            });
+          }
+        }
 
+        state.peers = buildCombinedPeerList(verifiedPeers);
+
+        const battStr = state.batteryVolts ? `${state.batteryVolts}V` : "No RF Telemetry";
         document.getElementById("op-telemetry-summary").textContent =
-          `WASM Wire v2: ACTIVE • RF Util: ${state.channelUtilPct}% • Solar Node: ${state.batteryVolts}V (${state.activeRepeaters} peers)`;
+          `WASM Wire v2: ACTIVE • RF Util: ${state.channelUtilPct}% • Radio: ${battStr} (${state.activeRepeaters} peers)`;
         renderBulletins(data.bulletins || []);
         applySettingsToDom();
         if (!state.selectedPeerId && state.peers.length > 0) {
           selectPeer(state.peers[0].destHex);
         }
+      } else if (data.type === "relay_unavailable") {
+        // P2-04 & P2-13: Honest failure notification when gateway has no RF radio or WAN wormhole attached!
+        for (let i = state.messages.length - 1; i >= 0; i--) {
+          const m = state.messages[i];
+          if (m.direction === "out" && (m.packetId === data.packetId || (data.isBroadcast && m.isBroadcast))) {
+            m.deliveryStep = 1;
+            m.plainStatus = `⚠ NOT TRANSMITTED — ${data.reason} (held in browser IndexedDB outbox).`;
+            break;
+          }
+        }
+        renderMessages();
+        logWire(`RELAY UNAVAILABLE: ${data.reason}`);
       } else if (data.type === "rf_tx_queued") {
         if (data.isBroadcast) {
+          if (typeof data.packetId === "number") {
+            await removePersistentOutbox(`sos_${data.packetId}`);
+          }
           for (let i = state.messages.length - 1; i >= 0; i--) {
-            if (state.messages[i].isBroadcast && state.messages[i].direction === "out") {
+            if (
+              state.messages[i].isBroadcast &&
+              state.messages[i].direction === "out" &&
+              (!data.packetId || state.messages[i].packetId === data.packetId)
+            ) {
               state.messages[i].plainStatus =
                 `✓ Transmitted on 915 MHz RF (ToA ${data.toaMs} ms — unacknowledged broadcast).`;
               break;
@@ -819,10 +1312,11 @@
           }
         } else {
           for (let i = state.messages.length - 1; i >= 0; i--) {
-            if (state.messages[i].peerHex === data.recipientHex && state.messages[i].direction === "out") {
-              state.messages[i].deliveryStep = Math.max(state.messages[i].deliveryStep || 1, 2);
-              state.messages[i].plainStatus =
-                `✓ Sent to 915 MHz relay (ToA ${data.toaMs} ms) — awaiting signed recipient ACK...`;
+            const m = state.messages[i];
+            if (m.direction === "out" && m.packetId === data.packetId) {
+              m.deliveryStep = Math.max(m.deliveryStep || 1, 2);
+              m.plainStatus =
+                `✓ Dispatched to 915 MHz relay (ToA ${data.toaMs} ms) — awaiting Ed25519-signed recipient ACK...`;
               break;
             }
           }
@@ -831,34 +1325,58 @@
       } else if (data.type === "rx_wire_frame") {
         decryptIncomingFrame(data);
       } else if (data.type === "delivery_ack") {
-        // Advance to Step 3 ONLY when accompanied by a 148-byte (296 hex chars) signed DeliveryAckReceipt (`B-03`, `C-04`)!
-        if (data.receiptHex && data.receiptHex.length === 296) {
-          for (let i = state.messages.length - 1; i >= 0; i--) {
-            if (state.messages[i].peerHex === data.recipientHex && state.messages[i].direction === "out") {
-              state.messages[i].deliveryStep = 3;
-              state.messages[i].plainStatus =
-                `✓✓ Delivered (${data.hops} hops, Ed25519 receipt verified)`;
-              break;
+        // P2-12: Verify Ed25519 signature, DestinationId key binding, packetId, AND content_hash16 in WASM!
+        const targetPktId = data.packetId >>> 0;
+        const rcptHex = (data.recipientHex || "").toLowerCase();
+        for (let i = state.messages.length - 1; i >= 0; i--) {
+          const m = state.messages[i];
+          if (
+            m.direction === "out" &&
+            !m.isBroadcast &&
+            m.packetId === targetPktId &&
+            m.peerHex === rcptHex &&
+            m.wireHex
+          ) {
+            if (verifyDeliveryAckInWasm(data.receiptHex || "", rcptHex, targetPktId, m.wireHex)) {
+              m.deliveryStep = 3;
+              m.plainStatus = `✓✓ Delivered (${data.hops} hops — Ed25519 receipt & ciphertext hash verified in WASM)`;
+              await removePersistentOutbox(`dm_${targetPktId}`);
+              renderMessages();
+              logWire(`VERIFIED ED25519 DELIVERY_ACK for pid=#${targetPktId} (${data.hops} hops)`);
+            } else {
+              logWire(`SECURITY ALERT: Rejected invalid/forged DeliveryAckReceipt for pid=#${targetPktId}`);
             }
+            break;
           }
-          renderMessages();
-          logWire(`RX SIGNED DELIVERY_ACK across ${data.hops} hops (ToA ${data.toaMs} ms)`);
         }
       } else if (data.type === "sms_relay_result") {
-        state.smsQuotaRemaining = data.quotaRemaining;
+        if (typeof data.quotaRemaining === "number") {
+          state.smsQuotaRemaining = data.quotaRemaining;
+        }
         renderPeers();
-        selectPeer(OUT_OF_AREA_CONTACT.destHex);
         for (let i = state.messages.length - 1; i >= 0; i--) {
-          if (state.messages[i].peerHex === OUT_OF_AREA_CONTACT.destHex && state.messages[i].direction === "out") {
-            state.messages[i].deliveryStep = data.accepted ? 2 : 1;
-            state.messages[i].plainStatus = data.accepted
-              ? `✓ ${data.message}`
-              : `⚠ ${data.message}`;
+          const m = state.messages[i];
+          if (m.direction === "out" && String(m.peerHex || "").startsWith("sms_")) {
+            m.deliveryStep = data.accepted ? 2 : 1;
+            m.plainStatus = data.accepted ? `✓ ${data.message}` : `⚠ ${data.message}`;
             break;
           }
         }
         renderMessages();
         logWire(`STARLINK SMS RELAY: ${data.message}`);
+      } else if (data.type === "inbound_sms_reply") {
+        if ((data.destinationHex || "").toLowerCase() === state.destHex.toLowerCase()) {
+          const smsPeer = state.peers.find((p) => p.isOutOfTownSms);
+          state.messages.push({
+            peerHex: smsPeer ? smsPeer.destHex : null,
+            direction: "in",
+            isBroadcast: !smsPeer,
+            isSos: false,
+            text: `[Inbound SMS Reply]: ${data.message}`,
+            plainStatus: "Verified one-time 6-digit Starlink SMS reply",
+          });
+          renderMessages();
+        }
       }
     });
   }
@@ -875,6 +1393,25 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  function addOutOfAreaSmsContact() {
+    const inp = document.getElementById("sms-recipient-input");
+    const rawPhone = (inp.value || "").trim();
+    const digits = rawPhone.replace(/[^\d+]/g, "");
+    if (digits.length < 10 || digits.length > 16) {
+      alert("Enter a valid 10- to 15-digit recipient phone number (e.g. +15035550142).");
+      return;
+    }
+    const normalized = digits.startsWith("+") ? digits : `+1${digits}`;
+    if (!state.userSmsContacts.some((c) => c.phone === normalized)) {
+      state.userSmsContacts.push({ phone: normalized, label: `Family SMS (${normalized})` });
+      saveUserSmsContacts();
+    }
+    inp.value = "";
+    const meshOnly = state.peers.filter((p) => !p.isOutOfTownSms);
+    state.peers = buildCombinedPeerList(meshOnly);
+    selectPeer(`sms_${normalized}`);
   }
 
   function bindUi() {
@@ -918,7 +1455,8 @@
       saveSettings();
     });
 
-    // Never include `#seed=` in shared URLs (`A-08`)!
+    document.getElementById("btn-add-sms-contact").addEventListener("click", addOutOfAreaSmsContact);
+
     document.getElementById("btn-copy-senior-link").addEventListener("click", async (e) => {
       const link = `${location.origin}/#senior=1`;
       try {
@@ -937,7 +1475,6 @@
       e.currentTarget.textContent = state.operatorOpen ? "Hide Advanced" : "Advanced / RF";
     });
 
-    // CNA -> Safari handoff copies the 12-word phrase to clipboard for explicit Restore instead of URL `#seed=` fixation (`A-08`)!
     document.getElementById("btn-open-safari").addEventListener("click", async () => {
       try {
         await navigator.clipboard.writeText(state.transferPhrase);
@@ -996,8 +1533,9 @@
     });
 
     document.getElementById("btn-read-bulletins").addEventListener("click", () => {
-      const text = state.bulletins.map((b) => `${b.source}. ${b.summary}`).join(" ... ");
-      speakAloud(text || "No emergency bulletins yet.");
+      // P2-22: Speak ONLY WASM-verified signed bulletin text!
+      const text = state.verifiedBulletins.map((b) => b.verifiedText).join(" ... ");
+      speakAloud(text || "No verified emergency bulletins yet.");
     });
     document.getElementById("btn-read-last").addEventListener("click", () => {
       const last = [...state.messages].reverse().find(
@@ -1018,13 +1556,30 @@
     document.getElementById("btn-verify-phone").addEventListener("click", () => {
       const phone = document.getElementById("phone-search-input").value.trim();
       const statusEl = document.getElementById("phone-verify-status");
-      const matched = state.peers.find((p) => verifyPhoneCertInWasm(p, phone));
-      if (matched) {
-        matched.locallyVerified = true;
-        matched.phoneHint = phone;
+      let matchedPeer = null;
+      let certOut = null;
+      for (const p of state.peers) {
+        if (p.isOutOfTownSms) continue;
+        const res = verifyPhoneCertInWasm(p, phone);
+        if (res) {
+          matchedPeer = p;
+          certOut = res;
+          break;
+        }
+      }
+      if (matchedPeer && certOut) {
+        matchedPeer.locallyVerified = true;
+        matchedPeer.ed25519Hex = certOut.ed25519Hex;
+        matchedPeer.x25519Hex = certOut.x25519Hex;
+        matchedPeer.phoneHint = phone;
+        state.pinnedPeerKeys.set(matchedPeer.destHex, {
+          x25519Hex: certOut.x25519Hex,
+          ed25519Hex: certOut.ed25519Hex,
+          verified: true,
+        });
         statusEl.style.color = "var(--green)";
-        statusEl.textContent = `✓ Verified salted Balloon-32KiB cert: ${phone} -> ${matched.alias}`;
-        selectPeer(matched.destHex);
+        statusEl.textContent = `✓ Verified salted Balloon-64KiB cert: ${phone} -> ${matchedPeer.alias}`;
+        selectPeer(matchedPeer.destHex);
       } else {
         statusEl.style.color = "var(--amber)";
         statusEl.textContent = `No offline PhoneAttestationCert v2 matching "${phone}".`;
@@ -1050,7 +1605,7 @@
     });
   }
 
-  window.addEventListener("DOMContentLoaded", async () => {
+  document.addEventListener("DOMContentLoaded", async () => {
     loadSettings();
     bindUi();
     applySettingsToDom();

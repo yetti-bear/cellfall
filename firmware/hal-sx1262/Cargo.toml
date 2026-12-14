@@ -9,3 +9,6 @@ description = "Async embedded-hal no_std Semtech SX1262 LoRa driver with CAD CSM
 mesh-core = { path = "../../crates/mesh-core", default-features = false }
 embedded-hal = "1.0"
 embedded-hal-async = "1.0"
+
+[dev-dependencies]
+tokio = { workspace = true }

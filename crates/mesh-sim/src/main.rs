@@ -49,31 +49,43 @@ fn main() {
         mesh_core::BRAND_NAME
     );
     println!(
-        "{:<20} | {:>5} | {:>13} | {:>12} | {:>9} | {:>9} | {:>6}",
-        "Scenario", "Nodes", "CellFall™ Util", "Flood Util", "P0 SOS %", "P1 DM %", "SLO"
+        "{:<20} | {:>11} | {:>13} | {:>13} | {:>9} | {:>9} | {:>6}",
+        "Scenario", "LoRa/Total", "CellFall™ Util", "Flood Demand", "P0 SOS %", "P1 DM %", "SLO"
     );
-    println!("{}", "-".repeat(88));
+    println!("{}", "-".repeat(96));
     let mut all_passed = true;
     for r in &reports {
         let flood_str = r
-            .naive_flood_avg_repeater_util_pct
-            .map(|v| format!("{v:>10.1}%"))
-            .unwrap_or_else(|| "       n/a ".into());
+            .naive_flood_raw_demand_pct
+            .map(|v| format!("{v:>11.1}%"))
+            .unwrap_or_else(|| "        n/a ".into());
+        let p0_str = r
+            .p0_sos_delivery_pct
+            .map(|v| format!("{v:>8.1}%"))
+            .unwrap_or_else(|| "     n/a ".into());
+        let p1_str = r
+            .p1_verified_delivery_pct
+            .map(|v| format!("{v:>8.1}%"))
+            .unwrap_or_else(|| "     n/a ".into());
+        let node_str = format!("{}/{}", r.lora_radios, r.nodes);
         println!(
-            "{:<20} | {:>5} | {:>11.2}% | {} | {:>8.1}% | {:>8.1}% | {:>6}",
+            "{:<20} | {:>11} | {:>11.2}% | {} | {} | {} | {:>6}",
             r.scenario,
-            r.nodes,
+            node_str,
             r.cellfall_avg_repeater_util_pct,
             flood_str,
-            r.p0_sos_delivery_pct,
-            r.p1_verified_delivery_pct,
+            p0_str,
+            p1_str,
             if r.slo_passed { "PASS" } else { "FAIL" }
         );
         if !r.slo_passed {
             all_passed = false;
         }
     }
-    println!("\nJSON Summary:\n{}", serde_json::to_string_pretty(&reports).unwrap());
+    println!(
+        "\nJSON Summary:\n{}",
+        serde_json::to_string_pretty(&reports).unwrap()
+    );
 
     if assert_slos && !all_passed {
         eprintln!("ERROR: One or more simulation SLOs failed!");

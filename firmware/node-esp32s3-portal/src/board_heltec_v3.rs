@@ -7,10 +7,10 @@ use embedded_hal::digital::OutputPin;
 use embedded_hal::i2c::I2c;
 use embedded_hal_async::digital::Wait;
 use embedded_hal_async::spi::SpiDevice;
-use hal_sx1262::{HostNoopDelay, RadioError, RfRegion, Sx1262Radio};
+use hal_sx1262::{RadioError, RfRegion, Sx1262Radio};
 use mesh_core::airtime::LoRaModulation;
 use mesh_core::router::RouterAction;
-use mesh_core::wire::{FrameType, Millis, WireFrame, LORA_MAX_FRAME_LEN};
+use mesh_core::wire::{Millis, QoSClass, WireFrame, LORA_MAX_FRAME_LEN};
 
 use crate::{
     Esp32PortalController, OledScreenLines, CAPTIVE_PORTAL_IPV4, IFACE_LORA_SUBGHZ,
@@ -115,10 +115,18 @@ where
         }
     }
 
-    pub fn init(&mut self) -> Result<(), OledError<I2cE, PinE>> {
+    /// Powers `Vext` (`GPIO36` active-LOW) and pulses `OLED_RST` (`GPIO21`) with datasheet-required
+    /// `10 ms` rail stabilization and reset recovery delays before I2C command init (`P2-L6`).
+    pub fn init_with_delay<D: DelayNs>(
+        &mut self,
+        delay: &mut D,
+    ) -> Result<(), OledError<I2cE, PinE>> {
         self.vext_active_low.set_low().map_err(OledError::Pin)?;
+        delay.delay_ms(10);
         self.rst.set_low().map_err(OledError::Pin)?;
+        delay.delay_ms(10);
         self.rst.set_high().map_err(OledError::Pin)?;
+        delay.delay_ms(10);
 
         const INIT_CMDS: &[u8] = &[
             0x00, 0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40, 0x8D, 0x14, 0x20, 0x00, 0xA1,
@@ -178,7 +186,7 @@ where
     }
 }
 
-const fn glyph_5x7(ch: u8) -> [u8; 5] {
+pub const fn glyph_5x7(ch: u8) -> [u8; 5] {
     let c = if ch >= b'a' && ch <= b'z' { ch - 32 } else { ch };
     match c {
         b'A' => [0x7E, 0x11, 0x11, 0x11, 0x7E],
@@ -195,11 +203,13 @@ const fn glyph_5x7(ch: u8) -> [u8; 5] {
         b'L' => [0x7F, 0x40, 0x40, 0x40, 0x40],
         b'M' => [0x7F, 0x02, 0x0C, 0x02, 0x7F],
         b'N' => [0x7F, 0x04, 0x08, 0x10, 0x7F],
-        b'O' | b'0' => [0x3E, 0x41, 0x41, 0x41, 0x3E],
+        b'O' => [0x3E, 0x41, 0x41, 0x41, 0x3E],
+        b'0' => [0x3E, 0x51, 0x49, 0x45, 0x3E],
         b'P' => [0x7F, 0x09, 0x09, 0x09, 0x06],
         b'Q' => [0x3E, 0x41, 0x51, 0x21, 0x5E],
         b'R' => [0x7F, 0x09, 0x19, 0x29, 0x46],
-        b'S' | b'5' => [0x46, 0x49, 0x49, 0x49, 0x31],
+        b'S' => [0x46, 0x49, 0x49, 0x49, 0x31],
+        b'5' => [0x27, 0x45, 0x45, 0x45, 0x39],
         b'T' => [0x01, 0x01, 0x7F, 0x01, 0x01],
         b'U' => [0x3F, 0x40, 0x40, 0x40, 0x3F],
         b'V' => [0x1F, 0x20, 0x40, 0x20, 0x1F],
@@ -217,8 +227,14 @@ const fn glyph_5x7(ch: u8) -> [u8; 5] {
         b'9' => [0x06, 0x49, 0x49, 0x29, 0x1E],
         b':' => [0x00, 0x36, 0x36, 0x00, 0x00],
         b'!' => [0x00, 0x00, 0x5F, 0x00, 0x00],
+        b'?' => [0x02, 0x01, 0x51, 0x09, 0x06],
         b'%' => [0x23, 0x13, 0x08, 0x64, 0x62],
         b'\'' => [0x00, 0x05, 0x03, 0x00, 0x00],
+        b'/' => [0x20, 0x10, 0x08, 0x04, 0x02],
+        b'(' => [0x00, 0x1C, 0x22, 0x41, 0x00],
+        b')' => [0x00, 0x41, 0x22, 0x1C, 0x00],
+        b'+' => [0x08, 0x08, 0x3E, 0x08, 0x08],
+        b'_' => [0x40, 0x40, 0x40, 0x40, 0x40],
         b'-' => [0x08, 0x08, 0x08, 0x08, 0x08],
         b'.' => [0x00, 0x60, 0x60, 0x00, 0x00],
         b' ' => [0x00, 0x00, 0x00, 0x00, 0x00],
@@ -401,53 +417,25 @@ pub fn encode_captive_dns_wildcard_reply(query: &[u8], out_buf: &mut [u8; 512]) 
     }
 }
 
+#[derive(Debug, Clone)]
+struct ScheduledHeltecLoRaTx {
+    due_ms: u64,
+    cad_retries: u8,
+    is_okay_button: bool,
+    frame: WireFrame,
+}
+
 /// Complete integrated Heltec WiFi LoRa 32 V3 hardware runner combining `Sx1262Radio`,
-/// `Esp32PortalController`, `Ssd1306Oled`, and `ButtonHoldTracker`.
-pub struct HeltecV3BoardNode<SPI, NRST, BUSY, DIO1, I2C, OLEDRST, VEXT, DELAY = HostNoopDelay> {
+/// `Esp32PortalController`, `Ssd1306Oled`, `ButtonHoldTracker`, and contention-scheduled LoRa TX (`P2-05`, `P2-21`).
+pub struct HeltecV3BoardNode<SPI, NRST, BUSY, DIO1, I2C, OLEDRST, VEXT, DELAY> {
     pub radio: Sx1262Radio<SPI, NRST, BUSY, DIO1, DELAY>,
     pub controller: Esp32PortalController,
     pub oled: Ssd1306Oled<I2C, OLEDRST, VEXT>,
     pub button: ButtonHoldTracker,
-    last_announce_ms: Option<u64>,
-}
-
-impl<SPI, NRST, BUSY, DIO1, I2C, OLEDRST, VEXT, SpiE, PinE, I2cE>
-    HeltecV3BoardNode<SPI, NRST, BUSY, DIO1, I2C, OLEDRST, VEXT, HostNoopDelay>
-where
-    SPI: SpiDevice<Error = SpiE>,
-    NRST: OutputPin<Error = PinE>,
-    BUSY: Wait<Error = PinE>,
-    DIO1: Wait<Error = PinE>,
-    I2C: I2c<Error = I2cE>,
-    OLEDRST: OutputPin<Error = PinE>,
-    VEXT: OutputPin<Error = PinE>,
-{
-    pub fn new(
-        efuse_seed: [u8; 32],
-        owner_label: &str,
-        region: RfRegion,
-        spi: SPI,
-        nrst: NRST,
-        busy: BUSY,
-        dio1: DIO1,
-        i2c: I2C,
-        oled_rst: OLEDRST,
-        vext_active_low: VEXT,
-    ) -> Self {
-        Self::new_with_delay(
-            efuse_seed,
-            owner_label,
-            region,
-            spi,
-            nrst,
-            busy,
-            dio1,
-            HostNoopDelay,
-            i2c,
-            oled_rst,
-            vext_active_low,
-        )
-    }
+    tx_queue: Vec<ScheduledHeltecLoRaTx>,
+    next_announce_due_ms: u64,
+    prng_state: u64,
+    last_batt_pct: u8,
 }
 
 impl<SPI, NRST, BUSY, DIO1, I2C, OLEDRST, VEXT, DELAY, SpiE, PinE, I2cE>
@@ -462,6 +450,8 @@ where
     VEXT: OutputPin<Error = PinE>,
     DELAY: DelayNs,
 {
+    pub const MAX_TX_QUEUE: usize = 32;
+
     pub fn new_with_delay(
         efuse_seed: [u8; 32],
         owner_label: &str,
@@ -483,12 +473,30 @@ where
             Sx1262Radio::new_with_delay(spi, nrst, busy, dio1, delay, region, modulation);
         let controller = Esp32PortalController::new(efuse_seed, owner_label, region);
         let oled = Ssd1306Oled::new(i2c, oled_rst, vext_active_low);
+        let mut seed_u64 = u64::from_le_bytes([
+            efuse_seed[0],
+            efuse_seed[1],
+            efuse_seed[2],
+            efuse_seed[3],
+            efuse_seed[4],
+            efuse_seed[5],
+            efuse_seed[6],
+            efuse_seed[7],
+        ]) ^ 0x517C_C1B7_2722_0A95;
+        if seed_u64 == 0 {
+            seed_u64 = 0xCAFE_BABE_1234_5678;
+        }
+        let boot_jitter_ms = 500 + (heltec_xorshift64(&mut seed_u64) % 8_001);
+
         Self {
             radio,
             controller,
             oled,
             button: ButtonHoldTracker::new(),
-            last_announce_ms: None,
+            tx_queue: Vec::with_capacity(8),
+            next_announce_due_ms: boot_jitter_ms,
+            prng_state: seed_u64,
+            last_batt_pct: 100,
         }
     }
 
@@ -502,10 +510,110 @@ where
         self.radio.init(default_slot).await?;
         self.controller.update_power_policy(vbus_mv, false, 0, now_ms);
         let batt_pct = vbat_mv_to_percent(adc_mv_to_vbat_mv(adc_pin_mv));
+        self.last_batt_pct = batt_pct;
         let lines = self.controller.render_oled_lines(batt_pct, now_ms);
-        let _ = self.oled.init();
+        let _ = self.oled.init_with_delay(self.radio.delay_mut());
         let _ = self.oled.draw_lines(&lines);
         Ok(())
+    }
+
+    fn enqueue_lora_tx(&mut self, due_ms: u64, is_okay_button: bool, frame: WireFrame) {
+        if self.tx_queue.len() >= Self::MAX_TX_QUEUE {
+            if let Some((worst_idx, worst)) = self
+                .tx_queue
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, item)| (item.frame.header.qos as u8, item.due_ms))
+            {
+                if (frame.header.qos as u8) < (worst.frame.header.qos as u8) {
+                    self.tx_queue.swap_remove(worst_idx);
+                } else {
+                    return;
+                }
+            }
+        }
+        self.tx_queue.push(ScheduledHeltecLoRaTx {
+            due_ms,
+            cad_retries: 0,
+            is_okay_button,
+            frame,
+        });
+    }
+
+    pub fn next_rx_slice_ms(&self, now_ms: u64) -> u32 {
+        let mut earliest = 250u64;
+        for item in &self.tx_queue {
+            let rem = item.due_ms.saturating_sub(now_ms).max(15);
+            if rem < earliest {
+                earliest = rem;
+            }
+        }
+        earliest as u32
+    }
+
+    pub async fn flush_due_lora_tx(&mut self, now_ms: u64) -> Result<usize, RadioError<SpiE, PinE>> {
+        self.tx_queue.sort_by(|a, b| {
+            (a.frame.header.qos as u8, a.due_ms).cmp(&(b.frame.header.qos as u8, b.due_ms))
+        });
+
+        let mut sent = 0usize;
+        let mut okay_tx_completed = false;
+        let mut remaining = Vec::with_capacity(self.tx_queue.len());
+        let drained: Vec<ScheduledHeltecLoRaTx> = self.tx_queue.drain(..).collect();
+
+        for mut item in drained {
+            if item.due_ms > now_ms {
+                remaining.push(item);
+                continue;
+            }
+            if !item.is_okay_button
+                && self
+                    .controller
+                    .router
+                    .should_suppress_scheduled_rebroadcast(&item.frame, now_ms / 1000)
+            {
+                continue;
+            }
+            let Ok(raw) = item.frame.encode() else {
+                continue;
+            };
+            match self.radio.transmit_frame(&raw).await {
+                Ok(()) => {
+                    sent += 1;
+                    if item.is_okay_button {
+                        okay_tx_completed = true;
+                    }
+                }
+                Err(RadioError::ChannelBusyCadDetected) => {
+                    let max_retries = if item.frame.header.qos == QoSClass::P0Sos {
+                        5
+                    } else {
+                        3
+                    };
+                    if item.cad_retries < max_retries {
+                        item.cad_retries += 1;
+                        let backoff_ms = 50 + (heltec_xorshift64(&mut self.prng_state) % 351);
+                        item.due_ms = now_ms.saturating_add(backoff_ms);
+                        remaining.push(item);
+                    }
+                }
+                Err(RadioError::Timeout)
+                | Err(RadioError::FrameTooLarge)
+                | Err(RadioError::CrcError) => {}
+                Err(e) => {
+                    self.tx_queue = remaining;
+                    return Err(e);
+                }
+            }
+        }
+        self.tx_queue = remaining;
+
+        if okay_tx_completed {
+            self.controller.mark_okay_rf_transmitted(now_ms);
+            let lines = self.controller.render_oled_lines(self.last_batt_pct, now_ms);
+            let _ = self.oled.draw_lines(&lines);
+        }
+        Ok(sent)
     }
 
     pub async fn poll_button_and_power(
@@ -519,7 +627,7 @@ where
         now_ms: u64,
     ) -> Result<usize, RadioError<SpiE, PinE>> {
         let batt_pct = vbat_mv_to_percent(adc_mv_to_vbat_mv(adc_pin_mv));
-        let mut sent_frames = 0usize;
+        self.last_batt_pct = batt_pct;
 
         if let Some(held_ms) = self.button.sample(gpio0_is_low, now_ms) {
             let frames = self.controller.handle_physical_button(
@@ -530,91 +638,120 @@ where
                 lon_e6,
                 now_ms,
             );
-            // Render honest QUEUED state first, then upgrade to TX DONE only after transmit_frame succeeds (`D-11`)!
+            // Render honest QUEUED state first, then upgrade to TX DONE only after transmit_frame succeeds (`D-11`, `P2-05`)!
             let queued_lines = self.controller.render_oled_lines(batt_pct, now_ms);
             let _ = self.oled.draw_lines(&queued_lines);
 
             for f in frames {
-                if let Ok(wire) = f.encode() {
-                    self.radio.transmit_frame(&wire).await?;
-                    sent_frames += 1;
-                }
+                self.enqueue_lora_tx(now_ms, true, f);
             }
-            if sent_frames > 0 {
-                self.controller.mark_okay_rf_transmitted(now_ms);
-            }
-            let lines = self.controller.render_oled_lines(batt_pct, now_ms);
-            let _ = self.oled.draw_lines(&lines);
+            self.flush_due_lora_tx(now_ms).await
         } else {
             self.controller
                 .update_power_policy(vbus_mv, false, connected_wifi_clients, now_ms);
+            self.flush_due_lora_tx(now_ms).await
         }
-
-        Ok(sent_frames)
     }
 
-    async fn dispatch_router_actions(&mut self, actions: Vec<RouterAction>, local_out: &mut Vec<Vec<u8>>) {
+    fn stage_router_actions(
+        &mut self,
+        now_ms: u64,
+        actions: Vec<RouterAction>,
+        local_out: &mut Vec<Vec<u8>>,
+    ) {
         for act in actions {
             if let RouterAction::Transmit {
                 interface_id,
+                delay_ms,
                 frame: out_f,
-                ..
             } = act
             {
-                if let Ok(raw) = out_f.encode() {
-                    if interface_id == IFACE_LORA_SUBGHZ {
-                        let _ = self.radio.transmit_frame(&raw).await;
-                    } else {
-                        local_out.push(raw);
-                    }
+                if interface_id == IFACE_LORA_SUBGHZ {
+                    self.enqueue_lora_tx(now_ms.saturating_add(delay_ms as u64), false, out_f);
+                } else if let Ok(raw) = out_f.encode() {
+                    local_out.push(raw);
                 }
             }
         }
     }
 
-    /// Runs periodic `poll_timers` + `originate_announce` (`B-02`) and one bounded SX1262 RX slice,
-    /// passing type-safe `Millis(now_ms)` (fixing Heltec's `D-02` double `/ 1000` bug!).
+    /// Injects a validated `WireFrame` arriving from a local USB-Serial/UART SLIP gateway host
+    /// (`mesh-gateway --lora-serial`) for immediate CAD-backed 915 MHz LoRa transmission (`P2-04`, `P2-06`).
+    pub async fn bridge_host_slip_frame_to_rf(
+        &mut self,
+        raw_frame: &[u8],
+        now_ms: u64,
+    ) -> Result<bool, RadioError<SpiE, PinE>> {
+        let Ok(frame) = WireFrame::decode(raw_frame) else {
+            return Ok(false);
+        };
+        self.enqueue_lora_tx(now_ms, false, frame);
+        let sent = self.flush_due_lora_tx(now_ms).await?;
+        Ok(sent > 0 || !self.tx_queue.is_empty())
+    }
+
+    /// Runs periodic `poll_timers` + jittered `originate_announce` (`B-02`, `P2-L6`), due scheduled TX (`P2-21`),
+    /// and one bounded SX1262 RX slice, confirming `"I'M OKAY"` on OLED ONLY when overhearing a neighbor repeat (`P2-05`).
     pub async fn step_lora_rx(&mut self, now_ms: u64) -> Result<Vec<Vec<u8>>, RadioError<SpiE, PinE>> {
         let mut local_client_frames = Vec::new();
 
-        let timer_actions = self.controller.router.poll_timers(Millis(now_ms));
-        self.dispatch_router_actions(timer_actions, &mut local_client_frames)
-            .await;
+        let timer_actions = self
+            .controller
+            .router
+            .poll_timers(Millis::from_ms(now_ms));
+        self.stage_router_actions(now_ms, timer_actions, &mut local_client_frames);
 
-        let should_announce = match self.last_announce_ms {
-            None => true,
-            Some(prev) => now_ms.saturating_sub(prev) >= PORTAL_ANNOUNCE_INTERVAL_MS,
-        };
-        if should_announce {
-            self.last_announce_ms = Some(now_ms);
+        if now_ms >= self.next_announce_due_ms {
+            let jitter_ms = heltec_xorshift64(&mut self.prng_state) % 15_000;
+            self.next_announce_due_ms = now_ms
+                .saturating_add(PORTAL_ANNOUNCE_INTERVAL_MS)
+                .saturating_add(jitter_ms);
             let ann_actions = self.controller.router.originate_announce(now_ms / 1000);
-            self.dispatch_router_actions(ann_actions, &mut local_client_frames)
-                .await;
+            self.stage_router_actions(now_ms, ann_actions, &mut local_client_frames);
         }
         let _ = self.controller.drain_flash_spill();
+        let _ = self.flush_due_lora_tx(now_ms).await?;
 
+        let slice_ms = self.next_rx_slice_ms(now_ms);
         let mut rx_buf = [0u8; LORA_MAX_FRAME_LEN];
-        match self.radio.receive_bounded(2_500, &mut rx_buf).await {
+        match self.radio.receive_bounded(slice_ms, &mut rx_buf).await {
             Ok(meta) => {
+                // Always mirror raw valid RF frames up to any attached USB-Serial SLIP `mesh-gateway` host (`P2-04`, `P2-06`).
                 if let Ok(frame) = WireFrame::decode(&rx_buf[..meta.len]) {
-                    if frame.header.frame_type == FrameType::DeliveryAck {
-                        self.controller.mark_okay_ack_confirmed(now_ms);
+                    local_client_frames.push(rx_buf[..meta.len].to_vec());
+
+                    // P2-05: Confirm `"I'M OKAY"` on OLED STRICTLY when overhearing a neighbor's repeat (`hop_count >= 1`)
+                    // of our own signed `(local_id, pending_okay_packet_id)` BEFORE `handle_incoming` drops `source == local_id`!
+                    if self.controller.observe_overheard_rf_frame(&frame, now_ms) {
+                        let lines = self.controller.render_oled_lines(self.last_batt_pct, now_ms);
+                        let _ = self.oled.draw_lines(&lines);
                     }
+
                     let actions = self.controller.router.handle_incoming(
                         IFACE_LORA_SUBGHZ,
                         None,
                         meta.snr_db,
                         frame,
-                        Millis(now_ms),
+                        Millis::from_ms(now_ms),
                     );
-                    self.dispatch_router_actions(actions, &mut local_client_frames)
-                        .await;
+                    self.stage_router_actions(now_ms, actions, &mut local_client_frames);
                     let _ = self.controller.drain_flash_spill();
+                    let _ = self.flush_due_lora_tx(now_ms).await?;
                 }
                 Ok(local_client_frames)
             }
-            Err(RadioError::Timeout) => Ok(local_client_frames),
+            Err(RadioError::Timeout) | Err(RadioError::CrcError) => Ok(local_client_frames),
             Err(e) => Err(e),
         }
     }
+}
+
+#[inline]
+fn heltec_xorshift64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
 }

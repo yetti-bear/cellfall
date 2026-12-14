@@ -10,3 +10,4 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 mesh-core = { path = "../mesh-core", default-features = false }
+blake3 = { workspace = true }

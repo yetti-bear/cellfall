@@ -8,7 +8,9 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        transportPlugin = CellFallTransportPlugin(this, flutterEngine.dartExecutor.binaryMessenger)
+        val plugin = CellFallTransportPlugin.getInstance(applicationContext)
+        plugin.attachActivity(this, flutterEngine.dartExecutor.binaryMessenger)
+        transportPlugin = plugin
     }
 
     override fun onRequestPermissionsResult(
@@ -23,7 +25,13 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
-        transportPlugin?.shutdown()
+        val plugin = transportPlugin
+        // P2-26: Detach UI Activity & channels without killing BLE GATT / Wi-Fi Direct radios
+        // while MeshForegroundService is keeping off-grid emergency relay active in the background!
+        plugin?.detachActivity(this)
+        if (plugin != null && !plugin.hasActiveRadios()) {
+            plugin.shutdown()
+        }
         transportPlugin = null
         super.onDestroy()
     }

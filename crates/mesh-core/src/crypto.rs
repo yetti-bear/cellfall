@@ -33,18 +33,26 @@ pub enum TrustTier {
 pub enum CryptoError {
     InvalidPublicKey,
     SignatureVerificationFailed,
+    HopChainVerificationFailed,
     AeadDecryptionFailed,
     CertificateExpired,
+    ReplayOrStaleMessage,
     PhoneMismatch,
     InvalidSeedPhrase,
     MalformedEnvelope,
     InsufficientProofOfWork,
 }
 
-/// `#![no_std]` Balloon-style `32 KiB` memory-hard KDF (`A-03`, `A-04`).
-/// Defeats GPU register-only brute-force and rainbow tables while fitting inside `nRF52840` / `WASM` RAM budgets.
-pub fn balloon_kdf_32k(domain: &[u8], salt: &[u8], secret: &[u8]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(BALLOON_BLOCKS);
+/// `#![no_std]` Balloon-style memory-hard KDF (`A-03`, `A-04`, `P2-39`) parameterized by block count and passes.
+pub fn balloon_kdf_params(
+    blocks: usize,
+    passes: u32,
+    domain: &[u8],
+    salt: &[u8],
+    secret: &[u8],
+) -> [u8; 32] {
+    let n_blocks = blocks.max(64);
+    let mut buf = Vec::with_capacity(n_blocks);
     let mut counter = 0u32;
 
     // 1. Expand phase
@@ -56,7 +64,7 @@ pub fn balloon_kdf_32k(domain: &[u8], salt: &[u8], secret: &[u8]) -> [u8; 32] {
     buf.push(*h0.finalize().as_bytes());
     counter += 1;
 
-    for i in 1..BALLOON_BLOCKS {
+    for i in 1..n_blocks {
         let mut h = blake3::Hasher::new();
         h.update(domain);
         h.update(&counter.to_le_bytes());
@@ -66,12 +74,12 @@ pub fn balloon_kdf_32k(domain: &[u8], salt: &[u8], secret: &[u8]) -> [u8; 32] {
     }
 
     // 2. Data-dependent random-access mixing passes
-    for pass in 0..BALLOON_PASSES {
-        for i in 0..BALLOON_BLOCKS {
-            let prev = buf[(i + BALLOON_BLOCKS - 1) % BALLOON_BLOCKS];
+    for pass in 0..passes {
+        for i in 0..n_blocks {
+            let prev = buf[(i + n_blocks - 1) % n_blocks];
             let dep_idx = (u32::from_le_bytes([prev[0], prev[1], prev[2], prev[3]]) as usize
                 ^ ((pass as usize) * 131 + i * 17))
-                % BALLOON_BLOCKS;
+                % n_blocks;
             let other = buf[dep_idx];
 
             let mut hm = blake3::Hasher::new();
@@ -85,7 +93,12 @@ pub fn balloon_kdf_32k(domain: &[u8], salt: &[u8], secret: &[u8]) -> [u8; 32] {
         }
     }
 
-    buf[BALLOON_BLOCKS - 1]
+    buf[n_blocks - 1]
+}
+
+/// `#![no_std]` Balloon-style `32 KiB` memory-hard KDF (`A-03`) for 96-bit 12-word transfer phrases.
+pub fn balloon_kdf_32k(domain: &[u8], salt: &[u8], secret: &[u8]) -> [u8; 32] {
+    balloon_kdf_params(BALLOON_BLOCKS, BALLOON_PASSES, domain, salt, secret)
 }
 
 /// Node cryptographic identity (`Ed25519` signing + `X25519` Diffie-Hellman) derived from a 32B CSPRNG seed.
@@ -119,7 +132,7 @@ impl IdentityKeypair {
         }
     }
 
-    /// Encodes `12` random bytes (`96 bits` of entropy, `bytes[0..4]` acting as per-phrase salt)
+    /// Encodes `12` random bytes (`96 bits` of entropy, `bytes[0..4]` acting as embedded 4-byte domain salt)
     /// into a `12-word` Captive-Portal transfer/backup phrase (`A-03`).
     pub fn encode_transfer_phrase(entropy_12b: &[u8; TRANSFER_PHRASE_WORDS]) -> String {
         let mut s = String::with_capacity(84);
@@ -133,7 +146,7 @@ impl IdentityKeypair {
     }
 
     /// Stretches a `12-word` (`96-bit`) Captive-Portal transfer phrase using the `32 KiB` Balloon KDF
-    /// with the first 4 phrase bytes bound as an explicit per-identity salt (`A-03`).
+    /// with `indices[0..4]` passed as the salt input across all `12` phrase indices (`A-03`, `§4 #14`).
     pub fn from_transfer_phrase(phrase: &str) -> Result<Self, CryptoError> {
         let mut indices = [0u8; TRANSFER_PHRASE_WORDS];
         let mut count = 0usize;
@@ -194,8 +207,9 @@ pub fn compute_destination_id(ed25519_pub: &[u8; 32], x25519_pub: &[u8; 32]) -> 
     DestinationId(id)
 }
 
-/// Signed discovery `ANNOUNCE` payload (`<= 162 bytes`, fits in a single `172 B` `Wire v2` LoRa payload)
-/// carrying a monotonic `announce_seq` to defeat replay & hop-count forgery (`B-08`).
+/// Signed discovery `ANNOUNCE` payload (`<= 168 bytes`, `+ 4B PoW <= 172 B` single `Wire v2` LoRa payload)
+/// carrying both a monotonic `announce_seq` and an 8-byte SEAD per-hop BLAKE3 hash-chain commitment
+/// (`hop_anchor` signed, `hop_token` advanced one step per hop) to defeat hop-count reduction/replay (`B-08`, `P2-14`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnnouncePayload {
     pub ed25519_pub: [u8; 32],
@@ -203,8 +217,10 @@ pub struct AnnouncePayload {
     pub capabilities: u8,
     pub announce_seq: u32,
     pub timestamp_s: u32,
+    pub hop_anchor: [u8; 8],
     pub alias: String,
     pub signature: [u8; 64],
+    pub hop_token: [u8; 8],
 }
 
 impl AnnouncePayload {
@@ -214,6 +230,25 @@ impl AnnouncePayload {
     pub const CAP_GATEWAY_SMS: u8 = 1 << 3;
     pub const CAP_HIGH_BW: u8 = 1 << 4;
 
+    pub const MAX_ALIAS_BYTES: usize = 14;
+    pub const MAX_HOP_CHAIN_DEPTH: u8 = 15;
+
+    pub fn step_hop_token(
+        source: DestinationId,
+        announce_seq: u32,
+        token: &[u8; 8],
+    ) -> [u8; 8] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"cellfall.hopchain.step.v2");
+        h.update(&source.0);
+        h.update(&announce_seq.to_be_bytes());
+        h.update(token);
+        let d = h.finalize();
+        let mut out = [0u8; 8];
+        out.copy_from_slice(&d.as_bytes()[..8]);
+        out
+    }
+
     pub fn sign_new(
         id: &IdentityKeypair,
         capabilities: u8,
@@ -221,13 +256,28 @@ impl AnnouncePayload {
         timestamp_s: u32,
         alias: &str,
     ) -> Self {
-        let mut trimmed_len = alias.len().min(24);
+        let mut trimmed_len = alias.len().min(Self::MAX_ALIAS_BYTES);
         while trimmed_len > 0 && !alias.is_char_boundary(trimmed_len) {
             trimmed_len -= 1;
         }
         let clean_alias = &alias[..trimmed_len];
         let ed25519_pub = id.ed25519_public_bytes();
         let x25519_pub = id.x25519_public_bytes();
+        let source = id.destination_id();
+
+        let mut seed_h = blake3::Hasher::new();
+        seed_h.update(b"cellfall.hopchain.seed.v2");
+        seed_h.update(&id.master_seed);
+        seed_h.update(&announce_seq.to_be_bytes());
+        seed_h.update(&timestamp_s.to_be_bytes());
+        let seed_d = seed_h.finalize();
+        let mut hop_token = [0u8; 8];
+        hop_token.copy_from_slice(&seed_d.as_bytes()[..8]);
+
+        let mut hop_anchor = hop_token;
+        for _ in 0..Self::MAX_HOP_CHAIN_DEPTH {
+            hop_anchor = Self::step_hop_token(source, announce_seq, &hop_anchor);
+        }
 
         let body = Self::signing_body(
             &ed25519_pub,
@@ -235,6 +285,7 @@ impl AnnouncePayload {
             capabilities,
             announce_seq,
             timestamp_s,
+            &hop_anchor,
             clean_alias,
         );
         let signature = id.sign(&body);
@@ -245,8 +296,10 @@ impl AnnouncePayload {
             capabilities,
             announce_seq,
             timestamp_s,
+            hop_anchor,
             alias: String::from(clean_alias),
             signature,
+            hop_token,
         }
     }
 
@@ -256,22 +309,32 @@ impl AnnouncePayload {
         capabilities: u8,
         announce_seq: u32,
         timestamp_s: u32,
+        hop_anchor: &[u8; 8],
         alias: &str,
     ) -> Vec<u8> {
         let ab = alias.as_bytes();
-        let mut v = Vec::with_capacity(32 + 32 + 1 + 4 + 4 + 1 + ab.len() + 18);
-        v.extend_from_slice(b"cellfall.announce2");
+        let mut v = Vec::with_capacity(32 + 32 + 1 + 4 + 4 + 8 + 1 + ab.len() + 19);
+        v.extend_from_slice(b"cellfall.announce2b");
         v.extend_from_slice(ed25519_pub);
         v.extend_from_slice(x25519_pub);
         v.push(capabilities);
         v.extend_from_slice(&announce_seq.to_be_bytes());
         v.extend_from_slice(&timestamp_s.to_be_bytes());
+        v.extend_from_slice(hop_anchor);
         v.push(ab.len() as u8);
         v.extend_from_slice(ab);
         v
     }
 
-    pub fn verify(&self, claimed_source: DestinationId) -> Result<(), CryptoError> {
+    /// Verifies `Ed25519` signature AND verifies that `hop_token` hashes in `(15 - hop_count)` steps to `hop_anchor` (`P2-14`).
+    pub fn verify_at_hop(
+        &self,
+        claimed_source: DestinationId,
+        hop_count: u8,
+    ) -> Result<(), CryptoError> {
+        if hop_count > Self::MAX_HOP_CHAIN_DEPTH {
+            return Err(CryptoError::HopChainVerificationFailed);
+        }
         let derived = compute_destination_id(&self.ed25519_pub, &self.x25519_pub);
         if derived != claimed_source {
             return Err(CryptoError::InvalidPublicKey);
@@ -285,28 +348,70 @@ impl AnnouncePayload {
             self.capabilities,
             self.announce_seq,
             self.timestamp_s,
+            &self.hop_anchor,
             &self.alias,
         );
         vk.verify(&body, &sig)
-            .map_err(|_| CryptoError::SignatureVerificationFailed)
+            .map_err(|_| CryptoError::SignatureVerificationFailed)?;
+
+        let remaining_steps = Self::MAX_HOP_CHAIN_DEPTH - hop_count;
+        let mut cur = self.hop_token;
+        for _ in 0..remaining_steps {
+            cur = Self::step_hop_token(claimed_source, self.announce_seq, &cur);
+        }
+        if cur.ct_eq(&self.hop_anchor).unwrap_u8() != 1 {
+            return Err(CryptoError::HopChainVerificationFailed);
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self, claimed_source: DestinationId) -> Result<(), CryptoError> {
+        self.verify_at_hop(claimed_source, 0)
+    }
+
+    /// Advances the trailing 8-byte `hop_token` inside an encoded `Announce` `WireFrame` in-place
+    /// while preserving any trailing 4-byte `HAS_POW` nonce.
+    pub fn advance_wire_hop_token(
+        frame: &mut crate::wire::WireFrame,
+        source: DestinationId,
+        announce_seq: u32,
+    ) -> bool {
+        let body_end = if frame.header.flags.contains(crate::wire::FrameFlags::HAS_POW) {
+            if frame.payload.len() < 12 {
+                return false;
+            }
+            frame.payload.len() - 4
+        } else {
+            if frame.payload.len() < 8 {
+                return false;
+            }
+            frame.payload.len()
+        };
+        let mut cur = [0u8; 8];
+        cur.copy_from_slice(&frame.payload[body_end - 8..body_end]);
+        let next = Self::step_hop_token(source, announce_seq, &cur);
+        frame.payload[body_end - 8..body_end].copy_from_slice(&next);
+        true
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let ab = self.alias.as_bytes();
-        let mut out = Vec::with_capacity(74 + ab.len() + 64);
+        let mut out = Vec::with_capacity(82 + ab.len() + 64 + 8);
         out.extend_from_slice(&self.ed25519_pub);
         out.extend_from_slice(&self.x25519_pub);
         out.push(self.capabilities);
         out.extend_from_slice(&self.announce_seq.to_be_bytes());
         out.extend_from_slice(&self.timestamp_s.to_be_bytes());
+        out.extend_from_slice(&self.hop_anchor);
         out.push(ab.len() as u8);
         out.extend_from_slice(ab);
         out.extend_from_slice(&self.signature);
+        out.extend_from_slice(&self.hop_token);
         out
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, WireError> {
-        if buf.len() < 32 + 32 + 1 + 4 + 4 + 1 + 64 {
+        if buf.len() < 82 + 64 + 8 {
             return Err(WireError::MalformedPayload);
         }
         let mut ed25519_pub = [0u8; 32];
@@ -316,22 +421,29 @@ impl AnnouncePayload {
         let capabilities = buf[64];
         let announce_seq = u32::from_be_bytes([buf[65], buf[66], buf[67], buf[68]]);
         let timestamp_s = u32::from_be_bytes([buf[69], buf[70], buf[71], buf[72]]);
-        let alias_len = buf[73] as usize;
-        if alias_len > 24 || buf.len() != 74 + alias_len + 64 {
+        let mut hop_anchor = [0u8; 8];
+        hop_anchor.copy_from_slice(&buf[73..81]);
+        let alias_len = buf[81] as usize;
+        if alias_len > Self::MAX_ALIAS_BYTES || buf.len() != 82 + alias_len + 64 + 8 {
             return Err(WireError::MalformedPayload);
         }
-        let alias_str = core::str::from_utf8(&buf[74..74 + alias_len])
+        let alias_str = core::str::from_utf8(&buf[82..82 + alias_len])
             .map_err(|_| WireError::MalformedPayload)?;
+        let sig_start = 82 + alias_len;
         let mut signature = [0u8; 64];
-        signature.copy_from_slice(&buf[74 + alias_len..]);
+        signature.copy_from_slice(&buf[sig_start..sig_start + 64]);
+        let mut hop_token = [0u8; 8];
+        hop_token.copy_from_slice(&buf[sig_start + 64..sig_start + 72]);
         Ok(Self {
             ed25519_pub,
             x25519_pub,
             capabilities,
             announce_seq,
             timestamp_s,
+            hop_anchor,
             alias: String::from(alias_str),
             signature,
+            hop_token,
         })
     }
 }
@@ -345,7 +457,7 @@ impl AnnouncePayload {
 /// - **Explicit Sender & AAD Binding (`A-06`)**: Binds `(ephem_pub, sender_pub, recipient_pub, dh_es, dh_ss, aad)`
 ///   into the BLAKE3 XOF key schedule.
 pub const AEAD_OVERHEAD: usize = 32 + 16;
-pub const SIGNED_AEAD_OVERHEAD: usize = AEAD_OVERHEAD + 64;
+pub const SIGNED_AEAD_OVERHEAD: usize = AEAD_OVERHEAD + 4 + 64;
 
 pub fn seal_message(
     sender: &IdentityKeypair,
@@ -353,9 +465,13 @@ pub fn seal_message(
     caller_entropy: [u8; 32],
     aad: &[u8],
     plaintext: &[u8],
-) -> Vec<u8> {
-    let recipient_pk = X25519PublicKey::from(*recipient_x25519_pub);
+) -> Result<Vec<u8>, CryptoError> {
     let sender_pub = sender.x25519_public_bytes();
+    // Constant-time reflection guard (`P2-L8`, `§4 #7`).
+    if sender_pub.ct_eq(recipient_x25519_pub).unwrap_u8() == 1 {
+        return Err(CryptoError::InvalidPublicKey);
+    }
+    let recipient_pk = X25519PublicKey::from(*recipient_x25519_pub);
 
     // Synthetic hedged ephemeral scalar prevents two-time-pad / Poly1305 reuse under faulty caller entropy (A-01).
     let mut hedge = blake3::Hasher::new();
@@ -374,6 +490,12 @@ pub fn seal_message(
     let dh_es = ephem_secret.diffie_hellman(&recipient_pk);
     let dh_ss = sender.dh_secret.diffie_hellman(&recipient_pk);
 
+    // Constant-time rejection of low-order / non-contributory X25519 points (`P2-L8`, `§4 #7`).
+    let contrib = (dh_es.was_contributory() as u8) & (dh_ss.was_contributory() as u8);
+    if contrib == 0 {
+        return Err(CryptoError::InvalidPublicKey);
+    }
+
     let (key_bytes, nonce_bytes) = derive_aead_key_nonce(
         ephem_public.as_bytes(),
         &sender_pub,
@@ -387,13 +509,13 @@ pub fn seal_message(
     let mut buffer = plaintext.to_vec();
     let tag = cipher
         .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), aad, &mut buffer)
-        .expect("ChaCha20Poly1305 encryption invariant");
+        .map_err(|_| CryptoError::MalformedEnvelope)?;
 
     let mut out = Vec::with_capacity(AEAD_OVERHEAD + buffer.len());
     out.extend_from_slice(ephem_public.as_bytes());
     out.extend_from_slice(&buffer);
     out.extend_from_slice(tag.as_slice());
-    out
+    Ok(out)
 }
 
 pub fn open_message(
@@ -405,6 +527,10 @@ pub fn open_message(
     if envelope.len() < AEAD_OVERHEAD {
         return Err(CryptoError::MalformedEnvelope);
     }
+    let recipient_pub = recipient.x25519_public_bytes();
+    if sender_x25519_pub.ct_eq(&recipient_pub).unwrap_u8() == 1 {
+        return Err(CryptoError::InvalidPublicKey);
+    }
     let mut ephem_bytes = [0u8; 32];
     ephem_bytes.copy_from_slice(&envelope[..32]);
     let ephem_pk = X25519PublicKey::from(ephem_bytes);
@@ -412,11 +538,15 @@ pub fn open_message(
 
     let dh_es = recipient.dh_secret.diffie_hellman(&ephem_pk);
     let dh_ss = recipient.dh_secret.diffie_hellman(&sender_pk);
+    let contrib = (dh_es.was_contributory() as u8) & (dh_ss.was_contributory() as u8);
+    if contrib == 0 {
+        return Err(CryptoError::InvalidPublicKey);
+    }
 
     let (key_bytes, nonce_bytes) = derive_aead_key_nonce(
         &ephem_bytes,
         sender_x25519_pub,
-        &recipient.x25519_public_bytes(),
+        &recipient_pub,
         dh_es.as_bytes(),
         dh_ss.as_bytes(),
         aad,
@@ -433,23 +563,34 @@ pub fn open_message(
     Ok(buffer)
 }
 
-/// KCI-resistant authenticated E2EE wrapper (`A-06`) appending a 64-byte `Ed25519` sender signature
-/// so compromise of `recipient`'s static X25519 key cannot forge messages from verified contacts.
+/// KCI-resistant authenticated E2EE wrapper (`A-06`, `P2-42`) embedding `(timestamp_s: u32, ed25519_sig: [u8; 64])`
+/// *inside* the encrypted AEAD payload so passive RF observers see zero cleartext signatures while
+/// compromise of `recipient`'s static X25519 key cannot forge messages from `sender`.
 pub fn seal_signed_message(
     sender: &IdentityKeypair,
     recipient_x25519_pub: &[u8; 32],
     caller_entropy: [u8; 32],
     aad: &[u8],
+    timestamp_s: u32,
     plaintext: &[u8],
-) -> Vec<u8> {
-    let mut env = seal_message(sender, recipient_x25519_pub, caller_entropy, aad, plaintext);
-    let mut transcript = Vec::with_capacity(20 + aad.len() + env.len());
-    transcript.extend_from_slice(b"cellfall.kci.sig.v2:");
+) -> Result<Vec<u8>, CryptoError> {
+    let sender_ed = sender.ed25519_public_bytes();
+    let ts_bytes = timestamp_s.to_be_bytes();
+    let mut transcript = Vec::with_capacity(22 + aad.len() + 68 + plaintext.len());
+    transcript.extend_from_slice(b"cellfall.kci.inner.v2:");
+    transcript.extend_from_slice(&(aad.len() as u16).to_be_bytes());
     transcript.extend_from_slice(aad);
-    transcript.extend_from_slice(&env);
+    transcript.extend_from_slice(&sender_ed);
+    transcript.extend_from_slice(recipient_x25519_pub);
+    transcript.extend_from_slice(&ts_bytes);
+    transcript.extend_from_slice(plaintext);
     let sig = sender.sign(&transcript);
-    env.extend_from_slice(&sig);
-    env
+
+    let mut inner = Vec::with_capacity(68 + plaintext.len());
+    inner.extend_from_slice(&ts_bytes);
+    inner.extend_from_slice(&sig);
+    inner.extend_from_slice(plaintext);
+    seal_message(sender, recipient_x25519_pub, caller_entropy, aad, &inner)
 }
 
 pub fn open_signed_message(
@@ -457,26 +598,41 @@ pub fn open_signed_message(
     sender_ed25519_pub: &[u8; 32],
     sender_x25519_pub: &[u8; 32],
     aad: &[u8],
+    now_unix_s: Option<u32>,
     signed_envelope: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
     if signed_envelope.len() < SIGNED_AEAD_OVERHEAD {
         return Err(CryptoError::MalformedEnvelope);
     }
-    let split = signed_envelope.len() - 64;
-    let env = &signed_envelope[..split];
+    let inner = open_message(recipient, sender_x25519_pub, aad, signed_envelope)?;
+    if inner.len() < 68 {
+        return Err(CryptoError::MalformedEnvelope);
+    }
+    let ts_s = u32::from_be_bytes([inner[0], inner[1], inner[2], inner[3]]);
     let mut sig_bytes = [0u8; 64];
-    sig_bytes.copy_from_slice(&signed_envelope[split..]);
+    sig_bytes.copy_from_slice(&inner[4..68]);
+    let plaintext = &inner[68..];
 
     let vk = VerifyingKey::from_bytes(sender_ed25519_pub)
         .map_err(|_| CryptoError::InvalidPublicKey)?;
-    let mut transcript = Vec::with_capacity(20 + aad.len() + env.len());
-    transcript.extend_from_slice(b"cellfall.kci.sig.v2:");
+    let recip_pub = recipient.x25519_public_bytes();
+    let mut transcript = Vec::with_capacity(22 + aad.len() + 68 + plaintext.len());
+    transcript.extend_from_slice(b"cellfall.kci.inner.v2:");
+    transcript.extend_from_slice(&(aad.len() as u16).to_be_bytes());
     transcript.extend_from_slice(aad);
-    transcript.extend_from_slice(env);
+    transcript.extend_from_slice(sender_ed25519_pub);
+    transcript.extend_from_slice(&recip_pub);
+    transcript.extend_from_slice(&inner[0..4]);
+    transcript.extend_from_slice(plaintext);
     vk.verify(&transcript, &Signature::from_bytes(&sig_bytes))
         .map_err(|_| CryptoError::SignatureVerificationFailed)?;
 
-    open_message(recipient, sender_x25519_pub, aad, env)
+    if let Some(now) = now_unix_s {
+        if now >= 1_700_000_000 && (ts_s < 1_700_000_000 || now.abs_diff(ts_s) > 86_400) {
+            return Err(CryptoError::ReplayOrStaleMessage);
+        }
+    }
+    Ok(plaintext.to_vec())
 }
 
 fn derive_aead_key_nonce(
@@ -529,10 +685,11 @@ pub fn normalize_e164_phone(raw_phone: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// Computes a salted `32 KiB` Balloon memory-hard 16-byte commitment to an E.164 phone number (`A-04`).
+/// Computes a salted `64 KiB x 32-pass` (`67,584` compressions) Balloon memory-hard 16-byte pseudonymous
+/// commitment to an E.164 phone number (`A-04`, `P2-39`).
 pub fn compute_salted_phone_commit(phone_salt: &[u8; 16], raw_phone: &str) -> Option<[u8; 16]> {
     let norm = normalize_e164_phone(raw_phone)?;
-    let full = balloon_kdf_32k(b"cellfall.e164.commit.v2", phone_salt, &norm);
+    let full = balloon_kdf_params(2048, 32, b"cellfall.e164.commit.v2", phone_salt, &norm);
     let mut out = [0u8; 16];
     out.copy_from_slice(&full[..16]);
     Some(out)

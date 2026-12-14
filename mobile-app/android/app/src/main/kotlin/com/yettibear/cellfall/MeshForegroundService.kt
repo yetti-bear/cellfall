@@ -14,7 +14,7 @@ import android.os.IBinder
 /**
  * Persistent Android Foreground Service (`foregroundServiceType="connectedDevice"`) keeping
  * Dual-Role BLE GATT advertising/scanning and Wi-Fi Direct / UDP `19150` sockets alive when
- * the screen turns off during a regional grid blackout (`F-06`).
+ * the screen turns off or `MainActivity` is recreated/swiped during a regional grid blackout (`F-06`, `P2-26`).
  */
 class MeshForegroundService : Service() {
 
@@ -30,6 +30,7 @@ class MeshForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            CellFallTransportPlugin.peekInstance()?.shutdownFromService()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
             } else {
@@ -55,6 +56,10 @@ class MeshForegroundService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
         return START_STICKY
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
     }
 
     private fun ensureChannel() {
@@ -84,6 +89,11 @@ class MeshForegroundService : Service() {
         }
         val pendingIntent = PendingIntent.getActivity(this, 0, launchIntent, piFlags)
 
+        val stopIntent = Intent(this, MeshForegroundService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPendingIntent = PendingIntent.getService(this, 1, stopIntent, piFlags)
+
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
@@ -91,11 +101,23 @@ class MeshForegroundService : Service() {
             Notification.Builder(this)
         }
 
+        val stopAction = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Notification.Action.Builder(
+                null,
+                "Stop Radio",
+                stopPendingIntent,
+            ).build()
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Action(0, "Stop Radio", stopPendingIntent)
+        }
+
         return builder
             .setContentTitle("CellFall™ Emergency Radio Active")
             .setContentText(summary)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentIntent(pendingIntent)
+            .addAction(stopAction)
             .setOngoing(true)
             .build()
     }

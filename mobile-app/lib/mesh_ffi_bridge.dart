@@ -5,7 +5,17 @@ import 'dart:io';
 import 'package:ffi/ffi.dart';
 
 typedef _NodeNewNative = ffi.Pointer<ffi.Void> Function();
-typedef _NodeFromSeedNative = ffi.Pointer<ffi.Void> Function(ffi.Pointer<Utf8>);
+typedef _NodeFromPhraseNative = ffi.Pointer<ffi.Void> Function(ffi.Pointer<Utf8>);
+typedef _NodeFromSeedAndPhraseNative = ffi.Pointer<ffi.Void> Function(
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+  ffi.Uint32,
+);
+typedef _NodeFromSeedAndPhraseDart = ffi.Pointer<ffi.Void> Function(
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+  int,
+);
 typedef _NodeFreeNative = ffi.Void Function(ffi.Pointer<ffi.Void>);
 typedef _NodeFreeDart = void Function(ffi.Pointer<ffi.Void>);
 typedef _NodeInfoNative = ffi.Pointer<Utf8> Function(ffi.Pointer<ffi.Void>);
@@ -29,6 +39,13 @@ typedef _SealDmDart = ffi.Pointer<Utf8> Function(
 
 typedef _OpenDmNative = ffi.Pointer<Utf8> Function(
   ffi.Pointer<ffi.Void>,
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+);
+
+typedef _OpenSignedDmNative = ffi.Pointer<Utf8> Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<Utf8>,
   ffi.Pointer<Utf8>,
   ffi.Pointer<Utf8>,
 );
@@ -61,6 +78,10 @@ typedef _BuildSosDart = ffi.Pointer<Utf8> Function(
   ffi.Pointer<Utf8>,
 );
 
+typedef _BuildCustodySyncNative = ffi.Pointer<Utf8> Function(
+  ffi.Pointer<ffi.Void>,
+);
+
 typedef _InspectFrameNative = ffi.Pointer<Utf8> Function(
   ffi.Pointer<ffi.Void>,
   ffi.Pointer<Utf8>,
@@ -69,6 +90,17 @@ typedef _InspectFrameNative = ffi.Pointer<Utf8> Function(
 
 typedef _SignSmsRelayNative = ffi.Pointer<Utf8> Function(
   ffi.Pointer<ffi.Void>,
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+);
+
+typedef _VerifyBulletinNative = ffi.Pointer<Utf8> Function(
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+);
+
+typedef _VerifyDeliveryAckNative = ffi.Pointer<Utf8> Function(
+  ffi.Pointer<Utf8>,
   ffi.Pointer<Utf8>,
   ffi.Pointer<Utf8>,
 );
@@ -89,6 +121,7 @@ class NodeIdentityInfo {
   final String x25519PubHex;
   final String seedHex;
   final String transferPhrase;
+  final int announceSeq;
   final String bleServiceUuid;
   final String bleWriteCharUuid;
   final String bleNotifyCharUuid;
@@ -106,6 +139,7 @@ class NodeIdentityInfo {
     required this.x25519PubHex,
     required this.seedHex,
     required this.transferPhrase,
+    this.announceSeq = 1,
     this.bleServiceUuid = kDefaultBleServiceUuid,
     this.bleWriteCharUuid = kDefaultBleWriteCharUuid,
     this.bleNotifyCharUuid = kDefaultBleNotifyCharUuid,
@@ -116,10 +150,6 @@ class NodeIdentityInfo {
 }
 
 /// Fail-closed Dart FFI bridge to `libmesh_ffi` (`mesh-core` `#![no_std]` Rust engine).
-///
-/// Refuses to synthesize a shared static identity or transmit unencrypted `'2c000100...'`
-/// frames if the native library cannot be loaded (`F-01`), and supports restoring a persisted
-/// 32-byte CSPRNG identity seed across restarts (`F-08`).
 class CellFallMeshBridge {
   ffi.DynamicLibrary? _lib;
   ffi.Pointer<ffi.Void>? _handle;
@@ -128,17 +158,25 @@ class CellFallMeshBridge {
   _NodeInfoNative? _nodeInfo;
   _StrFreeDart? _strFree;
   _SealDmDart? _sealDm;
+  _SealDmDart? _sealSignedDm;
   _OpenDmNative? _openDm;
+  _OpenSignedDmNative? _openSignedDm;
   _BuildAnnounceDart? _buildAnnounce;
   _BuildSosDart? _buildSos;
+  _BuildCustodySyncNative? _buildCustodySync;
   _InspectFrameNative? _inspectFrame;
   _SignSmsRelayNative? _signSmsRelay;
+  _VerifyBulletinNative? _verifyBulletin;
+  _VerifyDeliveryAckNative? _verifyDeliveryAck;
 
   late final NodeIdentityInfo localNode;
 
   CellFallMeshBridge({
     String? explicitLibraryPath,
     String? seedHex,
+    String? transferPhrase,
+    int announceSeqFloor = 1,
+    bool restoreFromPhraseOnly = false,
     bool allowCandidateFallback = true,
   }) {
     final candidates = <String>[
@@ -173,8 +211,11 @@ class CellFallMeshBridge {
 
     final nodeNew = _lib!
         .lookupFunction<_NodeNewNative, _NodeNewNative>('cellfall_node_new_random');
-    final nodeFromSeed = _lib!.lookupFunction<_NodeFromSeedNative,
-        _NodeFromSeedNative>('cellfall_node_from_seed_hex');
+    final nodeFromPhrase = _lib!.lookupFunction<_NodeFromPhraseNative,
+        _NodeFromPhraseNative>('cellfall_node_from_phrase_utf8');
+    final nodeFromSeedAndPhrase = _lib!.lookupFunction<
+        _NodeFromSeedAndPhraseNative,
+        _NodeFromSeedAndPhraseDart>('cellfall_node_from_seed_and_phrase');
     _nodeFree =
         _lib!.lookupFunction<_NodeFreeNative, _NodeFreeDart>('cellfall_node_free');
     _nodeInfo = _lib!
@@ -183,21 +224,51 @@ class CellFallMeshBridge {
         _lib!.lookupFunction<_StrFreeNative, _StrFreeDart>('cellfall_string_free');
     _sealDm =
         _lib!.lookupFunction<_SealDmNative, _SealDmDart>('cellfall_seal_dm_hex');
+    _sealSignedDm = _lib!.lookupFunction<_SealDmNative, _SealDmDart>(
+        'cellfall_seal_signed_dm_hex');
     _openDm =
         _lib!.lookupFunction<_OpenDmNative, _OpenDmNative>('cellfall_open_dm_utf8');
+    _openSignedDm = _lib!.lookupFunction<_OpenSignedDmNative,
+        _OpenSignedDmNative>('cellfall_open_signed_dm_utf8');
     _buildAnnounce = _lib!.lookupFunction<_BuildAnnounceNative, _BuildAnnounceDart>(
         'cellfall_build_announce_hex');
     _buildSos =
         _lib!.lookupFunction<_BuildSosNative, _BuildSosDart>('cellfall_build_sos_hex');
+    _buildCustodySync = _lib!.lookupFunction<_BuildCustodySyncNative,
+        _BuildCustodySyncNative>('cellfall_build_custody_sync_hex');
     _inspectFrame = _lib!.lookupFunction<_InspectFrameNative, _InspectFrameNative>(
         'cellfall_inspect_frame_json');
     _signSmsRelay = _lib!.lookupFunction<_SignSmsRelayNative, _SignSmsRelayNative>(
         'cellfall_sign_sms_relay_json');
+    _verifyBulletin = _lib!.lookupFunction<_VerifyBulletinNative,
+        _VerifyBulletinNative>('cellfall_verify_bulletin_json');
+    _verifyDeliveryAck = _lib!.lookupFunction<_VerifyDeliveryAckNative,
+        _VerifyDeliveryAckNative>('cellfall_verify_delivery_ack_json');
 
-    if (seedHex != null && seedHex.trim().isNotEmpty) {
+    if (restoreFromPhraseOnly &&
+        transferPhrase != null &&
+        transferPhrase.trim().isNotEmpty) {
+      final pPtr = transferPhrase.trim().toNativeUtf8();
+      final restored = nodeFromPhrase(pPtr);
+      calloc.free(pPtr);
+      if (restored.address == 0) {
+        throw ArgumentError('Invalid 12-word transfer phrase passed to CellFallMeshBridge');
+      }
+      _handle = restored;
+    } else if (seedHex != null && seedHex.trim().isNotEmpty) {
       final seedPtr = seedHex.trim().toNativeUtf8();
-      final restored = nodeFromSeed(seedPtr);
+      final phrasePtr = (transferPhrase != null && transferPhrase.trim().isNotEmpty)
+          ? transferPhrase.trim().toNativeUtf8()
+          : ffi.nullptr.cast<Utf8>();
+      final restored = nodeFromSeedAndPhrase(
+        seedPtr,
+        phrasePtr,
+        announceSeqFloor < 1 ? 1 : announceSeqFloor,
+      );
       calloc.free(seedPtr);
+      if (phrasePtr.address != 0) {
+        calloc.free(phrasePtr);
+      }
       if (restored.address == 0) {
         throw ArgumentError('Invalid 32-byte hex seed passed to CellFallMeshBridge');
       }
@@ -210,11 +281,15 @@ class CellFallMeshBridge {
       throw StateError('Failed to allocate native FfiNodeHandle');
     }
 
+    localNode = _readNodeInfo();
+  }
+
+  NodeIdentityInfo _readNodeInfo() {
     final infoPtr = _nodeInfo!(_handle!);
     final map = jsonDecode(infoPtr.toDartString()) as Map<String, dynamic>;
     _strFree!(infoPtr);
 
-    localNode = NodeIdentityInfo(
+    return NodeIdentityInfo(
       brandName: (map['brandName'] as String?) ?? kBrandName,
       brandUpper: (map['brandUpper'] as String?) ?? kBrandUpper,
       destinationId: map['destinationId'] as String,
@@ -222,7 +297,8 @@ class CellFallMeshBridge {
       x25519PubHex: map['x25519PubHex'] as String,
       seedHex: map['seedHex'] as String,
       transferPhrase:
-          (map['transferPhrase'] as String?) ?? (map['quickPhrase'] as String),
+          (map['transferPhrase'] as String?) ?? (map['quickPhrase'] as String? ?? ''),
+      announceSeq: (map['announceSeq'] as num?)?.toInt() ?? 1,
       bleServiceUuid:
           (map['bleServiceUuid'] as String?) ?? kDefaultBleServiceUuid,
       bleWriteCharUuid:
@@ -236,10 +312,29 @@ class CellFallMeshBridge {
     );
   }
 
+  int currentAnnounceSeq() {
+    _ensureActive();
+    final infoPtr = _nodeInfo!(_handle!);
+    final map = jsonDecode(infoPtr.toDartString()) as Map<String, dynamic>;
+    _strFree!(infoPtr);
+    return (map['announceSeq'] as num?)?.toInt() ?? localNode.announceSeq;
+  }
+
   void _ensureActive() {
     if (_handle == null || _handle!.address == 0) {
       throw StateError('CellFallMeshBridge has been disposed');
     }
+  }
+
+  /// Extracts the big-endian `packet_id` (`u32` at Wire v2 header bytes 4..8, hex chars 8..16) from `wireHex`.
+  static int? extractPacketIdFromWireHex(String wireHex) {
+    if (wireHex.length < 16) return null;
+    final b0 = int.tryParse(wireHex.substring(8, 10), radix: 16);
+    final b1 = int.tryParse(wireHex.substring(10, 12), radix: 16);
+    final b2 = int.tryParse(wireHex.substring(12, 14), radix: 16);
+    final b3 = int.tryParse(wireHex.substring(14, 16), radix: 16);
+    if (b0 == null || b1 == null || b2 == null || b3 == null) return null;
+    return (((b0 << 24) | (b1 << 16) | (b2 << 8) | b3).toUnsigned(32));
   }
 
   String sealDirectMessage({
@@ -264,11 +359,49 @@ class CellFallMeshBridge {
     return hex;
   }
 
+  String sealSignedDirectMessage({
+    required String recipientDestHex,
+    required String recipientX25519Hex,
+    required String plaintext,
+    int qosLevel = 1,
+  }) {
+    _ensureActive();
+    final dstPtr = recipientDestHex.toNativeUtf8();
+    final rxPtr = recipientX25519Hex.toNativeUtf8();
+    final ptPtr = plaintext.toNativeUtf8();
+    final outPtr = _sealSignedDm!(_handle!, dstPtr, rxPtr, ptPtr, qosLevel);
+    final hex = outPtr.toDartString();
+    _strFree!(outPtr);
+    calloc.free(dstPtr);
+    calloc.free(rxPtr);
+    calloc.free(ptPtr);
+    if (hex.isEmpty) {
+      throw ArgumentError('Native mesh-ffi rejected sealSignedDirectMessage parameters');
+    }
+    return hex;
+  }
+
   String openDirectMessage({
     required String senderX25519Hex,
+    String? senderEd25519Hex,
     required String wireFrameHex,
   }) {
     _ensureActive();
+    if (senderEd25519Hex != null && senderEd25519Hex.isNotEmpty) {
+      final sedPtr = senderEd25519Hex.toNativeUtf8();
+      final sxPtr = senderX25519Hex.toNativeUtf8();
+      final wfPtr = wireFrameHex.toNativeUtf8();
+      final outPtr = _openSignedDm!(_handle!, sedPtr, sxPtr, wfPtr);
+      final pt = outPtr.toDartString();
+      _strFree!(outPtr);
+      calloc.free(sedPtr);
+      calloc.free(sxPtr);
+      calloc.free(wfPtr);
+      if (pt.isEmpty) {
+        throw StateError('KCI-signed AEAD verification or Ed25519 inner signature failed');
+      }
+      return pt;
+    }
     final sxPtr = senderX25519Hex.toNativeUtf8();
     final wfPtr = wireFrameHex.toNativeUtf8();
     final outPtr = _openDm!(_handle!, sxPtr, wfPtr);
@@ -279,10 +412,10 @@ class CellFallMeshBridge {
     return pt;
   }
 
-  /// Builds an Ed25519-signed `FrameType::Announce` wire frame (`Wire v2` + Micro-PoW).
+  /// Builds an Ed25519-signed + SEAD hop-chained `FrameType::Announce` wire frame (`Wire v2` + 16-bit PoW).
   String buildAnnounceHex({
     required String alias,
-    int capabilities = 0x12, // CAP_DTN_MAILBOX | CAP_HIGH_BW
+    int capabilities = 0x12,
   }) {
     _ensureActive();
     final aliasPtr = alias.toNativeUtf8();
@@ -293,8 +426,7 @@ class CellFallMeshBridge {
     return hex;
   }
 
-  /// Builds a `QoSClass::P0Sos` `FrameType::SosBroadcast` wire frame (`TriageCheckIn`).
-  /// Defaults to `(0, 0)` when no live GPS fix is available instead of fabricating coordinates (`F-02`).
+  /// Builds a signed, neighborhood-coarsened `QoSClass::P0Sos` `FrameType::SosBroadcast` wire frame (`P2-34`, `§4 #5`).
   String buildSosHex({
     required int triageCode,
     int latE6 = 0,
@@ -318,7 +450,16 @@ class CellFallMeshBridge {
     return hex;
   }
 
-  /// Builds an Ed25519-signed `tx_sms_relay` WebSocket payload (`cellfall.sms.v2`, `C-01`).
+  /// Builds a `packet_id`-bound Ed25519-signed `CustodySyncRequest` pull frame (`P2-16`, `§4 #12`).
+  String buildCustodySyncHex() {
+    _ensureActive();
+    final outPtr = _buildCustodySync!(_handle!);
+    final hex = outPtr.toDartString();
+    _strFree!(outPtr);
+    return hex;
+  }
+
+  /// Builds an Ed25519-signed + 16-bit Micro-PoW `tx_sms_relay` WebSocket payload (`cellfall.sms.v3`, `P2-19`, `P2-L9`).
   String buildSignedSmsRelayJson({
     required String toPhone,
     required String body,
@@ -334,7 +475,51 @@ class CellFallMeshBridge {
     return jsonStr;
   }
 
-  /// Decodes, verifies PoW/signature, deduplicates post-validation, and (if addressed to this node) decrypts an inbound `WireFrame`.
+  /// Verifies a `SignedBulletin v2` against a pinned gateway Ed25519 public key and returns ONLY
+  /// the authenticated UTF-8 bulletin text (`null` if signature/expiry invalid, `P2-22`).
+  String? verifyBulletin({
+    required String gatewayEd25519Hex,
+    required String signedPayloadHex,
+  }) {
+    _ensureActive();
+    final gwPtr = gatewayEd25519Hex.toNativeUtf8();
+    final payPtr = signedPayloadHex.toNativeUtf8();
+    final outPtr = _verifyBulletin!(gwPtr, payPtr);
+    final rawJson = outPtr.toDartString();
+    _strFree!(outPtr);
+    calloc.free(gwPtr);
+    calloc.free(payPtr);
+    final map = jsonDecode(rawJson) as Map<String, dynamic>;
+    if (map['valid'] == true) {
+      return map['verifiedText'] as String?;
+    }
+    return null;
+  }
+
+  /// Cryptographically verifies a 148-byte `DeliveryAckReceipt` against a stored outbound `WireFrame` (`P2-09`, `P2-12`).
+  int? verifyDeliveryAck({
+    required String receiptHex,
+    required String expectedRecipientDestHex,
+    required String storedWireHex,
+  }) {
+    _ensureActive();
+    final recPtr = receiptHex.toNativeUtf8();
+    final dstPtr = expectedRecipientDestHex.toNativeUtf8();
+    final wfPtr = storedWireHex.toNativeUtf8();
+    final outPtr = _verifyDeliveryAck!(recPtr, dstPtr, wfPtr);
+    final rawJson = outPtr.toDartString();
+    _strFree!(outPtr);
+    calloc.free(recPtr);
+    calloc.free(dstPtr);
+    calloc.free(wfPtr);
+    final map = jsonDecode(rawJson) as Map<String, dynamic>;
+    if (map['valid'] == true) {
+      return (map['ackedPacketId'] as num?)?.toInt();
+    }
+    return null;
+  }
+
+  /// Decodes, verifies PoW/signature, deduplicates post-validation across split rings, and decrypts inbound `WireFrame`s.
   Map<String, dynamic> inspectFrame({
     required String wireFrameHex,
     String knownSenderX25519Hex = '',

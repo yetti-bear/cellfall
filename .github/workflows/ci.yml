@@ -16,25 +16,37 @@ jobs:
           targets: wasm32-unknown-unknown,thumbv7em-none-eabihf
       - name: Enforce CellFall™ Trademark & GSM-7 SMS Rules
         run: ./scripts/check_trademark.sh
+      - name: Enforce Zero Oracle Route/Trust Seeding Helpers in mesh-core (EV-11)
+        run: |
+          if grep -rnE 'fn (seed_verified_route|set_trust_tier|install_route)\b' crates/mesh-core/src/ crates/mesh-sim/src/; then
+            echo "ERROR: Prohibited oracle route/trust seeding helper detected!"
+            exit 1
+          fi
+      - name: Install Xtensa ESP32-S3 Rust Toolchain & espflash
+        run: |
+          cargo install espup espflash --locked
+          espup install --targets esp32s3 --export-file "${HOME}/export-esp.sh"
       - name: Build <200KB WASM Captive-Portal & Verify E2EE
         run: ./web-portal/build_portal.sh
       - name: Run Core, Gateway, FFI, & SX1262 HAL Unit Tests
         run: |
           cargo test -p mesh-core -p mesh-gateway -p mesh-ffi
           cargo test --manifest-path firmware/hal-sx1262/Cargo.toml
-      - name: Verify Heltec V3 (ESP32-S3) & RAK4631 (nRF52840) BSP, Flash ROM & UF2 Packaging
+      - name: Verify Heltec V3 (Xtensa ESP32-S3 0xE9 Image) & RAK4631 (nRF52840 UF2) Firmware Packaging
         run: |
+          source "${HOME}/export-esp.sh"
           ./scripts/flash_heltec_v3.sh --check-only
           ./scripts/flash_rak4631.sh --check-only
           cargo check --manifest-path firmware/hal-sx1262/Cargo.toml --target thumbv7em-none-eabihf
-      - name: Run 1,000-Node RF Outage SLO Benchmark
-        run: cargo run --release -p mesh-sim -- --scenario all --assert-slos
-      - name: Build Native FFI & Run Flutter UI + Multi-Transport Integration Tests
+      - name: Run 1,000-Node RF Outage SLO Benchmark & Multi-Seed Robustness Tests
+        run: |
+          cargo test --release -p mesh-sim
+          cargo run --release -p mesh-sim -- --scenario all --assert-slos
+      - name: Install Flutter SDK
         uses: subosito/flutter-action@v2
         with:
           channel: stable
-      - name: Verify Flutter Analyze & 6-Test Transport Suite
+      - name: Verify Native FFI, Flutter Analyze, & 7-Test Transport Suite
         run: |
           cargo build --release -p mesh-ffi
           cd mobile-app && flutter pub get && flutter analyze && flutter test
-

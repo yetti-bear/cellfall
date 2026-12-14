@@ -19,14 +19,16 @@ pub const MAX_LORA_FRAGMENTS: u8 = 4;
 pub struct Millis(pub u64);
 
 impl Millis {
+    pub const fn from_ms(ms: u64) -> Self {
+        Self(ms)
+    }
+
+    pub const fn from_secs(secs: u64) -> Self {
+        Self(secs.saturating_mul(1000))
+    }
+
     pub const fn as_secs(self) -> u64 {
         self.0 / 1000
-    }
-}
-
-impl From<u64> for Millis {
-    fn from(ms: u64) -> Self {
-        Self(ms)
     }
 }
 
@@ -248,7 +250,9 @@ impl FrameHeader {
         out[0] = ((self.version & 0x03) << 6)
             | ((self.qos as u8 & 0x03) << 4)
             | (self.frame_type as u8 & 0x0F);
-        out[1] = ((self.hop_limit & 0x0F) << 4) | (self.hop_count & 0x0F);
+        let clamped_limit = self.hop_limit.min(15);
+        let clamped_count = self.hop_count.min(15);
+        out[1] = ((clamped_limit & 0x0F) << 4) | (clamped_count & 0x0F);
         let flags_and_len: u16 =
             (((self.flags.0 & 0x1F) as u16) << 11) | (self.payload_len & 0x07FF);
         out[2..4].copy_from_slice(&flags_and_len.to_be_bytes());
@@ -302,17 +306,27 @@ impl FrameHeader {
     }
 }
 
+fn immutable_pow_body(frame_type: FrameType, body_without_pow: &[u8]) -> &[u8] {
+    // Announce frames carry a trailing 8-byte SEAD per-hop hash-chain token that advances on each relay hop.
+    if frame_type == FrameType::Announce && body_without_pow.len() >= 8 {
+        &body_without_pow[..body_without_pow.len() - 8]
+    } else {
+        body_without_pow
+    }
+}
+
 /// Canonical Micro-PoW context binding immutable header fields (`source`, `destination`, `packet_id`, `qos`, `frame_type`)
-/// and `body_without_pow` so a single mined nonce cannot be reused across `packet_id`s or QoS tiers.
+/// and immutable `body_without_pow` so a single mined nonce cannot be reused across `packet_id`s or QoS tiers.
 pub fn compute_pow_context(header: &FrameHeader, body_without_pow: &[u8]) -> Vec<u8> {
-    let mut ctx = Vec::with_capacity(42 + body_without_pow.len());
+    let body = immutable_pow_body(header.frame_type, body_without_pow);
+    let mut ctx = Vec::with_capacity(42 + body.len());
     ctx.extend_from_slice(b"cf.pow2:");
     ctx.extend_from_slice(&header.source.0);
     ctx.extend_from_slice(&header.destination.0);
     ctx.extend_from_slice(&header.packet_id.to_be_bytes());
     ctx.push(header.qos as u8);
     ctx.push(header.frame_type as u8);
-    ctx.extend_from_slice(body_without_pow);
+    ctx.extend_from_slice(body);
     ctx
 }
 
@@ -338,13 +352,14 @@ impl WireFrame {
         if payload.len() > MAX_PAYLOAD_LEN {
             return Err(WireError::PayloadTooLarge(payload.len()));
         }
+        let pkt_body = immutable_pow_body(frame_type, &payload);
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"cellfall.pktid.v2");
         hasher.update(&source.0);
         hasher.update(&destination.0);
         hasher.update(&[frame_type as u8, qos as u8]);
         hasher.update(&nonce_salt.to_be_bytes());
-        hasher.update(&payload);
+        hasher.update(pkt_body);
         let digest = hasher.finalize();
         let hb = digest.as_bytes();
         let packet_id = u32::from_be_bytes([hb[0], hb[1], hb[2], hb[3]]);
@@ -480,6 +495,9 @@ pub fn fragment_payload(
     full_payload: &[u8],
     max_frame_mtu: usize,
 ) -> Result<Vec<WireFrame>, WireError> {
+    if full_payload.is_empty() {
+        return Err(WireError::MalformedPayload);
+    }
     let pow_reserve = if flags.contains(FrameFlags::HAS_POW) {
         4
     } else {
@@ -491,7 +509,7 @@ pub fn fragment_payload(
     if chunk_cap == 0 {
         return Err(WireError::BufferTooShort);
     }
-    let total_chunks = (full_payload.len() + chunk_cap - 1).max(1) / chunk_cap;
+    let total_chunks = (full_payload.len() + chunk_cap - 1) / chunk_cap;
     if max_frame_mtu <= LORA_MAX_FRAME_LEN && total_chunks > MAX_LORA_FRAGMENTS as usize {
         return Err(WireError::PayloadTooLarge(full_payload.len()));
     }
@@ -570,14 +588,18 @@ impl FragmentAssembler {
 
         let slice = &frag_payload[FRAG_META_LEN..];
 
-        // Evict expired bundles (> 120s old) or oldest entry if full / over byte cap.
+        // Evict expired bundles (> 120s old) or oldest entries until under count and byte caps (P2-L4).
         self.inflight
             .retain(|_, b| now_s.saturating_sub(b.created_s) <= 120);
         let key = (source, bundle_id);
-        let current_bytes: usize = self.inflight.values().map(|b| b.used_bytes).sum();
-        if (!self.inflight.contains_key(&key) && self.inflight.len() >= self.max_inflight)
-            || current_bytes + slice.len() > self.max_total_bytes
-        {
+        loop {
+            let current_bytes: usize = self.inflight.values().map(|b| b.used_bytes).sum();
+            let over_count =
+                !self.inflight.contains_key(&key) && self.inflight.len() >= self.max_inflight;
+            let over_bytes = current_bytes + slice.len() > self.max_total_bytes;
+            if (!over_count && !over_bytes) || self.inflight.is_empty() {
+                break;
+            }
             if let Some(oldest_key) = self
                 .inflight
                 .iter()
@@ -585,6 +607,8 @@ impl FragmentAssembler {
                 .map(|(k, _)| *k)
             {
                 self.inflight.remove(&oldest_key);
+            } else {
+                break;
             }
         }
 
@@ -617,7 +641,18 @@ impl FragmentAssembler {
     }
 }
 
-/// Structured emergency check-in / triage status (`<= 111 bytes` compact binary encoding).
+/// Coarsens a micro-degree (`1e-6°`) latitude or longitude to a `0.01°` (`~1.1 km`) neighborhood grid
+/// so cleartext `"I'm OKAY"` / privacy-preserving broadcasts never reveal a home street address.
+pub const fn coarsen_coord_e6(coord_e6: i32) -> i32 {
+    let step = 10_000i32;
+    if coord_e6 >= 0 {
+        ((coord_e6 + step / 2) / step) * step
+    } else {
+        ((coord_e6 - step / 2) / step) * step
+    }
+}
+
+/// Structured emergency check-in / triage status supporting stateless self-authenticating `Ed25519` sender signatures (`P2-17`, `P2-34`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TriageCode {
@@ -639,6 +674,18 @@ impl TriageCode {
     }
 }
 
+/// Optional `128-byte` self-authenticating signature block appended to `TriageCheckIn` when `SIGNED_FLAG` (`0x80`) is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriageAuth {
+    pub ed25519_pub: [u8; 32],
+    pub x25519_pub: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+impl TriageAuth {
+    pub const LEN: usize = 32 + 32 + 64; // 128 bytes
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriageCheckIn {
     pub code: TriageCode,
@@ -647,26 +694,164 @@ pub struct TriageCheckIn {
     pub timestamp_s: u32,
     pub battery_pct: u8,
     pub note: String,
+    pub auth: Option<TriageAuth>,
 }
 
 impl TriageCheckIn {
+    pub const SIGNED_FLAG: u8 = 0x80;
     pub const MAX_NOTE_BYTES: usize = 96;
+    /// Max UTF-8 note bytes in a single unfragmented `220 B` LoRa signed `SosBroadcast` (`15 + 25 + 128 + 4 PoW = 172 B`).
+    pub const MAX_SIGNED_LORA_NOTE_BYTES: usize = 25;
+
+    pub fn new_unsigned(
+        code: TriageCode,
+        lat_e6: i32,
+        lon_e6: i32,
+        timestamp_s: u32,
+        battery_pct: u8,
+        note: String,
+    ) -> Self {
+        Self {
+            code,
+            lat_e6,
+            lon_e6,
+            timestamp_s,
+            battery_pct,
+            note,
+            auth: None,
+        }
+    }
+
+    /// Creates and signs a self-authenticating `TriageCheckIn` truncated cleanly to `max_note_bytes` on a UTF-8 char boundary.
+    pub fn new_signed(
+        signer: &crate::crypto::IdentityKeypair,
+        code: TriageCode,
+        lat_e6: i32,
+        lon_e6: i32,
+        timestamp_s: u32,
+        battery_pct: u8,
+        raw_note: &str,
+        max_note_bytes: usize,
+    ) -> Self {
+        let cap = max_note_bytes.min(Self::MAX_NOTE_BYTES);
+        let mut note_len = raw_note.len().min(cap);
+        while note_len > 0 && !raw_note.is_char_boundary(note_len) {
+            note_len -= 1;
+        }
+        let clean_note = String::from(&raw_note[..note_len]);
+        let clamped_batt = battery_pct.min(100);
+        let ed25519_pub = signer.ed25519_public_bytes();
+        let x25519_pub = signer.x25519_public_bytes();
+        let transcript = Self::signing_body(
+            signer.destination_id(),
+            code,
+            lat_e6,
+            lon_e6,
+            timestamp_s,
+            clamped_batt,
+            clean_note.as_bytes(),
+        );
+        let signature = signer.sign(&transcript);
+        Self {
+            code,
+            lat_e6,
+            lon_e6,
+            timestamp_s,
+            battery_pct: clamped_batt,
+            note: clean_note,
+            auth: Some(TriageAuth {
+                ed25519_pub,
+                x25519_pub,
+                signature,
+            }),
+        }
+    }
+
+    fn signing_body(
+        source: DestinationId,
+        code: TriageCode,
+        lat_e6: i32,
+        lon_e6: i32,
+        timestamp_s: u32,
+        battery_pct: u8,
+        note_bytes: &[u8],
+    ) -> Vec<u8> {
+        let mut v = Vec::with_capacity(18 + 16 + 15 + note_bytes.len());
+        v.extend_from_slice(b"cellfall.triage.v2");
+        v.extend_from_slice(&source.0);
+        v.push((code as u8) | Self::SIGNED_FLAG);
+        v.extend_from_slice(&lat_e6.to_be_bytes());
+        v.extend_from_slice(&lon_e6.to_be_bytes());
+        v.extend_from_slice(&timestamp_s.to_be_bytes());
+        v.push(battery_pct.min(100));
+        v.push(note_bytes.len() as u8);
+        v.extend_from_slice(note_bytes);
+        v
+    }
+
+    /// Verifies that `self.auth` is present, derives to `claimed_source`, and carries a valid `Ed25519` signature.
+    pub fn verify_signature(&self, claimed_source: DestinationId) -> bool {
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        let Some(ref auth) = self.auth else {
+            return false;
+        };
+        if crate::crypto::compute_destination_id(&auth.ed25519_pub, &auth.x25519_pub)
+            != claimed_source
+        {
+            return false;
+        }
+        let Ok(vk) = VerifyingKey::from_bytes(&auth.ed25519_pub) else {
+            return false;
+        };
+        let transcript = Self::signing_body(
+            claimed_source,
+            self.code,
+            self.lat_e6,
+            self.lon_e6,
+            self.timestamp_s,
+            self.battery_pct,
+            self.note.as_bytes(),
+        );
+        vk.verify(&transcript, &Signature::from_bytes(&auth.signature))
+            .is_ok()
+    }
 
     pub fn encode(&self) -> Vec<u8> {
-        // UTF-8 safe char-boundary truncation so non-ASCII emergency notes never fail decode (F-09).
-        let mut note_len = self.note.len().min(Self::MAX_NOTE_BYTES);
+        // UTF-8 safe char-boundary truncation so non-ASCII emergency notes never slice mid-codepoint (F-09).
+        let max_b = if self.auth.is_some() {
+            Self::MAX_NOTE_BYTES
+        } else {
+            Self::MAX_NOTE_BYTES
+        };
+        let mut note_len = self.note.len().min(max_b);
         while note_len > 0 && !self.note.is_char_boundary(note_len) {
             note_len -= 1;
         }
         let note_bytes = &self.note.as_bytes()[..note_len];
-        let mut out = Vec::with_capacity(15 + note_len);
-        out.push(self.code as u8);
+        let auth_extra = if self.auth.is_some() {
+            TriageAuth::LEN
+        } else {
+            0
+        };
+        let mut out = Vec::with_capacity(15 + note_len + auth_extra);
+        let code_byte = (self.code as u8)
+            | if self.auth.is_some() {
+                Self::SIGNED_FLAG
+            } else {
+                0
+            };
+        out.push(code_byte);
         out.extend_from_slice(&self.lat_e6.to_be_bytes());
         out.extend_from_slice(&self.lon_e6.to_be_bytes());
         out.extend_from_slice(&self.timestamp_s.to_be_bytes());
         out.push(self.battery_pct.min(100));
         out.push(note_len as u8);
         out.extend_from_slice(note_bytes);
+        if let Some(ref auth) = self.auth {
+            out.extend_from_slice(&auth.ed25519_pub);
+            out.extend_from_slice(&auth.x25519_pub);
+            out.extend_from_slice(&auth.signature);
+        }
         out
     }
 
@@ -674,17 +859,36 @@ impl TriageCheckIn {
         if buf.len() < 15 {
             return Err(WireError::MalformedPayload);
         }
-        let code = TriageCode::from_u8(buf[0]).ok_or(WireError::MalformedPayload)?;
+        let is_signed = (buf[0] & Self::SIGNED_FLAG) != 0;
+        let code = TriageCode::from_u8(buf[0] & !Self::SIGNED_FLAG)
+            .ok_or(WireError::MalformedPayload)?;
         let lat_e6 = i32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
         let lon_e6 = i32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]);
         let timestamp_s = u32::from_be_bytes([buf[9], buf[10], buf[11], buf[12]]);
-        let battery_pct = buf[13];
+        let battery_pct = buf[13].min(100);
         let note_len = buf[14] as usize;
-        if note_len > Self::MAX_NOTE_BYTES || buf.len() < 15 + note_len {
+        let expected_len = 15 + note_len + if is_signed { TriageAuth::LEN } else { 0 };
+        if note_len > Self::MAX_NOTE_BYTES || buf.len() != expected_len {
             return Err(WireError::MalformedPayload);
         }
         // Lossy UTF-8 fallback guarantees a corrupted RF bit in a note never drops a life-safety SOS.
         let note = String::from_utf8_lossy(&buf[15..15 + note_len]).into_owned();
+        let auth = if is_signed {
+            let base = 15 + note_len;
+            let mut ed25519_pub = [0u8; 32];
+            ed25519_pub.copy_from_slice(&buf[base..base + 32]);
+            let mut x25519_pub = [0u8; 32];
+            x25519_pub.copy_from_slice(&buf[base + 32..base + 64]);
+            let mut signature = [0u8; 64];
+            signature.copy_from_slice(&buf[base + 64..base + 128]);
+            Some(TriageAuth {
+                ed25519_pub,
+                x25519_pub,
+                signature,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             code,
             lat_e6,
@@ -692,6 +896,7 @@ impl TriageCheckIn {
             timestamp_s,
             battery_pct,
             note,
+            auth,
         })
     }
 }

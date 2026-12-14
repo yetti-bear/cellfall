@@ -7,6 +7,15 @@ import 'package:flutter/services.dart';
 
 import 'mesh_ffi_bridge.dart';
 
+/// Thrown when an existing persisted node-state file is corrupt/unreadable so the app fails closed
+/// (`P2-25`) rather than silently overwriting the citizen's cryptographic identity.
+class CorruptNodeStateException implements Exception {
+  final String message;
+  const CorruptNodeStateException(this.message);
+  @override
+  String toString() => 'CorruptNodeStateException: $message';
+}
+
 class MeshContact {
   final String alias;
   final String destHex;
@@ -47,6 +56,69 @@ class MeshContact {
   }
 }
 
+class PendingDtnOutboxItem {
+  final int packetId;
+  final String recipientDestHex;
+  final bool isBroadcast;
+  final String wireHex;
+  final int createdAtS;
+  int lastAttemptS;
+  int attempts;
+
+  PendingDtnOutboxItem({
+    required this.packetId,
+    required this.recipientDestHex,
+    required this.isBroadcast,
+    required this.wireHex,
+    required this.createdAtS,
+    required this.lastAttemptS,
+    this.attempts = 0,
+  });
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'packetId': packetId,
+        'recipientDestHex': recipientDestHex,
+        'isBroadcast': isBroadcast,
+        'wireHex': wireHex,
+        'createdAtS': createdAtS,
+        'lastAttemptS': lastAttemptS,
+        'attempts': attempts,
+      };
+
+  static PendingDtnOutboxItem? fromJson(dynamic raw) {
+    if (raw is String && raw.isNotEmpty) {
+      final pid = CellFallMeshBridge.extractPacketIdFromWireHex(raw) ?? 0;
+      final dst = raw.length >= 64 ? raw.substring(32, 64).toLowerCase() : '';
+      final nowS = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      return PendingDtnOutboxItem(
+        packetId: pid,
+        recipientDestHex: dst,
+        isBroadcast: dst == 'ffffffffffffffffffffffffffffffff',
+        wireHex: raw,
+        createdAtS: nowS,
+        lastAttemptS: 0,
+      );
+    }
+    if (raw is Map) {
+      final wireHex = raw['wireHex'] as String? ?? '';
+      if (wireHex.isEmpty) return null;
+      final nowS = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      return PendingDtnOutboxItem(
+        packetId: (raw['packetId'] as num?)?.toInt() ??
+            (CellFallMeshBridge.extractPacketIdFromWireHex(wireHex) ?? 0),
+        recipientDestHex:
+            (raw['recipientDestHex'] as String? ?? '').toLowerCase(),
+        isBroadcast: (raw['isBroadcast'] as bool?) ?? false,
+        wireHex: wireHex,
+        createdAtS: (raw['createdAtS'] as num?)?.toInt() ?? nowS,
+        lastAttemptS: (raw['lastAttemptS'] as num?)?.toInt() ?? 0,
+        attempts: (raw['attempts'] as num?)?.toInt() ?? 0,
+      );
+    }
+    return null;
+  }
+}
+
 class WifiDirectPeerInfo {
   final String deviceName;
   final String deviceAddress;
@@ -75,92 +147,144 @@ class UdpPeerEndpoint {
   int get hashCode => Object.hash(address.address, port);
 }
 
-/// Atomic local node-seed and DTN outbox persistence helper (`F-08`).
+/// Fail-closed atomic local node-seed, transfer-phrase, and DTN outbox persistence helper (`F-08`, `P2-09`, `P2-25`, `P2-33`).
 class MeshLocalStore {
   static const int maxPersistedDtnFrames = 128;
 
   static CellFallMeshBridge loadOrCreateBridge({
     File? stateFile,
     String? explicitLibraryPath,
+    String? keystoreSeedHex,
+    String? keystorePhrase,
+    bool omitPlaintextSeed = false,
   }) {
-    String? savedSeedHex;
-    List<String> existingDtn = const <String>[];
+    String? savedSeedHex = keystoreSeedHex;
+    String? savedPhrase = keystorePhrase;
+    int savedAnnounceSeq = 1;
+    List<PendingDtnOutboxItem> existingDtn = const <PendingDtnOutboxItem>[];
+
     if (stateFile != null && stateFile.existsSync()) {
+      final Map<String, dynamic> decoded;
       try {
-        final decoded =
-            jsonDecode(stateFile.readAsStringSync()) as Map<String, dynamic>;
+        final rawText = stateFile.readAsStringSync();
+        final parsed = jsonDecode(rawText);
+        if (parsed is! Map<String, dynamic>) {
+          throw const CorruptNodeStateException('State JSON root is not an object');
+        }
+        decoded = parsed;
+      } catch (e) {
+        if (e is CorruptNodeStateException) rethrow;
+        throw CorruptNodeStateException('Failed parsing ${stateFile.path}: $e');
+      }
+
+      if (savedSeedHex == null) {
+        final keystoreSealed = (decoded['keystoreSealed'] as bool?) ?? false;
         final candidate = decoded['seedHex'] as String?;
-        if (candidate != null && candidate.length == 64) {
-          savedSeedHex = candidate;
+        if (keystoreSealed && candidate == null) {
+          throw CorruptNodeStateException(
+            'AndroidKeyStore seed vault missing for sealed state ${stateFile.path} — refusing silent key reset',
+          );
         }
-        final rawOutbox = decoded['pendingDtnWireHex'];
-        if (rawOutbox is List) {
-          existingDtn = rawOutbox.whereType<String>().toList();
+        if (candidate == null ||
+            candidate.length != 64 ||
+            !RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(candidate)) {
+          throw CorruptNodeStateException(
+            'Invalid or corrupt 32-byte seedHex in ${stateFile.path} — refusing silent key reset',
+          );
         }
-      } catch (_) {}
+        savedSeedHex = candidate;
+        savedPhrase = decoded['transferPhrase'] as String?;
+      }
+      savedAnnounceSeq = (decoded['announceSeq'] as num?)?.toInt() ?? 1;
+
+      final rawOutbox = decoded['pendingDtnEntries'] ?? decoded['pendingDtnWireHex'];
+      if (rawOutbox is List) {
+        existingDtn = rawOutbox
+            .map(PendingDtnOutboxItem.fromJson)
+            .whereType<PendingDtnOutboxItem>()
+            .take(maxPersistedDtnFrames)
+            .toList();
+      }
     }
 
     final bridge = CellFallMeshBridge(
       explicitLibraryPath: explicitLibraryPath,
       seedHex: savedSeedHex,
+      transferPhrase: savedPhrase,
+      announceSeqFloor: savedAnnounceSeq,
     );
 
     if (stateFile != null && savedSeedHex == null) {
       saveState(
         stateFile: stateFile,
         seedHex: bridge.localNode.seedHex,
-        pendingDtnWireHex: existingDtn,
+        transferPhrase: bridge.localNode.transferPhrase,
+        announceSeq: bridge.localNode.announceSeq,
+        pendingOutbox: existingDtn,
+        omitPlaintextSeed: omitPlaintextSeed,
       );
     }
     return bridge;
   }
 
-  static List<String> loadPendingDtnOutbox(File? stateFile) {
+  static List<PendingDtnOutboxItem> loadPendingDtnOutbox(File? stateFile) {
     if (stateFile == null || !stateFile.existsSync()) {
-      return <String>[];
+      return <PendingDtnOutboxItem>[];
     }
     try {
       final decoded =
           jsonDecode(stateFile.readAsStringSync()) as Map<String, dynamic>;
-      final list = decoded['pendingDtnWireHex'];
+      final list = decoded['pendingDtnEntries'] ?? decoded['pendingDtnWireHex'];
       if (list is List) {
         return list
-            .whereType<String>()
-            .where((h) => h.isNotEmpty)
+            .map(PendingDtnOutboxItem.fromJson)
+            .whereType<PendingDtnOutboxItem>()
             .take(maxPersistedDtnFrames)
             .toList();
       }
     } catch (_) {}
-    return <String>[];
+    return <PendingDtnOutboxItem>[];
   }
 
   static void saveState({
     required File stateFile,
     required String seedHex,
-    required List<String> pendingDtnWireHex,
+    required String transferPhrase,
+    required int announceSeq,
+    required List<PendingDtnOutboxItem> pendingOutbox,
+    bool omitPlaintextSeed = false,
   }) {
     try {
       stateFile.parent.createSync(recursive: true);
-      final bounded = pendingDtnWireHex.length > maxPersistedDtnFrames
-          ? pendingDtnWireHex.sublist(
-              pendingDtnWireHex.length - maxPersistedDtnFrames)
-          : pendingDtnWireHex;
-      final payload = jsonEncode(<String, dynamic>{
-        'version': 2,
-        'seedHex': seedHex,
-        'pendingDtnWireHex': bounded,
-      });
+      final bounded = pendingOutbox.length > maxPersistedDtnFrames
+          ? pendingOutbox.sublist(pendingOutbox.length - maxPersistedDtnFrames)
+          : pendingOutbox;
+      final map = <String, dynamic>{
+        'version': 3,
+        'keystoreSealed': omitPlaintextSeed,
+        'announceSeq': announceSeq,
+        'pendingDtnEntries': bounded.map((e) => e.toJson()).toList(),
+        'pendingDtnWireHex': bounded.map((e) => e.wireHex).toList(),
+      };
+      if (!omitPlaintextSeed) {
+        map['seedHex'] = seedHex;
+        map['transferPhrase'] = transferPhrase;
+      }
+      final payload = jsonEncode(map);
       final tmp = File('${stateFile.path}.tmp');
       tmp.writeAsStringSync(payload, flush: true);
+      if (!Platform.isWindows) {
+        try {
+          Process.runSync('chmod', <String>['600', tmp.path]);
+        } catch (_) {}
+      }
       tmp.renameSync(stateFile.path);
     } catch (_) {}
   }
 }
 
-/// Multi-transport physical mesh coordinator unifying:
-/// 1. Native Android Dual-Role BLE GATT (`MethodChannel` / `EventChannel`).
-/// 2. Native Android Wi-Fi Direct (`WifiP2pManager`) + Local Subnet UDP `19150` datagram bus.
-/// 3. `192.168.4.1` `Heltec V3` Pocket & Home Relay / `mesh-gateway` WebSocket sync (`/ws`).
+/// Multi-transport physical mesh coordinator unifying Dual-Role Android BLE GATT,
+/// Wi-Fi Direct + UDP `19150` datagram bus, and `192.168.4.1` Relay WebSocket sync.
 class MeshTransportController extends ChangeNotifier {
   static const MethodChannel _methodChannel =
       MethodChannel('com.yettibear.cellfall/transport');
@@ -169,6 +293,12 @@ class MeshTransportController extends ChangeNotifier {
 
   static const int maxUdpPeers = 64;
   static const int maxPendingDtnFrames = 128;
+  static const int maxContacts = 256;
+  static const int maxMessages = 200;
+  static const int maxUdpFrameBytes = 1400;
+  static const int maxUdpPacketsPerIpPer5s = 24;
+  static const int dtnRetryIntervalSeconds = 28;
+  static const int dtnTtlSeconds = 24 * 3600;
 
   final CellFallMeshBridge bridge;
   final File? persistenceFile;
@@ -198,10 +328,15 @@ class MeshTransportController extends ChangeNotifier {
   int activeRepeaters = 0;
   int smsQuotaLeft = 3;
 
-  // Persistent store-and-forward local DTN outbox (`F-08`)
-  final List<String> pendingDtnWireHex = <String>[];
+  // Pinned gateway Ed25519 bulletin signer (`P2-22`: never overwritten by `demoMode`)
+  String? _pinnedGatewayEd25519Hex;
+  String? _ephemeralDemoGatewayEd25519Hex;
 
-  // Contacts, messages, bulletins, and wire telemetry (`F-13`: clean in production, `[DEMO]`-gated in demoMode)
+  // Persistent store-and-forward local DTN outbox retained until verified `DeliveryAckReceipt` (`P2-09`)
+  final List<PendingDtnOutboxItem> _pendingOutbox = <PendingDtnOutboxItem>[];
+  List<String> get pendingDtnWireHex =>
+      List<String>.unmodifiable(_pendingOutbox.map((e) => e.wireHex));
+
   final List<MeshContact> contacts = <MeshContact>[];
   final List<String> messages = <String>[];
 
@@ -212,8 +347,11 @@ class MeshTransportController extends ChangeNotifier {
   StreamSubscription<dynamic>? _androidEventsSub;
   RawDatagramSocket? _udpSocket;
   final Set<UdpPeerEndpoint> _udpPeers = <UdpPeerEndpoint>{};
+  final Map<String, List<int>> _udpIpRateBuckets = <String, List<int>>{};
   WebSocket? _relayWs;
   StreamSubscription<dynamic>? _relayWsSub;
+  Timer? _dtnArqTimer;
+  int _lastCustodySyncS = 0;
   bool _disposed = false;
 
   MeshTransportController({
@@ -224,10 +362,15 @@ class MeshTransportController extends ChangeNotifier {
     this.demoMode = false,
   }) : relayWsUrl =
             initialRelayWsUrl ?? 'ws://${bridge.localNode.relayCaptiveHost}/ws' {
-    pendingDtnWireHex.addAll(MeshLocalStore.loadPendingDtnOutbox(persistenceFile));
+    _pendingOutbox.addAll(MeshLocalStore.loadPendingDtnOutbox(persistenceFile));
     if (persistenceFile != null) {
       _persistLocalState();
     }
+
+    _dtnArqTimer = Timer.periodic(
+      const Duration(seconds: 15),
+      (_) => unawaited(_flushPendingDtnOutbox()),
+    );
 
     if (demoMode) {
       channelUtilPct = 7;
@@ -252,7 +395,7 @@ class MeshTransportController extends ChangeNotifier {
           seniorSubtitle: 'Routes automatically via neighborhood satellite text',
           verified: true,
           isOutOfTownSms: true,
-          smsPhone: '+15035550199',
+          smsPhone: '+15035550142',
         ),
         MeshContact(
           alias: '[DEMO] Dan (Neighbor — Apt 4B)',
@@ -264,14 +407,33 @@ class MeshTransportController extends ChangeNotifier {
           verified: false,
         ),
       ]);
-      messages.addAll(const <String>[
-        '[DEMO] USGS / Multnomah EM: Burnside & Morrison bridges closed. Water & medical triage open at Lincoln High.',
+      _pushMessage(
         '[DEMO] Maya Lin (Family — Verified): Cell service is out across town—let us know your status over CellFall™!',
-      ]);
+      );
+      _pushMessage(
+        '[DEMO] USGS / Multnomah EM: Burnside & Morrison bridges closed. Water & medical triage open at Lincoln High.',
+      );
     } else {
-      messages.add(
+      _pushMessage(
         'CellFall™ Off-Grid Radio ready. Enable BLE, Wi-Fi Direct, or sync with a 192.168.4.1 Relay to discover nearby contacts.',
       );
+    }
+  }
+
+  static int _unixNowS() => DateTime.now().millisecondsSinceEpoch ~/ 1000;
+
+  /// P2-28: Appends to `messages` while enforcing a strict `<= 200` message ring cap.
+  void _pushMessage(String line, {bool atTop = true}) {
+    if (atTop) {
+      messages.insert(0, line);
+      while (messages.length > maxMessages) {
+        messages.removeLast();
+      }
+    } else {
+      messages.add(line);
+      while (messages.length > maxMessages) {
+        messages.removeAt(0);
+      }
     }
   }
 
@@ -281,11 +443,107 @@ class MeshTransportController extends ChangeNotifier {
     MeshLocalStore.saveState(
       stateFile: file,
       seedHex: bridge.localNode.seedHex,
-      pendingDtnWireHex: pendingDtnWireHex,
+      transferPhrase: bridge.localNode.transferPhrase,
+      announceSeq: bridge.currentAnnounceSeq(),
+      pendingOutbox: _pendingOutbox,
+      omitPlaintextSeed: Platform.isAndroid,
     );
+    if (Platform.isAndroid) {
+      // Seal seed inside AndroidKeyStore hardware-backed AES-GCM vault (`P2-25`).
+      unawaited(_sealSeedInAndroidKeystore());
+    }
   }
 
-  void _recordUdpPeer(InternetAddress address, int port) {
+  Future<void> _sealSeedInAndroidKeystore() async {
+    try {
+      await _methodChannel.invokeMethod<bool>(
+        'sealIdentitySeed',
+        <String, dynamic>{
+          'seedHex': bridge.localNode.seedHex,
+          'transferPhrase': bridge.localNode.transferPhrase,
+        },
+      );
+    } catch (_) {}
+  }
+
+  /// Queries Android's internal `context.filesDir` via `MethodChannel` so Android state never writes to `$HOME` or `/tmp` (`P2-25`).
+  static Future<File> resolvePlatformStateFile() async {
+    if (Platform.isAndroid) {
+      try {
+        final info = await _methodChannel
+            .invokeMapMethod<String, dynamic>('getSecureStorageInfo');
+        final filesDir = info?['filesDir'] as String?;
+        if (filesDir != null && filesDir.isNotEmpty) {
+          return File('$filesDir/cellfall_node_state_v3.json');
+        }
+      } catch (_) {}
+    }
+    final stateDir = Platform.environment['HOME'] ?? Directory.systemTemp.path;
+    return File('$stateDir/.cellfall_node_state.json');
+  }
+
+  /// Opens or initializes the citizen's cryptographic node identity via AndroidKeyStore AES-256-GCM
+  /// on Android (zero plaintext seed in `cellfall_node_state_v3.json`, `P2-25`) or `0600` local file on desktop.
+  static Future<CellFallMeshBridge> loadOrCreateAndroidAwareBridge({
+    File? stateFile,
+  }) async {
+    String? ksSeed;
+    String? ksPhrase;
+    if (Platform.isAndroid) {
+      try {
+        final vault = await _methodChannel
+            .invokeMapMethod<String, dynamic>('openIdentitySeed');
+        if (vault != null && vault['exists'] == true) {
+          ksSeed = vault['seedHex'] as String?;
+          ksPhrase = vault['transferPhrase'] as String?;
+        }
+      } on PlatformException catch (e) {
+        if (e.code == 'CORRUPT_SEED_VAULT') {
+          throw CorruptNodeStateException(
+            'AndroidKeyStore seed vault failed integrity verification (${e.message})',
+          );
+        }
+      }
+    }
+
+    final bridge = MeshLocalStore.loadOrCreateBridge(
+      stateFile: stateFile,
+      keystoreSeedHex: ksSeed,
+      keystorePhrase: ksPhrase,
+      omitPlaintextSeed: Platform.isAndroid,
+    );
+
+    if (Platform.isAndroid && ksSeed == null) {
+      try {
+        await _methodChannel.invokeMethod<bool>(
+          'sealIdentitySeed',
+          <String, dynamic>{
+            'seedHex': bridge.localNode.seedHex,
+            'transferPhrase': bridge.localNode.transferPhrase,
+          },
+        );
+      } catch (_) {}
+      if (stateFile != null) {
+        MeshLocalStore.saveState(
+          stateFile: stateFile,
+          seedHex: bridge.localNode.seedHex,
+          transferPhrase: bridge.localNode.transferPhrase,
+          announceSeq: bridge.localNode.announceSeq,
+          pendingOutbox: MeshLocalStore.loadPendingDtnOutbox(stateFile),
+          omitPlaintextSeed: true,
+        );
+      }
+    }
+    return bridge;
+  }
+
+  @visibleForTesting
+  int get authenticatedUdpPeerCount => _udpPeers.length;
+
+  @visibleForTesting
+  void injectRelayWsJsonForTest(String rawJson) => _handleRelayWsMessage(rawJson);
+
+  void _recordAuthenticatedUdpPeer(InternetAddress address, int port) {
     final ep = UdpPeerEndpoint(address, port);
     if (_udpPeers.contains(ep)) return;
     if (_udpPeers.length >= maxUdpPeers) {
@@ -294,7 +552,21 @@ class MeshTransportController extends ChangeNotifier {
     _udpPeers.add(ep);
   }
 
-  /// Total live physical transport links currently active.
+  bool _allowUdpIpPacket(InternetAddress address) {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final key = address.address;
+    final list = _udpIpRateBuckets.putIfAbsent(key, () => <int>[]);
+    list.removeWhere((t) => nowMs - t > 5000);
+    if (list.length >= maxUdpPacketsPerIpPer5s) {
+      return false;
+    }
+    list.add(nowMs);
+    if (_udpIpRateBuckets.length > 256) {
+      _udpIpRateBuckets.remove(_udpIpRateBuckets.keys.first);
+    }
+    return true;
+  }
+
   int get activePhysicalLinkCount {
     int count = 0;
     if (bleRunning) count += 1;
@@ -312,11 +584,11 @@ class MeshTransportController extends ChangeNotifier {
     }
     final parts = <String>[
       if (relayConnected)
-        'Relay Connected ($activeRepeaters Repeaters • ${relayBatteryVolts}V)'
+        'Relay Connected ($activeRepeaters Repeaters • ${relayBatteryVolts == "--" ? "No RF Vbat" : "${relayBatteryVolts}V"})'
       else if (bleRunning || udpRunning)
         'BLE Peers: $blePeersConnected • UDP:${udpRunning ? udpBoundPort : "off"}'
       else
-        'Offline Standby (DTN Queued: ${pendingDtnWireHex.length})',
+        'Offline Standby (DTN Unacked: ${_pendingOutbox.length})',
       '$channelUtilPct% Airtime',
       'Starlink SMS ($smsQuotaLeft/hr)',
     ];
@@ -363,6 +635,11 @@ class MeshTransportController extends ChangeNotifier {
       if (status != null) {
         bleSupported = true;
         blePermissionsGranted = (status['permissionsGranted'] as bool?) ?? false;
+        final locRequiredAndOff =
+            (status['locationToggleRequiredButDisabled'] as bool?) ?? false;
+        if (locRequiredAndOff) {
+          _log('[ANDROID] Enable system Location toggle for Android <= 12 BLE/Wi-Fi P2P scan.');
+        }
       }
       if (requestPerms && !blePermissionsGranted) {
         final granted =
@@ -388,6 +665,7 @@ class MeshTransportController extends ChangeNotifier {
 
       if (bleOk) {
         await broadcastSignedAnnounce();
+        await _pullCustodySyncIfDue();
       }
       return bleOk || p2pOk;
     } on MissingPluginException {
@@ -436,7 +714,10 @@ class MeshTransportController extends ChangeNotifier {
     try {
       await _methodChannel.invokeMethod<bool>(
         'bindCaptiveWifi',
-        <String, dynamic>{'enable': enable},
+        <String, dynamic>{
+          'enable': enable,
+          'ssid': 'Emergency-Text-Network',
+        },
       );
       captiveWifiBound = enable;
       _safeNotify();
@@ -464,10 +745,11 @@ class MeshTransportController extends ChangeNotifier {
             (event['peers'] as num?)?.toInt() ?? (blePeersConnected + 1);
         final addr = event['address'] as String? ?? 'peer';
         final mtu = (event['mtu'] as num?)?.toInt() ?? 23;
-        _log('[BLE] Connected $addr (ATT MTU $mtu B) -> exchanging Announce');
+        _log('[BLE] Connected $addr (ATT MTU $mtu B) -> exchanging Announce & CustodySync');
         _safeNotify();
         unawaited(broadcastSignedAnnounce());
-        unawaited(_flushPendingDtnOutbox());
+        unawaited(_pullCustodySyncIfDue());
+        unawaited(_flushPendingDtnOutbox(forceImmediate: true));
         break;
       case 'ble_peer_disconnected':
         blePeersConnected = (event['peers'] as num?)?.toInt() ?? 0;
@@ -492,7 +774,7 @@ class MeshTransportController extends ChangeNotifier {
         if (wifiDirectGroupOwnerIp != null) {
           final ip = InternetAddress.tryParse(wifiDirectGroupOwnerIp!);
           if (ip != null) {
-            _recordUdpPeer(
+            _recordAuthenticatedUdpPeer(
                 ip,
                 udpBoundPort > 0
                     ? udpBoundPort
@@ -502,11 +784,12 @@ class MeshTransportController extends ChangeNotifier {
         _log('[WIFI-P2P] Group formed (GO: ${wifiDirectGroupOwnerIp ?? "local"})');
         _safeNotify();
         unawaited(broadcastSignedAnnounce());
-        unawaited(_flushPendingDtnOutbox());
+        unawaited(_pullCustodySyncIfDue());
+        unawaited(_flushPendingDtnOutbox(forceImmediate: true));
         break;
       case 'captive_wifi_bound':
         captiveWifiBound = (event['bound'] as bool?) ?? false;
-        _log('[WIFI] Zero-internet Captive AP socket binding: $captiveWifiBound');
+        _log('[WIFI] Captive AP ("Emergency-Text-Network") socket binding: $captiveWifiBound');
         _safeNotify();
         break;
       case 'rx_wire_frame':
@@ -520,7 +803,7 @@ class MeshTransportController extends ChangeNotifier {
   }
 
   // ---------------------------------------------------------------------------
-  // 2. Local Subnet / Wi-Fi Direct / HaLow UDP `19150` Mesh Bus
+  // 2. Local Subnet / Wi-Fi Direct / HaLow UDP `19150` Mesh Bus (`P2-27`)
   // ---------------------------------------------------------------------------
 
   Future<int> startUdpMesh({
@@ -548,19 +831,28 @@ class MeshTransportController extends ChangeNotifier {
       sock.listen((RawSocketEvent evt) {
         if (evt == RawSocketEvent.read) {
           final dg = sock.receive();
-          if (dg == null || dg.data.isEmpty) return;
-          _recordUdpPeer(dg.address, dg.port);
-          handleInboundWireHex(
+          // P2-27: Drop empty or > 1400B datagrams & enforce per-IP rate cap BEFORE FFI!
+          if (dg == null || dg.data.isEmpty || dg.data.length > maxUdpFrameBytes) {
+            return;
+          }
+          if (!_allowUdpIpPacket(dg.address)) {
+            return;
+          }
+          final authenticated = handleInboundWireHex(
             _bytesToHex(dg.data),
             transportLabel: 'UDP:${dg.port}',
           );
+          // P2-27: Record UDP peer endpoint STRICTLY AFTER cryptographic FFI validation succeeds!
+          if (authenticated) {
+            _recordAuthenticatedUdpPeer(dg.address, dg.port);
+          }
         }
       });
 
       _log('[UDP] High-BW 1400B Mesh socket listening on UDP port $udpBoundPort');
       _safeNotify();
       await broadcastSignedAnnounce();
-      await _flushPendingDtnOutbox();
+      await _flushPendingDtnOutbox(forceImmediate: true);
       return udpBoundPort;
     } catch (e) {
       _log('[UDP] Failed to bind UDP port $targetPort: $e');
@@ -570,7 +862,7 @@ class MeshTransportController extends ChangeNotifier {
   }
 
   void addExplicitUdpPeer(InternetAddress address, int port) {
-    _recordUdpPeer(address, port);
+    _recordAuthenticatedUdpPeer(address, port);
   }
 
   Future<void> stopUdpMesh() async {
@@ -579,12 +871,13 @@ class MeshTransportController extends ChangeNotifier {
     udpRunning = false;
     udpBoundPort = 0;
     _udpPeers.clear();
+    _udpIpRateBuckets.clear();
     _safeNotify();
   }
 
   int _transmitUdpBytes(Uint8List raw, {bool includeBroadcast = true}) {
     final sock = _udpSocket;
-    if (sock == null) return 0;
+    if (sock == null || raw.length > maxUdpFrameBytes) return 0;
     int sent = 0;
     for (final ep in _udpPeers) {
       try {
@@ -645,12 +938,17 @@ class MeshTransportController extends ChangeNotifier {
         },
       );
 
-      ws.add(jsonEncode(<String, dynamic>{'type': 'register_portal_client'}));
-      await _flushPendingDtnOutbox();
+      ws.add(jsonEncode(<String, dynamic>{
+        'type': 'register_portal_client',
+        'destHex': bridge.localNode.destinationId,
+        'ed25519Hex': bridge.localNode.ed25519PubHex,
+        'x25519Hex': bridge.localNode.x25519PubHex,
+      }));
+      await _flushPendingDtnOutbox(forceImmediate: true);
       return true;
     } catch (e) {
       relayConnected = false;
-      _log('[RELAY] Offline ($relayWsUrl unreachable — queuing in local DTN)');
+      _log('[RELAY] Offline ($relayWsUrl unreachable — retaining in local DTN)');
       _safeNotify();
       return false;
     }
@@ -679,12 +977,23 @@ class MeshTransportController extends ChangeNotifier {
 
     switch (type) {
       case 'mesh_state':
+        final serverDemo = (msg['demoMode'] as bool?) ?? false;
         channelUtilPct =
             (msg['channelUtilPct'] as num?)?.toInt() ?? channelUtilPct;
-        relayBatteryVolts =
-            (msg['batteryVolts'] as String?) ?? relayBatteryVolts;
+        final batt = msg['batteryVolts'];
+        relayBatteryVolts = (batt is String && batt.isNotEmpty) ? batt : '--';
         activeRepeaters =
             (msg['activeRepeaters'] as num?)?.toInt() ?? activeRepeaters;
+
+        // P2-22: Pin gateway Ed25519 bulletin signer on first non-demo use; never let demoMode overwrite it!
+        final gwEd = (msg['gatewayEd25519Hex'] as String? ?? '').toLowerCase();
+        if (gwEd.length == 64) {
+          if (serverDemo) {
+            _ephemeralDemoGatewayEd25519Hex = gwEd;
+          } else {
+            _pinnedGatewayEd25519Hex ??= gwEd;
+          }
+        }
 
         final peersList = msg['peers'] as List<dynamic>? ?? const <dynamic>[];
         for (final item in peersList.whereType<Map>()) {
@@ -693,8 +1002,8 @@ class MeshTransportController extends ChangeNotifier {
           final alias = item['alias'] as String? ?? 'Mesh Node';
           final hops = (item['hops'] as num?)?.toInt() ?? 1;
           final snr = (item['snrDb'] as num?)?.toInt() ?? 0;
-          // Do NOT blindly mark relay-advertised peers as verified unless already confirmed out-of-band (`F-03`).
           if (destHex.length == 32 && xHex.length == 64) {
+            // P2-10: Never overwrite any existing contact's `x25519Hex` from untrusted relay JSON!
             _upsertDiscoveredContact(
               MeshContact(
                 alias: alias,
@@ -709,13 +1018,23 @@ class MeshTransportController extends ChangeNotifier {
           }
         }
 
+        // P2-22: Verify `signedPayloadHex` via FFI and render ONLY cryptographically verified bulletin text!
+        final activeGwEd =
+            _pinnedGatewayEd25519Hex ?? _ephemeralDemoGatewayEd25519Hex;
         final bulls = msg['bulletins'] as List<dynamic>? ?? const <dynamic>[];
-        for (final b in bulls.whereType<Map>()) {
-          final src = b['source'] as String? ?? 'ALERT';
-          final sum = b['summary'] as String? ?? '';
-          final line = '$src: $sum';
-          if (sum.isNotEmpty && !messages.contains(line)) {
-            messages.add(line);
+        if (activeGwEd != null && activeGwEd.length == 64) {
+          for (final b in bulls.whereType<Map>()) {
+            final signedHex = b['signedPayloadHex'] as String? ?? '';
+            if (signedHex.isEmpty) continue;
+            final verifiedText = bridge.verifyBulletin(
+              gatewayEd25519Hex: activeGwEd,
+              signedPayloadHex: signedHex,
+            );
+            if (verifiedText != null &&
+                verifiedText.isNotEmpty &&
+                !messages.contains(verifiedText)) {
+              _pushMessage(verifiedText, atTop: false);
+            }
           }
         }
         _safeNotify();
@@ -723,50 +1042,65 @@ class MeshTransportController extends ChangeNotifier {
 
       case 'rx_wire_frame':
         final wireHex = msg['wireHex'] as String? ?? '';
-        final senderX = (msg['senderX25519Hex'] as String? ?? '').toLowerCase();
         final senderAlias = msg['senderAlias'] as String?;
+        // P2-10: NEVER insert or overwrite contact `x25519Hex` from unauthenticated `rx_wire_frame` JSON!
+        // Only use an already-pinned contact key (or explicit key if brand-new unknown peer AND AEAD decrypts).
         final senderDest = (msg['senderDestHex'] as String?)?.toLowerCase();
-        if (senderDest != null &&
-            senderDest.length == 32 &&
-            senderX.length == 64 &&
-            senderAlias != null) {
-          _upsertDiscoveredContact(
-            MeshContact(
-              alias: senderAlias,
-              destHex: senderDest,
-              x25519Hex: senderX,
-              publicSubtitle: 'Relayed via 915 MHz LoRa (Unverified Peer)',
-              seniorSubtitle: 'Connected via neighborhood radio',
-              verified: false,
-            ),
-          );
+        final senderX = (msg['senderX25519Hex'] as String? ?? '').toLowerCase();
+        String? candidateX;
+        if (senderDest != null && senderDest.length == 32) {
+          final idx = contacts
+              .indexWhere((c) => c.destHex.toLowerCase() == senderDest);
+          if (idx >= 0) {
+            candidateX = contacts[idx].x25519Hex;
+          } else if (senderX.length == 64) {
+            candidateX = senderX;
+          }
         }
         if (wireHex.isNotEmpty) {
           handleInboundWireHex(
             wireHex,
-            explicitSenderX25519Hex: senderX,
+            explicitSenderX25519Hex: candidateX,
             explicitSenderAlias: senderAlias,
             transportLabel: 'LORA-RELAY',
           );
         }
         break;
 
+      case 'relay_unavailable':
+        final reason = msg['reason'] as String? ?? 'NO RF LINK ATTACHED';
+        _log('[RELAY-UNAVAILABLE] $reason (frame retained in local DTN outbox)');
+        _safeNotify();
+        break;
+
       case 'rf_tx_queued':
         final toaMs = (msg['toaMs'] as num?)?.toInt() ?? 0;
-        _log('[RF-TX] Relay queued frame for 915 MHz LoRa TX (est. ToA ${toaMs}ms)');
+        final isBcast = (msg['isBroadcast'] as bool?) ?? false;
+        final pktId = (msg['packetId'] as num?)?.toInt();
+        if (isBcast && pktId != null) {
+          _pendingOutbox.removeWhere((e) => e.isBroadcast && e.packetId == pktId);
+          _persistLocalState();
+        }
+        _log('[RF-TX] Relay dispatched frame to 915 MHz LoRa (ToA ${toaMs}ms)');
         _safeNotify();
         break;
 
       case 'delivery_ack':
+        // P2-09 & P2-12: Release DTN outbox entry STRICTLY when FFI cryptographically verifies the 148B receipt!
         final hops = (msg['hops'] as num?)?.toInt() ?? 1;
         final toaMs = (msg['toaMs'] as num?)?.toInt() ?? 0;
         final receiptHex = msg['receiptHex'] as String? ?? '';
-        if (receiptHex.length >= 296) {
-          _log('[ACK-VERIFIED] Destination-signed DeliveryAckReceipt confirmed ($hops hops, ToA ${toaMs}ms)');
-        } else {
-          _log('[RF-RELAY] Relay forwarded frame ($hops hops, ToA ${toaMs}ms — awaiting signed receipt)');
+        final rcptHex = (msg['recipientHex'] as String? ?? '').toLowerCase();
+        final pktId = (msg['packetId'] as num?)?.toInt();
+        if (pktId != null && receiptHex.length == 296) {
+          _confirmOutboxDeliveryIfValid(
+            ackedPacketId: pktId,
+            recipientDestHex: rcptHex,
+            receiptHex: receiptHex,
+            hops: hops,
+            viaLabel: 'RELAY (ToA ${toaMs}ms)',
+          );
         }
-        _safeNotify();
         break;
 
       case 'sms_relay_result':
@@ -776,39 +1110,109 @@ class MeshTransportController extends ChangeNotifier {
         _log('[STARLINK-SMS] $note ($smsQuotaLeft/hr left)');
         _safeNotify();
         break;
+
+      case 'inbound_sms_reply':
+        final dst = (msg['destinationHex'] as String? ?? '').toLowerCase();
+        final replyMsg = msg['message'] as String? ?? '';
+        if (dst == bridge.localNode.destinationId.toLowerCase() &&
+            replyMsg.isNotEmpty) {
+          _pushMessage('[Starlink SMS Reply]: $replyMsg');
+          _safeNotify();
+        }
+        break;
     }
   }
 
   // ---------------------------------------------------------------------------
-  // 4. Unified Cryptographic Dispatch, Discovery & Multi-Hop Bridging
+  // 4. Unified Cryptographic Dispatch, Discovery, Bounded LRU & DTN Custody
   // ---------------------------------------------------------------------------
 
-  /// Keys contacts strictly by cryptographic `destHex` (`F-03`), NEVER overwriting a contact by display `alias`
-  /// and never allowing an untrusted gossip frame to overwrite an existing verified contact's X25519 key.
+  /// P2-10 & P2-28: Keys contacts strictly by `destHex`, REJECTS any key mutation (`x25519Hex` change)
+  /// for an already-known `destHex` (verified OR unverified!), and enforces a `<= 256` LRU cap preserving verified contacts.
   void _upsertDiscoveredContact(MeshContact incoming) {
     final normalizedDest = incoming.destHex.toLowerCase();
     if (normalizedDest == bridge.localNode.destinationId.toLowerCase()) return;
 
-    final existingByDest =
+    final existingIdx =
         contacts.indexWhere((c) => c.destHex.toLowerCase() == normalizedDest);
-    if (existingByDest >= 0) {
-      final current = contacts[existingByDest];
-      if (current.verified) {
-        contacts[existingByDest] = current.copyWith(
-          publicSubtitle: incoming.publicSubtitle,
-          seniorSubtitle: incoming.seniorSubtitle,
-        );
-      } else {
-        contacts[existingByDest] = incoming;
+    if (existingIdx >= 0) {
+      final current = contacts[existingIdx];
+      // P2-10: Because DestinationId = BLAKE3(ed25519_pub || x25519_pub)[0..16], a peer's X25519 key
+      // is cryptographically immutable! Reject any attempt to substitute a different `x25519Hex`!
+      if (current.x25519Hex.toLowerCase() != incoming.x25519Hex.toLowerCase()) {
+        _log(
+            '[SECURITY] Blocked X25519 key-substitution attempt for $normalizedDest');
+        return;
       }
+      final updated = current.copyWith(
+        alias: current.verified ? current.alias : incoming.alias,
+        publicSubtitle: incoming.publicSubtitle,
+        seniorSubtitle: incoming.seniorSubtitle,
+      );
+      contacts.removeAt(existingIdx);
+      contacts.add(updated);
       return;
     }
+
+    if (contacts.length >= maxContacts) {
+      final evictIdx =
+          contacts.indexWhere((c) => !c.verified && !c.isOutOfTownSms);
+      if (evictIdx < 0) {
+        return;
+      }
+      contacts.removeAt(evictIdx);
+    }
     contacts.add(incoming);
+  }
+
+  void _confirmOutboxDeliveryIfValid({
+    required int ackedPacketId,
+    required String recipientDestHex,
+    required String receiptHex,
+    required int hops,
+    required String viaLabel,
+  }) {
+    final idx = _pendingOutbox.indexWhere(
+      (e) =>
+          !e.isBroadcast &&
+          e.packetId == ackedPacketId &&
+          (recipientDestHex.isEmpty ||
+              e.recipientDestHex == recipientDestHex.toLowerCase()),
+    );
+    if (idx < 0) return;
+
+    final entry = _pendingOutbox[idx];
+    final verifiedPid = bridge.verifyDeliveryAck(
+      receiptHex: receiptHex,
+      expectedRecipientDestHex: entry.recipientDestHex,
+      storedWireHex: entry.wireHex,
+    );
+    if (verifiedPid == entry.packetId) {
+      _pendingOutbox.removeAt(idx);
+      _persistLocalState();
+      _log(
+          '[ACK-VERIFIED/$viaLabel] Ed25519 DeliveryAckReceipt verified for packet #${entry.packetId} ($hops hops)');
+      _safeNotify();
+    } else {
+      _log(
+          '[SECURITY] Rejected forged DeliveryAckReceipt for packet #${entry.packetId}');
+    }
+  }
+
+  Future<void> _pullCustodySyncIfDue() async {
+    final nowS = _unixNowS();
+    if (nowS - _lastCustodySyncS < 65) return;
+    _lastCustodySyncS = nowS;
+    final syncHex = bridge.buildCustodySyncHex();
+    if (syncHex.isNotEmpty) {
+      await _fanOutWireHex(syncHex, sendToRelayWs: false);
+    }
   }
 
   Future<void> broadcastSignedAnnounce() async {
     final wireHex = bridge.buildAnnounceHex(alias: localAlias);
     if (wireHex.isEmpty) return;
+    _persistLocalState();
     await _fanOutWireHex(wireHex, sendToRelayWs: false);
   }
 
@@ -829,29 +1233,54 @@ class MeshTransportController extends ChangeNotifier {
     if (wireHex.isNotEmpty) {
       linksUsed = await _fanOutWireHex(wireHex, isSos: true);
       if (linksUsed == 0) {
-        _enqueueDtnOutbox(wireHex);
+        _enqueueDtnOutbox(
+          wireHex: wireHex,
+          recipientDestHex: 'ffffffffffffffffffffffffffffffff',
+          isBroadcast: true,
+          attemptedNow: false,
+        );
       }
     }
 
     final summary = linksUsed > 0
         ? '✓ Transmitted SOS: "$headline" across $linksUsed live radio link(s).'
         : 'Queued SOS: "$headline" in local DTN outbox (will transmit on next radio link).';
-    messages.insert(0, summary);
+    _pushMessage(summary);
     _log(
       linksUsed > 0
-          ? '[TX P0_SOS] Dispatched ${wireHex.length ~/ 2}B Triage frame across $linksUsed live radio link(s)'
-          : '[DTN QUEUED P0_SOS] Stored ${wireHex.length ~/ 2}B Triage frame for next radio contact',
+          ? '[TX P0_SOS] Dispatched ${wireHex.length ~/ 2}B signed Triage frame across $linksUsed live radio link(s)'
+          : '[DTN QUEUED P0_SOS] Stored ${wireHex.length ~/ 2}B signed Triage frame for next radio contact',
     );
     _safeNotify();
     return summary;
   }
 
-  void _enqueueDtnOutbox(String wireHex) {
+  void _enqueueDtnOutbox({
+    required String wireHex,
+    required String recipientDestHex,
+    required bool isBroadcast,
+    required bool attemptedNow,
+  }) {
     if (wireHex.isEmpty) return;
-    if (pendingDtnWireHex.length >= maxPendingDtnFrames) {
-      pendingDtnWireHex.removeAt(0);
+    final pid = CellFallMeshBridge.extractPacketIdFromWireHex(wireHex) ?? 0;
+    final nowS = _unixNowS();
+    if (_pendingOutbox.any((e) => e.packetId == pid && e.wireHex == wireHex)) {
+      return;
     }
-    pendingDtnWireHex.add(wireHex);
+    if (_pendingOutbox.length >= maxPendingDtnFrames) {
+      _pendingOutbox.removeAt(0);
+    }
+    _pendingOutbox.add(
+      PendingDtnOutboxItem(
+        packetId: pid,
+        recipientDestHex: recipientDestHex.toLowerCase(),
+        isBroadcast: isBroadcast,
+        wireHex: wireHex,
+        createdAtS: nowS,
+        lastAttemptS: attemptedNow ? nowS : 0,
+        attempts: attemptedNow ? 1 : 0,
+      ),
+    );
     _persistLocalState();
   }
 
@@ -864,25 +1293,33 @@ class MeshTransportController extends ChangeNotifier {
     if (text.isEmpty) return null;
 
     if (peer.isOutOfTownSms) {
+      final phone = peer.smsPhone?.trim() ?? '';
+      if (phone.isEmpty) {
+        final noPhone =
+            'To ${peer.alias}: Cannot send SMS — no recipient phone number configured.';
+        _pushMessage(noPhone);
+        _safeNotify();
+        return noPhone;
+      }
       if (smsQuotaLeft <= 0) return null;
       if (!relayConnected || _relayWs == null) {
         final offlineNotice =
             'To ${peer.alias}: "$text" — Cannot send Starlink SMS while disconnected from a Gateway Relay.';
-        messages.insert(0, offlineNotice);
+        _pushMessage(offlineNotice);
         _log('[TX SMS] Offline — connect to a Starlink Gateway Relay to send carrier SMS');
         _safeNotify();
         return offlineNotice;
       }
 
       final signedJson = bridge.buildSignedSmsRelayJson(
-        toPhone: peer.smsPhone ?? '+15035550199',
+        toPhone: phone,
         body: text,
       );
       _relayWs!.add(signedJson);
       final summary =
-          'To ${peer.alias}: "$text" — ✓ Submitted signed Starlink SMS request to Gateway.';
-      messages.insert(0, summary);
-      _log('[TX SMS] Sent Ed25519-signed tx_sms_relay -> ${peer.alias}');
+          'To ${peer.alias}: "$text" — ✓ Submitted Ed25519 + 16-bit PoW Starlink SMS request to Gateway.';
+      _pushMessage(summary);
+      _log('[TX SMS] Sent Ed25519 + PoW tx_sms_relay -> ${peer.alias}');
       _safeNotify();
       return summary;
     }
@@ -895,23 +1332,31 @@ class MeshTransportController extends ChangeNotifier {
     );
 
     final linksUsed = await _fanOutWireHex(wireHex);
-    if (linksUsed == 0 && wireHex.isNotEmpty) {
-      _enqueueDtnOutbox(wireHex);
+    // P2-09: ALWAYS retain unicast DMs in `_pendingOutbox` until a destination-signed `DeliveryAckReceipt`
+    // is cryptographically verified — never discard outbox custody on an unconfirmed UDP/BLE broadcast!
+    if (wireHex.isNotEmpty) {
+      _enqueueDtnOutbox(
+        wireHex: wireHex,
+        recipientDestHex: peer.destHex,
+        isBroadcast: false,
+        attemptedNow: linksUsed > 0,
+      );
     }
 
     final String summary;
     if (linksUsed > 0) {
       summary = seniorMode
-          ? 'To ${peer.alias}: "$text" — ✓ Sent to neighborhood radio (arrives even if their phone is off).'
-          : 'To ${peer.alias}: "$text" — ✓ Transmitted (${wireHex.length ~/ 2}B Wire v2 Dual-X25519 AEAD across $linksUsed link(s)).';
-      _log('[TX -> ${peer.alias}] Transmitted ${wireHex.length ~/ 2}B across $linksUsed live link(s)');
+          ? 'To ${peer.alias}: "$text" — ✓ Sent to neighborhood radio (held safely until delivery is confirmed).'
+          : 'To ${peer.alias}: "$text" — ✓ Dispatched (${wireHex.length ~/ 2}B Wire v2 AEAD across $linksUsed link(s); awaiting signed ACK).';
+      _log(
+          '[TX -> ${peer.alias}] Dispatched ${wireHex.length ~/ 2}B across $linksUsed link(s) (retained in ARQ outbox)');
     } else {
       summary = seniorMode
           ? 'To ${peer.alias}: "$text" — Saved safely on your phone (will send automatically when a radio connects).'
           : 'To ${peer.alias}: "$text" — Queued in local DTN outbox (${wireHex.length ~/ 2}B Wire v2 AEAD).';
       _log('[DTN QUEUED -> ${peer.alias}] Stored ${wireHex.length ~/ 2}B in persistent outbox');
     }
-    messages.insert(0, summary);
+    _pushMessage(summary);
     _safeNotify();
     return summary;
   }
@@ -924,7 +1369,6 @@ class MeshTransportController extends ChangeNotifier {
     if (wireHex.isEmpty) return 0;
     int links = 0;
 
-    // 1. BLE GATT Central + Peripheral
     if (bleRunning) {
       try {
         final bleCount = await _methodChannel.invokeMethod<int>(
@@ -936,7 +1380,6 @@ class MeshTransportController extends ChangeNotifier {
       } catch (_) {}
     }
 
-    // 2. UDP 19150 Wi-Fi Direct / Local SoftAP / HaLow
     if (udpRunning) {
       final raw = _hexToBytes(wireHex);
       if (raw != null && _transmitUdpBytes(raw) > 0) {
@@ -944,7 +1387,6 @@ class MeshTransportController extends ChangeNotifier {
       }
     }
 
-    // 3. 192.168.4.1 Heltec V3 Relay / mesh-gateway WebSocket
     if (sendToRelayWs && relayConnected && _relayWs != null) {
       try {
         if (isSos) {
@@ -966,43 +1408,60 @@ class MeshTransportController extends ChangeNotifier {
     return links;
   }
 
-  Future<void> _flushPendingDtnOutbox() async {
-    if (pendingDtnWireHex.isEmpty) return;
-    final copy = List<String>.from(pendingDtnWireHex);
-    pendingDtnWireHex.clear();
-    int flushed = 0;
-    for (final hex in copy) {
-      final sent = await _fanOutWireHex(hex);
+  /// P2-09: Retries due unacknowledged outbox frames without deleting unicast DMs until verified `DeliveryAckReceipt`.
+  Future<void> _flushPendingDtnOutbox({bool forceImmediate = false}) async {
+    if (_pendingOutbox.isEmpty) return;
+    final nowS = _unixNowS();
+    _pendingOutbox.removeWhere((e) => nowS - e.createdAtS > dtnTtlSeconds);
+
+    int retried = 0;
+    final toRemoveBroadcasts = <PendingDtnOutboxItem>[];
+    for (final item in List<PendingDtnOutboxItem>.from(_pendingOutbox)) {
+      final due = forceImmediate
+          ? (item.attempts == 0 || nowS - item.lastAttemptS >= 5)
+          : (nowS - item.lastAttemptS >= dtnRetryIntervalSeconds);
+      if (!due || item.attempts >= 8) continue;
+
+      final sent = await _fanOutWireHex(item.wireHex, isSos: item.isBroadcast);
       if (sent > 0) {
-        flushed += 1;
-      } else {
-        pendingDtnWireHex.add(hex);
+        item.lastAttemptS = nowS;
+        item.attempts += 1;
+        retried += 1;
+        if (item.isBroadcast && item.attempts >= 2) {
+          toRemoveBroadcasts.add(item);
+        }
       }
     }
-    _persistLocalState();
-    if (flushed > 0) {
-      _log('[DTN] Flushed $flushed stored E2EE frame(s) across live mesh link');
+    if (toRemoveBroadcasts.isNotEmpty) {
+      _pendingOutbox.removeWhere(toRemoveBroadcasts.contains);
+    }
+    if (retried > 0 || toRemoveBroadcasts.isNotEmpty) {
+      _persistLocalState();
+      _log(
+          '[DTN-ARQ] Transmitted $retried unacknowledged frame(s) (${_pendingOutbox.length} awaiting signed ACK)');
       _safeNotify();
     }
   }
 
-  /// Processes any inbound `Wire v2` (`48B` header) frame arriving from BLE GATT, UDP `19150`, or Relay WS.
-  void handleInboundWireHex(
+  /// Processes any inbound `Wire v2` (`48B` header) frame; returns `true` iff cryptographically authenticated (`P2-27`).
+  bool handleInboundWireHex(
     String wireHex, {
     String? explicitSenderX25519Hex,
     String? explicitSenderAlias,
     String transportLabel = 'MESH',
   }) {
-    // Wire v2 header places 16-byte `source` at bytes 32..48 -> hex chars 64..96 (`>= 96` hex chars).
-    String senderX = explicitSenderX25519Hex ?? '';
+    String senderX = '';
     String? senderAlias = explicitSenderAlias;
     if (wireHex.length >= 96) {
       final sourceDestHex = wireHex.substring(64, 96).toLowerCase();
       final idx =
           contacts.indexWhere((c) => c.destHex.toLowerCase() == sourceDestHex);
       if (idx >= 0) {
-        if (senderX.isEmpty) senderX = contacts[idx].x25519Hex;
+        // P2-10: Always prefer pinned contact `x25519Hex` over untrusted explicit metadata!
+        senderX = contacts[idx].x25519Hex;
         senderAlias ??= contacts[idx].alias;
+      } else if (explicitSenderX25519Hex != null) {
+        senderX = explicitSenderX25519Hex;
       }
     }
 
@@ -1010,8 +1469,11 @@ class MeshTransportController extends ChangeNotifier {
       wireFrameHex: wireHex,
       knownSenderX25519Hex: senderX,
     );
-    if (info['valid'] != true || info['duplicate'] == true) {
-      return;
+    if (info['valid'] != true) {
+      return false;
+    }
+    if (info['duplicate'] == true) {
+      return true;
     }
 
     final frameType = info['frameType'] as String? ?? '';
@@ -1028,47 +1490,63 @@ class MeshTransportController extends ChangeNotifier {
             destHex: sourceHex,
             x25519Hex: xHex,
             publicSubtitle:
-                '$hops hop${hops == 1 ? "" : "s"} • Live $transportLabel Peer (Ed25519 Signed)',
+                '$hops hop${hops == 1 ? "" : "s"} • Live $transportLabel Peer (Ed25519 + SEAD Verified)',
             seniorSubtitle: 'Connected nearby on $transportLabel radio',
             verified: false,
           ),
         );
-        _log('[DISCOVERY/$transportLabel] Verified Ed25519 Announce from "$alias"');
+        _log('[DISCOVERY/$transportLabel] Verified Ed25519+SEAD Announce from "$alias"');
         _safeNotify();
       }
     } else if (frameType == 'sos') {
       final note = info['note'] as String? ?? 'Emergency Check-In';
       final who = senderAlias ??
           (sourceHex.length >= 8 ? 'Node ${sourceHex.substring(0, 8)}' : 'Neighbor');
-      final line = '[$transportLabel SOS • $hops hop${hops == 1 ? "" : "s"}] $who: $note';
-      messages.insert(0, line);
-      _log('[RX P0_SOS/$transportLabel] $who -> "$note"');
+      final line =
+          '[$transportLabel SOS • $hops hop${hops == 1 ? "" : "s"}] $who: $note';
+      _pushMessage(line);
+      _log('[RX SIGNED P0_SOS/$transportLabel] $who -> "$note"');
       _safeNotify();
     } else if (frameType == 'unicast' && info['isForMe'] == true) {
       final decrypted = info['decryptedUtf8'] as String?;
       if (decrypted != null && decrypted.isNotEmpty) {
         final who = senderAlias ??
             (sourceHex.length >= 8 ? 'Node ${sourceHex.substring(0, 8)}' : 'Peer');
-        messages.insert(0, '$who: $decrypted');
-        _log('[RX E2EE/$transportLabel] Decrypted DM from $who ($hops hop${hops == 1 ? "" : "s"})');
+        _pushMessage('$who: $decrypted');
+        _log(
+            '[RX E2EE/$transportLabel] Decrypted DM from $who ($hops hop${hops == 1 ? "" : "s"})');
         _safeNotify();
       }
+      // P2-09: Emit destination-signed `DeliveryAckReceipt` back to sender!
+      final ackWireHex = info['ackWireHex'] as String?;
+      if (ackWireHex != null && ackWireHex.isNotEmpty) {
+        unawaited(_fanOutWireHex(ackWireHex));
+      }
     } else if (frameType == 'delivery_ack' && info['isForMe'] == true) {
-      final ackedId = info['ackedPacketId'];
-      _log('[ACK-VERIFIED/$transportLabel] Signed DeliveryAckReceipt for packet #$ackedId ($hops hops)');
-      _safeNotify();
+      final ackedId = (info['ackedPacketId'] as num?)?.toInt();
+      final receiptHex = info['receiptHex'] as String? ?? '';
+      if (ackedId != null && receiptHex.isNotEmpty) {
+        _confirmOutboxDeliveryIfValid(
+          ackedPacketId: ackedId,
+          recipientDestHex: sourceHex,
+          receiptHex: receiptHex,
+          hops: hops,
+          viaLabel: transportLabel,
+        );
+      }
     }
 
-    // Multi-hop bridging across BLE GATT + UDP 19150 when hop_limit > 1
     final relayHex = info['relayWireHex'] as String?;
     if (relayHex != null && relayHex.isNotEmpty) {
       unawaited(_fanOutWireHex(relayHex, sendToRelayWs: false));
     }
+    return true;
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _dtnArqTimer?.cancel();
     _androidEventsSub?.cancel();
     _relayWsSub?.cancel();
     try {

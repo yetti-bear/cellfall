@@ -47,15 +47,19 @@ pub mod opcodes {
 
 pub const IRQ_TX_DONE: u16 = 1 << 0;
 pub const IRQ_RX_DONE: u16 = 1 << 1;
+pub const IRQ_HEADER_ERR: u16 = 1 << 5;
 pub const IRQ_CRC_ERR: u16 = 1 << 6;
 pub const IRQ_CAD_DONE: u16 = 1 << 7;
 pub const IRQ_CAD_DETECTED: u16 = 1 << 8;
 pub const IRQ_TIMEOUT: u16 = 1 << 9;
 
-/// Zero-cost no-op `DelayNs` adapter for host unit tests without hardware timers.
+/// Zero-cost no-op `DelayNs` adapter available strictly in unit tests (`P2-20`: production
+/// firmware must supply a real hardware `DelayNs` timer for `>= 200 us` `NRESET` pulses).
+#[cfg(test)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HostNoopDelay;
 
+#[cfg(test)]
 impl DelayNs for HostNoopDelay {
     fn delay_ns(&mut self, _ns: u32) {}
 }
@@ -67,11 +71,19 @@ pub enum RfRegion {
     Us915,
     /// Australia / New Zealand (915.0–928.0 MHz, 500 kHz DTS channels).
     Au915,
-    /// ETSI EN 300 220 Europe (869.4–869.65 MHz 250 kHz sub-band).
+    /// ETSI EN 300 220 Europe (869.4–869.65 MHz 250 kHz sub-band `g3`, 10% TX duty cycle, <= 500 mW ERP).
     Eu868,
 }
 
 impl RfRegion {
+    /// Maps RF hardware region to `mesh_core` regulatory airtime & duty-cycle enforcement (`P2-40`).
+    pub const fn regulatory_region(self) -> mesh_core::airtime::RegulatoryRegion {
+        match self {
+            Self::Us915 | Self::Au915 => mesh_core::airtime::RegulatoryRegion::Us915FccDts,
+            Self::Eu868 => mesh_core::airtime::RegulatoryRegion::Eu868EtsiG3,
+        }
+    }
+
     /// Computes deterministic channel center frequency in Hz from a slot index (`D-04`, `D-06`),
     /// preserving `>= 500 kHz` guard from ISM band edges for `500 kHz` DTS channels.
     pub const fn channel_freq_hz(self, slot: u8) -> u32 {
@@ -129,8 +141,8 @@ pub enum RadioError<SpiE, PinE> {
 }
 
 /// Portable `#![no_std]` async Semtech SX1262 driver for `nRF52840` (`RAK4631`) and `ESP32-S3` (`Heltec V3`),
-/// implementing full Semtech Rev 2.1 datasheet bring-up and Errata §15.1 / §15.2 workarounds (`D-07`, `D-08`).
-pub struct Sx1262Radio<SPI, NRST, BUSY, DIO1, DELAY = HostNoopDelay> {
+/// implementing full Semtech Rev 2.1 datasheet bring-up and Errata §15.1 / §15.2 workarounds (`D-07`, `D-08`, `P2-20`).
+pub struct Sx1262Radio<SPI, NRST, BUSY, DIO1, DELAY> {
     spi: SPI,
     nrst: NRST,
     busy: BUSY,
@@ -138,27 +150,6 @@ pub struct Sx1262Radio<SPI, NRST, BUSY, DIO1, DELAY = HostNoopDelay> {
     delay: DELAY,
     region: RfRegion,
     modulation: LoRaModulation,
-}
-
-impl<SPI, NRST, BUSY, DIO1> Sx1262Radio<SPI, NRST, BUSY, DIO1, HostNoopDelay> {
-    pub fn new(
-        spi: SPI,
-        nrst: NRST,
-        busy: BUSY,
-        dio1: DIO1,
-        region: RfRegion,
-        modulation: LoRaModulation,
-    ) -> Self {
-        Self {
-            spi,
-            nrst,
-            busy,
-            dio1,
-            delay: HostNoopDelay,
-            region,
-            modulation,
-        }
-    }
 }
 
 impl<SPI, NRST, BUSY, DIO1, DELAY, SpiE, PinE> Sx1262Radio<SPI, NRST, BUSY, DIO1, DELAY>
@@ -191,6 +182,10 @@ where
 
     pub const fn modulation(&self) -> LoRaModulation {
         self.modulation
+    }
+
+    pub fn delay_mut(&mut self) -> &mut DELAY {
+        &mut self.delay
     }
 
     async fn wait_ready(&mut self) -> Result<(), RadioError<SpiE, PinE>> {
@@ -365,6 +360,15 @@ where
             .await
     }
 
+    /// Forces the SX1262 back to `STDBY_RC` (`0x80, 0x00`) after an unexpected DIO1 guard timeout.
+    pub async fn enter_standby(&mut self) -> Result<(), RadioError<SpiE, PinE>> {
+        self.wait_ready().await?;
+        self.spi
+            .write(&[opcodes::SET_STANDBY, 0x00])
+            .await
+            .map_err(RadioError::Spi)
+    }
+
     /// Runs hardware Channel Activity Detection (4-symbol LoRa CAD) prior to transmitting!
     pub async fn channel_clear_cad(&mut self) -> Result<bool, RadioError<SpiE, PinE>> {
         self.clear_irq(0xFFFF).await?;
@@ -399,7 +403,8 @@ where
         self.dio1.wait_for_high().await.map_err(RadioError::Pin)?;
         let irq = self.read_irq().await?;
         self.clear_irq(0xFFFF).await?;
-        if (irq & IRQ_TIMEOUT) != 0 {
+        if (irq & IRQ_TIMEOUT) != 0 || (irq & IRQ_CAD_DONE) == 0 {
+            let _ = self.enter_standby().await;
             return Err(RadioError::Timeout);
         }
         Ok((irq & IRQ_CAD_DETECTED) == 0)
@@ -407,7 +412,7 @@ where
 
     /// Transmits a CellFall™ wire frame (`<= 220 bytes`, `ToA <= 285 ms < 400 ms` FCC §15.247) after CAD check.
     pub async fn transmit_frame(&mut self, frame: &[u8]) -> Result<(), RadioError<SpiE, PinE>> {
-        if frame.len() > LORA_MAX_FRAME_LEN {
+        if frame.len() == 0 || frame.len() > LORA_MAX_FRAME_LEN {
             return Err(RadioError::FrameTooLarge);
         }
         if !self.channel_clear_cad().await? {
@@ -467,7 +472,8 @@ where
         self.dio1.wait_for_high().await.map_err(RadioError::Pin)?;
         let irq = self.read_irq().await?;
         self.clear_irq(0xFFFF).await?;
-        if (irq & IRQ_TIMEOUT) != 0 {
+        if (irq & IRQ_TIMEOUT) != 0 || (irq & IRQ_TX_DONE) == 0 {
+            let _ = self.enter_standby().await;
             Err(RadioError::Timeout)
         } else {
             Ok(())
@@ -482,7 +488,7 @@ where
     ) -> Result<RxMetadata, RadioError<SpiE, PinE>> {
         self.configure_rx_packet_params().await?;
         self.clear_irq(0xFFFF).await?;
-        let mask = (IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_TIMEOUT).to_be_bytes();
+        let mask = (IRQ_RX_DONE | IRQ_HEADER_ERR | IRQ_CRC_ERR | IRQ_TIMEOUT).to_be_bytes();
         self.wait_ready().await?;
         self.spi
             .write(&[
@@ -526,7 +532,7 @@ where
     ) -> Result<RxMetadata, RadioError<SpiE, PinE>> {
         self.configure_rx_packet_params().await?;
         self.clear_irq(0xFFFF).await?;
-        let mask = (IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_TIMEOUT).to_be_bytes();
+        let mask = (IRQ_RX_DONE | IRQ_HEADER_ERR | IRQ_CRC_ERR | IRQ_TIMEOUT).to_be_bytes();
         self.wait_ready().await?;
         self.spi
             .write(&[
@@ -581,8 +587,14 @@ where
         if (irq & IRQ_TIMEOUT) != 0 {
             return Err(RadioError::Timeout);
         }
-        if (irq & IRQ_CRC_ERR) != 0 {
+        if (irq & (IRQ_CRC_ERR | IRQ_HEADER_ERR)) != 0 {
             return Err(RadioError::CrcError);
+        }
+        // Positive IRQ_RX_DONE guard (`P2-20`): if software DIO1 guard expired early (`irq == 0`),
+        // force STDBY_RC and return `Timeout` rather than reading stale SX1262 RX buffer bytes!
+        if (irq & IRQ_RX_DONE) == 0 {
+            let _ = self.enter_standby().await;
+            return Err(RadioError::Timeout);
         }
 
         let mut rx_stat = [opcodes::GET_RX_BUFFER_STATUS, 0, 0, 0];
@@ -591,6 +603,9 @@ where
             .transfer_in_place(&mut rx_stat)
             .await
             .map_err(RadioError::Spi)?;
+        if rx_stat[2] == 0 {
+            return Err(RadioError::CrcError);
+        }
         let len = (rx_stat[2] as usize).min(LORA_MAX_FRAME_LEN);
         let offset = rx_stat[3];
 
@@ -669,5 +684,111 @@ mod tests {
             t_preamble_us + (4 * t_sym_us) > 18_000,
             "Preamble duration must exceed 2*6ms + 6ms = 18ms duty cycle window"
         );
+        assert_eq!(
+            RfRegion::Eu868.regulatory_region(),
+            mesh_core::airtime::RegulatoryRegion::Eu868EtsiG3
+        );
+    }
+
+    #[tokio::test]
+    async fn sx1262_rx_rejects_zero_irq_and_header_err_without_reading_stale_fifo() {
+        extern crate std;
+        use core::convert::Infallible;
+
+        #[derive(Default)]
+        struct MockPin;
+        impl embedded_hal::digital::ErrorType for MockPin {
+            type Error = Infallible;
+        }
+        impl OutputPin for MockPin {
+            fn set_low(&mut self) -> Result<(), Infallible> {
+                Ok(())
+            }
+            fn set_high(&mut self) -> Result<(), Infallible> {
+                Ok(())
+            }
+        }
+        impl Wait for MockPin {
+            async fn wait_for_high(&mut self) -> Result<(), Infallible> {
+                Ok(())
+            }
+            async fn wait_for_low(&mut self) -> Result<(), Infallible> {
+                Ok(())
+            }
+            async fn wait_for_rising_edge(&mut self) -> Result<(), Infallible> {
+                Ok(())
+            }
+            async fn wait_for_falling_edge(&mut self) -> Result<(), Infallible> {
+                Ok(())
+            }
+            async fn wait_for_any_edge(&mut self) -> Result<(), Infallible> {
+                Ok(())
+            }
+        }
+
+        struct MockSpi {
+            next_irq: u16,
+            saw_read_buffer: bool,
+            saw_standby: bool,
+        }
+        impl embedded_hal_async::spi::ErrorType for MockSpi {
+            type Error = Infallible;
+        }
+        impl SpiDevice for MockSpi {
+            async fn transaction(
+                &mut self,
+                operations: &mut [Operation<'_, u8>],
+            ) -> Result<(), Infallible> {
+                for op in operations {
+                    match op {
+                        Operation::Write(w) => {
+                            if w.first().copied() == Some(opcodes::SET_STANDBY) {
+                                self.saw_standby = true;
+                            }
+                            if w.first().copied() == Some(opcodes::READ_BUFFER) {
+                                self.saw_read_buffer = true;
+                            }
+                        }
+                        Operation::TransferInPlace(buf) => {
+                            if buf.first().copied() == Some(opcodes::GET_IRQ_STATUS) && buf.len() >= 4 {
+                                let b = self.next_irq.to_be_bytes();
+                                buf[2] = b[0];
+                                buf[3] = b[1];
+                            }
+                            if buf.first().copied() == Some(opcodes::READ_BUFFER) {
+                                self.saw_read_buffer = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        // 1. Software DIO1 guard timeout (`irq == 0`): must force SET_STANDBY and return Timeout without READ_BUFFER!
+        let mut radio = Sx1262Radio::new_with_delay(
+            MockSpi {
+                next_irq: 0,
+                saw_read_buffer: false,
+                saw_standby: false,
+            },
+            MockPin,
+            MockPin,
+            MockPin,
+            HostNoopDelay,
+            RfRegion::Us915,
+            LoRaModulation::DTS_SF9_500K,
+        );
+        let mut rx = [0xAAu8; LORA_MAX_FRAME_LEN];
+        assert_eq!(radio.receive_bounded(50, &mut rx).await, Err(RadioError::Timeout));
+        assert!(radio.spi.saw_standby, "irq==0 must return radio to STDBY_RC");
+        assert!(!radio.spi.saw_read_buffer, "irq==0 must NEVER read stale RX FIFO");
+
+        // 2. IRQ_HEADER_ERR (`1 << 5`): must return CrcError without READ_BUFFER!
+        radio.spi.next_irq = IRQ_HEADER_ERR;
+        radio.spi.saw_read_buffer = false;
+        assert_eq!(radio.receive_duty_cycle(&mut rx).await, Err(RadioError::CrcError));
+        assert!(!radio.spi.saw_read_buffer, "IRQ_HEADER_ERR must NEVER read RX FIFO");
     }
 }

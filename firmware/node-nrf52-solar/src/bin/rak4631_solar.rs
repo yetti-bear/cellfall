@@ -9,9 +9,10 @@ pub mod freelist_alloc {
     use core::ptr;
     use core::sync::atomic::{AtomicBool, Ordering};
 
-    /// 96 KiB SRAM heap (`12,288 x 8-byte` words, `<< 232 KiB` nRF52840 app RAM) — supports `16 KiB`
-    /// SRAM DTN + `32 KiB` transient Balloon KDF + `MeshRouter` tables with generous headroom.
-    pub const HEAP_WORDS: usize = (96 * 1024) / 8;
+    /// 160 KiB SRAM heap (`20,480 x 8-byte` words, leaving `72 KiB` stack/static headroom inside
+    /// the `232 KiB` nRF52840 app RAM) — supports `192` full routes + `16 KiB` SRAM DTN + `128`
+    /// `seen_packets` + `64 KiB` transient Balloon KDF scratch with `> 30 KiB` spare margin (`P2-03`).
+    pub const HEAP_WORDS: usize = (160 * 1024) / 8;
     const ALLOC_FLAG: usize = 1;
     const SIZE_MASK: usize = !7;
 
@@ -121,8 +122,6 @@ pub mod freelist_alloc {
                 }
 
                 if (hdr & ALLOC_FLAG) == 0 {
-                    // Payload must start at an address aligned to `align`, with an 8B back-offset / block header.
-                    // For align == 8, payload_off = off + 8. For align > 8, split a front padding block (>= 16B) if needed.
                     let raw_payload_addr = (base as usize) + off + 8;
                     let aligned_payload_addr = (raw_payload_addr + (align - 1)) & !(align - 1);
                     let front_pad = aligned_payload_addr - raw_payload_addr;
@@ -150,7 +149,6 @@ pub mod freelist_alloc {
                             None => break,
                         };
                         if blk_size >= front_pad + needed_after_pad {
-                            // Carve front free block of size `front_pad` (>= 8B, multiple of 8B)
                             ptr::write(hdr_ptr, front_pad & SIZE_MASK);
                             let aligned_hdr_ptr = base.add(off + front_pad) as *mut usize;
                             let avail = blk_size - front_pad;
@@ -206,12 +204,51 @@ fn main() {
 mod host_alloc_tests {
     use super::freelist_alloc::{CoalescingHeap, HEAP_WORDS};
     use core::alloc::{GlobalAlloc, Layout};
+    use mesh_core::router::RouteEntry;
+    use node_nrf52_solar::{NRF52_MAX_ROUTES, NRF52_SRAM_DTN_BUDGET_BYTES};
 
     #[test]
-    fn coalescing_freelist_survives_5000_churn_cycles_without_fragmentation_leak() {
+    fn coalescing_freelist_survives_5000_churn_cycles_and_full_192_route_16k_dtn_peak_budget() {
         static TEST_HEAP: CoalescingHeap = CoalescingHeap::new();
+        let route_entry_bytes = core::mem::size_of::<RouteEntry>();
+        assert!(
+            route_entry_bytes <= 256,
+            "RouteEntry size ({route_entry_bytes}B) must stay bounded <= 256B"
+        );
+
         unsafe {
-            // Simulate 5,000 cycles of LoRa packet buffers + 32 KiB Balloon KDF scratch allocations
+            // 1. Simultaneously allocate 192 BTreeMap-sized route blocks + 16 KiB DTN + 4 KiB seen ring
+            // + 32 neighbors + 24 scheduled TX packets + 64 KiB Balloon KDF scratch (`P2-03` peak proof!).
+            let route_blk = Layout::from_size_align(route_entry_bytes + 64, 8).unwrap();
+            let mut live_ptrs = std::vec::Vec::new();
+            for _ in 0..NRF52_MAX_ROUTES {
+                let p = TEST_HEAP.alloc(route_blk);
+                assert!(!p.is_null(), "192-route table must fit cleanly in 160 KiB heap");
+                live_ptrs.push((p, route_blk));
+            }
+            let dtn_layout = Layout::from_size_align(NRF52_SRAM_DTN_BUDGET_BYTES, 8).unwrap();
+            let p_dtn = TEST_HEAP.alloc(dtn_layout);
+            assert!(!p_dtn.is_null(), "16 KiB DTN mailbox must allocate alongside 192 routes");
+            live_ptrs.push((p_dtn, dtn_layout));
+
+            let ring_layout = Layout::from_size_align(8 * 1024, 8).unwrap();
+            let p_rings = TEST_HEAP.alloc(ring_layout);
+            assert!(!p_rings.is_null());
+            live_ptrs.push((p_rings, ring_layout));
+
+            let balloon_64k = Layout::from_size_align(64 * 1024, 8).unwrap();
+            let p_balloon = TEST_HEAP.alloc(balloon_64k);
+            assert!(
+                !p_balloon.is_null(),
+                "64 KiB Balloon KDF scratch must STILL succeed at peak 192-route + 16 KiB DTN occupancy"
+            );
+            TEST_HEAP.dealloc(p_balloon, balloon_64k);
+
+            for (p, l) in live_ptrs {
+                TEST_HEAP.dealloc(p, l);
+            }
+
+            // 2. Simulate 5,000 cycles of LoRa packet buffers + 64 KiB Balloon KDF scratch allocations
             for i in 0..5_000usize {
                 let l_pkt = Layout::from_size_align(256 + (i % 512), 8).unwrap();
                 let l_tree = Layout::from_size_align(64, 16).unwrap();
@@ -221,17 +258,16 @@ mod host_alloc_tests {
                 assert_eq!((p2 as usize) % 16, 0);
 
                 if i % 50 == 0 {
-                    let l_balloon = Layout::from_size_align(32 * 1024, 8).unwrap();
-                    let pb = TEST_HEAP.alloc(l_balloon);
-                    assert!(!pb.is_null(), "32 KiB Balloon KDF block must allocate cleanly");
-                    TEST_HEAP.dealloc(pb, l_balloon);
+                    let pb = TEST_HEAP.alloc(balloon_64k);
+                    assert!(!pb.is_null(), "64 KiB Balloon KDF block must allocate cleanly");
+                    TEST_HEAP.dealloc(pb, balloon_64k);
                 }
 
                 TEST_HEAP.dealloc(p1, l_pkt);
                 TEST_HEAP.dealloc(p2, l_tree);
             }
 
-            // Full coalescing check: after freeing everything, a single (HEAP_WORDS*8 - 16) block must still succeed!
+            // 3. Full coalescing check: after freeing everything, a single (HEAP_WORDS*8 - 16) block must still succeed!
             let full_layout = Layout::from_size_align(HEAP_WORDS * 8 - 16, 8).unwrap();
             let full_ptr = TEST_HEAP.alloc(full_layout);
             assert!(
@@ -339,23 +375,49 @@ mod bare_metal_nrf52840 {
         handler: DefaultExceptionHandler,
     }; 48];
 
+    /// Unexpected exception or stray IRQ triggers a deterministic `SYSRESETREQ` recovery
+    /// rather than wedging the remote solar repeater in an infinite `wfe` loop (`P2-29`).
     #[no_mangle]
     pub unsafe extern "C" fn DefaultExceptionHandler() {
-        loop {
-            core::arch::asm!("wfe");
-        }
+        HardFaultHandler();
     }
 
     #[no_mangle]
     pub unsafe extern "C" fn HardFaultHandler() {
         const SCB_AIRCR: *mut u32 = 0xE000_ED0C as *mut u32;
         ptr::write_volatile(SCB_AIRCR, (0x05FA << 16) | (1 << 2));
+        core::arch::asm!("dsb", options(nostack, preserves_flags));
         loop {
             core::arch::asm!("nop");
         }
     }
 
-    /// Minimal direct-register nRF52840 GPIO driver (`P0` at `0x5000_0000`, `P1` at `0x5000_0300`).
+    /// Feeds channel 0 of the nRF52840 hardware Watchdog Timer (`WDT` at `0x4001_0000`, `P2-29`).
+    #[inline]
+    unsafe fn feed_wdt() {
+        const WDT_RR0: *mut u32 = 0x4001_0600 as *mut u32;
+        ptr::write_volatile(WDT_RR0, 0x6E52_4635);
+    }
+
+    /// Configures the nRF52840 hardware Watchdog (`15 s` timeout, active during `WFE` sleep, paused on SWD halt).
+    unsafe fn init_wdt_15s() {
+        const WDT_TASKS_START: *mut u32 = 0x4001_0000 as *mut u32;
+        const WDT_RUNSTATUS: *const u32 = 0x4001_0400 as *const u32;
+        const WDT_CRV: *mut u32 = 0x4001_0504 as *mut u32;
+        const WDT_RREN: *mut u32 = 0x4001_0508 as *mut u32;
+        const WDT_CONFIG: *mut u32 = 0x4001_050C as *mut u32;
+
+        if (ptr::read_volatile(WDT_RUNSTATUS) & 1) == 0 {
+            ptr::write_volatile(WDT_CONFIG, 0x0000_0001); // SLEEP=Run, HALT=Pause
+            ptr::write_volatile(WDT_CRV, 32_768 * 15);
+            ptr::write_volatile(WDT_RREN, 0x0000_0001);
+            ptr::write_volatile(WDT_TASKS_START, 1);
+        }
+        feed_wdt();
+    }
+
+    /// Minimal direct-register nRF52840 GPIO driver (`P0` at `0x5000_0000`, `P1` at `0x5000_0300`)
+    /// with `SEVONPEND` + `GPIOTE.PORT` + `RTC0.COMPARE0` low-power `WFE` wakeup (`P2-41`).
     struct NrfGpioPin {
         port_base: usize,
         mask: u32,
@@ -385,7 +447,14 @@ mod bare_metal_nrf52840 {
 
         unsafe fn configure_input(&self) {
             let pin_cnf = (self.port_base + 0x700 + self.pin_idx * 4) as *mut u32;
-            ptr::write_volatile(pin_cnf, 0x0000_0000); // DIR=Input, INPUT=Connect
+            ptr::write_volatile(pin_cnf, 0x0000_0000); // DIR=Input, INPUT=Connect, No pull
+        }
+
+        unsafe fn set_sense_high(&self, enabled: bool) {
+            let pin_cnf = (self.port_base + 0x700 + self.pin_idx * 4) as *mut u32;
+            // SENSE=High (`2 << 16`) triggers GPIOTE.EVENTS_PORT to wake Cortex-M4F from WFE (`P2-41`).
+            let val = if enabled { 2u32 << 16 } else { 0 };
+            ptr::write_volatile(pin_cnf, val);
         }
 
         fn is_high(&self) -> bool {
@@ -413,16 +482,51 @@ mod bare_metal_nrf52840 {
     }
 
     impl Wait for NrfGpioPin {
+        /// Low-power System-ON `WFE` sleep (`~3 uA` CPU idle, `P2-41`):
+        /// Arms `PIN_CNF.SENSE = High` (`GPIOTE.EVENTS_PORT`, IRQ 6) and `RTC0.CC[0]` (`COMPARE0`, IRQ 11)
+        /// in `250 ms` slices up to `2,500 ms` (`10` slices), waking immediately on `SX1262` `DIO1` rising edge
+        /// or returning cleanly after `2.5 s` so `hal-sx1262`'s `(irq & IRQ_RX_DONE) == 0` guard exits to feed `WDT`.
         async fn wait_for_high(&mut self) -> Result<(), Self::Error> {
-            let mut guard = 0u32;
-            while !self.is_high() && guard < 25_000_000 {
-                guard = guard.wrapping_add(1);
-                unsafe { core::arch::asm!("nop") };
+            const GPIOTE_EVENTS_PORT: *mut u32 = 0x4000_617C as *mut u32;
+            const RTC0_EVENTS_COMPARE0: *mut u32 = 0x4000_B140 as *mut u32;
+            const RTC0_COUNTER: *const u32 = 0x4000_B504 as *const u32;
+            const RTC0_CC0: *mut u32 = 0x4000_B540 as *mut u32;
+            const NVIC_ICPR0: *mut u32 = 0xE000_E280 as *mut u32;
+            const WAKE_IRQ_MASK: u32 = (1 << 6) | (1 << 11);
+
+            if self.is_high() {
+                return Ok(());
+            }
+
+            unsafe {
+                self.set_sense_high(true);
+                for _slice in 0..10u8 {
+                    feed_wdt();
+                    if self.is_high() {
+                        break;
+                    }
+                    let now_ticks = ptr::read_volatile(RTC0_COUNTER) & 0x00FF_FFFF;
+                    let target_ticks = (now_ticks.wrapping_add(256)) & 0x00FF_FFFF; // ~250 ms @ 1024 Hz
+                    ptr::write_volatile(RTC0_EVENTS_COMPARE0, 0);
+                    ptr::write_volatile(GPIOTE_EVENTS_PORT, 0);
+                    ptr::write_volatile(NVIC_ICPR0, WAKE_IRQ_MASK);
+                    ptr::write_volatile(RTC0_CC0, target_ticks);
+
+                    while !self.is_high() && ptr::read_volatile(RTC0_EVENTS_COMPARE0) == 0 {
+                        core::arch::asm!("dsb", "wfe", options(nostack, preserves_flags));
+                        ptr::write_volatile(GPIOTE_EVENTS_PORT, 0);
+                        ptr::write_volatile(NVIC_ICPR0, WAKE_IRQ_MASK);
+                    }
+                    ptr::write_volatile(RTC0_EVENTS_COMPARE0, 0);
+                    ptr::write_volatile(NVIC_ICPR0, WAKE_IRQ_MASK);
+                }
+                self.set_sense_high(false);
             }
             Ok(())
         }
 
         async fn wait_for_low(&mut self) -> Result<(), Self::Error> {
+            // Bounded ~80ms hardware guard on SX1262 BUSY line (`>= 64 cycles/us` @ 64 MHz).
             let mut guard = 0u32;
             while self.is_high() && guard < 5_000_000 {
                 guard = guard.wrapping_add(1);
@@ -444,7 +548,7 @@ mod bare_metal_nrf52840 {
         }
     }
 
-    /// Conservative 64 MHz Cortex-M4F busy-delay (`>= 64 cycles / us`) for SX1262 `>= 200 us` NRESET pulse.
+    /// Calibrated 64 MHz Cortex-M4F cycle delay (`>= 64 cycles / us`) for SX1262 `>= 200 us` NRESET pulse.
     #[derive(Clone, Copy)]
     struct CortexM64MhzDelay;
 
@@ -567,23 +671,97 @@ mod bare_metal_nrf52840 {
         }
     }
 
-    /// Reads the full 256-bit factory-programmed silicon secret (`FICR.IR[0..3] || FICR.ER[0..3]`,
-    /// Nordic nRF52840 PS §4.4.1) so repeater identity is unique, non-public, and stable across reboots.
+    /// Derives a domain-separated 256-bit identity seed from Nordic nRF52840 factory silicon registers
+    /// (`FICR.ER[0..3]` at `0x1000_0080`, `FICR.IR[0..3]` at `0x1000_0090`, and `FICR.DEVICEID[0..1]`
+    /// at `0x1000_0060`, PS v1.7 §4.4.1, `P2-29`).
+    /// Note: Field deployments MUST enable SWD readout protection (`UICR.APPROTECT = 0x00` at `0x1000_1208`).
     unsafe fn read_nrf52840_hardware_seed() -> [u8; 32] {
-        const FICR_IR_BASE: *const u32 = 0x1000_0080 as *const u32;
-        const FICR_ER_BASE: *const u32 = 0x1000_0090 as *const u32;
-        let mut seed = [0u8; 32];
+        const FICR_DEVICEID_BASE: *const u32 = 0x1000_0060 as *const u32;
+        const FICR_ER_BASE: *const u32 = 0x1000_0080 as *const u32;
+        const FICR_IR_BASE: *const u32 = 0x1000_0090 as *const u32;
+        let mut raw = [0u8; 40];
         for i in 0..4 {
-            let ir_w = ptr::read_volatile(FICR_IR_BASE.add(i));
-            seed[i * 4..i * 4 + 4].copy_from_slice(&ir_w.to_le_bytes());
             let er_w = ptr::read_volatile(FICR_ER_BASE.add(i));
-            seed[16 + i * 4..20 + i * 4].copy_from_slice(&er_w.to_le_bytes());
+            raw[i * 4..i * 4 + 4].copy_from_slice(&er_w.to_le_bytes());
+            let ir_w = ptr::read_volatile(FICR_IR_BASE.add(i));
+            raw[16 + i * 4..20 + i * 4].copy_from_slice(&ir_w.to_le_bytes());
         }
-        seed
+        for j in 0..2 {
+            let dev_w = ptr::read_volatile(FICR_DEVICEID_BASE.add(j));
+            raw[32 + j * 4..36 + j * 4].copy_from_slice(&dev_w.to_le_bytes());
+        }
+        blake3::derive_key("cellfall.nrf52840.ficr.identity.v1", &raw)
     }
 
-    /// Samples Nordic nRF52840 on-die temperature sensor (`TEMP` peripheral `0x4000_C000`, `0.25°C` units)
-    /// for real-time `LiFePO4` cold-charge Schmitt-trigger cutoff (`< +1°C` inhibit, `>= +3°C` re-enable).
+    /// Persists & increments a wear-leveled monotonic boot epoch in dedicated upper nRF52840 flash
+    /// page `0x000F_3000` (`4 KiB` = `1,024` sequential `u32` slots strictly above `808 KiB` app flash
+    /// and strictly below `0x000F_4000` UF2 bootloader) so `set_announce_seq_floor` prevents post-reboot
+    /// `announce_seq` lockout (`P2-02`).
+    unsafe fn advance_nvmc_boot_epoch() -> u32 {
+        const EPOCH_PAGE_ADDR: usize = 0x000F_3000;
+        const SLOTS_PER_PAGE: usize = 1024;
+        const MAGIC_MASK: u32 = 0xFF00_0000;
+        const MAGIC_TAG: u32 = 0xCF00_0000;
+        const NVMC_READY: *const u32 = 0x4001_E400 as *const u32;
+        const NVMC_CONFIG: *mut u32 = 0x4001_E504 as *mut u32;
+        const NVMC_ERASEPAGE: *mut u32 = 0x4001_E508 as *mut u32;
+
+        let wait_nvmc = || {
+            let mut g = 0u32;
+            while (ptr::read_volatile(NVMC_READY) & 1) == 0 && g < 4_000_000 {
+                g = g.wrapping_add(1);
+                core::arch::asm!("nop");
+            }
+        };
+
+        let page_ptr = EPOCH_PAGE_ADDR as *const u32;
+        let mut last_epoch = 0u32;
+        let mut free_slot: Option<usize> = None;
+        for idx in 0..SLOTS_PER_PAGE {
+            let word = ptr::read_volatile(page_ptr.add(idx));
+            if word == 0xFFFF_FFFF {
+                if free_slot.is_none() {
+                    free_slot = Some(idx);
+                }
+            } else if (word & MAGIC_MASK) == MAGIC_TAG {
+                let ep = word & 0x00FF_FFFF;
+                if ep > last_epoch {
+                    last_epoch = ep;
+                }
+            }
+        }
+
+        let next_epoch = (last_epoch.saturating_add(1)).min(0x00FF_FFFE);
+        let encoded = MAGIC_TAG | next_epoch;
+
+        wait_nvmc();
+        let write_idx = match free_slot {
+            Some(idx) => idx,
+            None => {
+                // Erase 4 KiB scratch page (`NVMC.CONFIG = EEN = 2`) and wrap to slot 0 (`> 10^7` boot endurance).
+                ptr::write_volatile(NVMC_CONFIG, 2);
+                wait_nvmc();
+                ptr::write_volatile(NVMC_ERASEPAGE, EPOCH_PAGE_ADDR as u32);
+                wait_nvmc();
+                ptr::write_volatile(NVMC_CONFIG, 0);
+                wait_nvmc();
+                0
+            }
+        };
+
+        ptr::write_volatile(NVMC_CONFIG, 1); // WEN = 1
+        wait_nvmc();
+        ptr::write_volatile((EPOCH_PAGE_ADDR as *mut u32).add(write_idx), encoded);
+        wait_nvmc();
+        ptr::write_volatile(NVMC_CONFIG, 0); // REN = 0
+        wait_nvmc();
+
+        next_epoch
+    }
+
+    /// Samples Nordic nRF52840 on-die temperature sensor (`TEMP` peripheral `0x4000_C000`, `0.25°C` units),
+    /// applying conservative `-4°C` die self-heating derating near freezing (`< +20°C`) so MCU self-heating
+    /// never masks a sub-freezing `LiFePO4` cell, while returning `-55°C` (fail-closed inhibit) on timeout (`P2-08`).
     unsafe fn sample_nrf52840_die_temp_c() -> i8 {
         const TEMP_TASKS_START: *mut u32 = 0x4000_C000 as *mut u32;
         const TEMP_TASKS_STOP: *mut u32 = 0x4000_C004 as *mut u32;
@@ -599,17 +777,23 @@ mod bare_metal_nrf52840 {
         }
         if ptr::read_volatile(TEMP_EVENTS_DATARDY) == 0 {
             ptr::write_volatile(TEMP_TASKS_STOP, 1);
-            // Fail-safe cold assumption (`0°C` -> inhibits charging) if TEMP peripheral ever times out!
-            return 0;
+            return -55; // Fail-closed cold inhibit (`< +1°C`)!
         }
         let quarter_deg = ptr::read_volatile(TEMP_VALUE);
         ptr::write_volatile(TEMP_EVENTS_DATARDY, 0);
         ptr::write_volatile(TEMP_TASKS_STOP, 1);
-        (quarter_deg / 4).clamp(-55, 125) as i8
+        let die_c = (quarter_deg / 4).clamp(-55, 125) as i8;
+        if die_c < 20 {
+            die_c.saturating_sub(4)
+        } else {
+            die_c
+        }
     }
 
-    /// Samples `RAK19007` / `RAK4631` `VBAT` divider on `P0.05` (`AIN3`, `PSELP = 4`) via 12-bit `SAADC` (`0x4000_7000`).
-    unsafe fn sample_rak4631_vbat_mv() -> u16 {
+    /// Samples `RAK19007` / `RAK4631` `VBAT` high-impedance divider (`1MΩ / 1.5MΩ`) on `P0.05` (`AIN3`, `PSELP = 4`)
+    /// via 12-bit `SAADC` (`0x4000_7000`) with `TACQ = 40 us` (`5 << 16`), failing closed (`None`) on timeout
+    /// or disconnected/out-of-range divider readings (`< 2000 mV` or `> 4450 mV`, `P2-08`).
+    unsafe fn sample_rak4631_vbat_mv() -> Option<u16> {
         const SAADC_TASKS_START: *mut u32 = 0x4000_7000 as *mut u32;
         const SAADC_TASKS_SAMPLE: *mut u32 = 0x4000_7004 as *mut u32;
         const SAADC_TASKS_STOP: *mut u32 = 0x4000_7008 as *mut u32;
@@ -629,9 +813,9 @@ mod bare_metal_nrf52840 {
         ptr::write_volatile(SAADC_RESOLUTION, 2); // 12-bit (0..4095)
         ptr::write_volatile(SAADC_CH0_PSELP, 4); // AnalogInput3 = P0.05 (RAK19007 VBAT_AIN)
         ptr::write_volatile(SAADC_CH0_PSELN, 0); // NC (single-ended)
-        // GAIN = 1/5 (bits 8..10 = 1 -> 0.6V * 5 = 3.0V full-scale matches saadc_12bit_to_lifepo4_mv),
-        // REFSEL = Internal 0.6V (bit 12 = 0), TACQ = 10 us (bits 16..18 = 2)
-        ptr::write_volatile(SAADC_CH0_CONFIG, (1 << 8) | (2 << 16));
+        // GAIN = 1/5 (bits 8..10 = 1 -> 0.6V * 5 = 3.0V full-scale), REFSEL = Internal 0.6V,
+        // TACQ = 40 us (bits 16..18 = 5, required for >= 400 kOhm source impedance on RAK19007 divider, P2-08!).
+        ptr::write_volatile(SAADC_CH0_CONFIG, (1 << 8) | (5 << 16));
         ptr::write_volatile(SAADC_RESULT_PTR, (&mut raw_sample as *mut i16) as u32);
         ptr::write_volatile(SAADC_RESULT_MAXCNT, 1);
 
@@ -643,14 +827,18 @@ mod bare_metal_nrf52840 {
             g1 = g1.wrapping_add(1);
             core::arch::asm!("nop");
         }
+        let started = ptr::read_volatile(SAADC_EVENTS_STARTED) != 0;
 
-        ptr::write_volatile(SAADC_TASKS_SAMPLE, 1);
-        let mut g2 = 0u32;
-        while ptr::read_volatile(SAADC_EVENTS_END) == 0 && g2 < 100_000 {
-            g2 = g2.wrapping_add(1);
-            core::arch::asm!("nop");
+        let mut valid = false;
+        if started {
+            ptr::write_volatile(SAADC_TASKS_SAMPLE, 1);
+            let mut g2 = 0u32;
+            while ptr::read_volatile(SAADC_EVENTS_END) == 0 && g2 < 100_000 {
+                g2 = g2.wrapping_add(1);
+                core::arch::asm!("nop");
+            }
+            valid = ptr::read_volatile(SAADC_EVENTS_END) != 0;
         }
-        let valid = ptr::read_volatile(SAADC_EVENTS_END) != 0;
 
         ptr::write_volatile(SAADC_EVENTS_STOPPED, 0);
         ptr::write_volatile(SAADC_TASKS_STOP, 1);
@@ -661,18 +849,58 @@ mod bare_metal_nrf52840 {
         }
         ptr::write_volatile(SAADC_ENABLE, 0);
 
-        if !valid {
-            return 3200;
+        if !valid || raw_sample <= 0 {
+            return None;
         }
-        saadc_12bit_to_lifepo4_mv(raw_sample.max(0) as u16)
+        let mv = saadc_12bit_to_lifepo4_mv(raw_sample as u16);
+        if !(2000..=4450).contains(&mv) {
+            return None;
+        }
+        Some(mv)
     }
 
-    unsafe fn init_rtc0_32khz() {
+    /// Enables nRF52840 `REG1` DC-DC buck regulator, starts the RAK4631 `32.768 kHz` external crystal (`LFXO`)
+    /// with bounded fallback to internal `LFRC`, and configures `RTC0` (`1024 Hz`) + `GPIOTE.PORT` for `SEVONPEND` `WFE` sleep (`P2-41`).
+    unsafe fn init_power_clocks_and_rtc0() {
+        const POWER_DCDCEN: *mut u32 = 0x4000_0578 as *mut u32;
         const CLOCK_TASKS_LFCLKSTART: *mut u32 = 0x4000_0008 as *mut u32;
+        const CLOCK_TASKS_LFCLKSTOP: *mut u32 = 0x4000_000C as *mut u32;
+        const CLOCK_EVENTS_LFCLKSTARTED: *mut u32 = 0x4000_0104 as *mut u32;
+        const CLOCK_LFCLKSRC: *mut u32 = 0x4000_0518 as *mut u32;
+        const GPIOTE_INTENSET: *mut u32 = 0x4000_6304 as *mut u32;
         const RTC0_TASKS_START: *mut u32 = 0x4000_B000 as *mut u32;
+        const RTC0_INTENSET: *mut u32 = 0x4000_B304 as *mut u32;
         const RTC0_PRESCALER: *mut u32 = 0x4000_B508 as *mut u32;
+
+        // 1. Enable internal nRF52840 main DC-DC buck converter (`~45%` MCU active/radio current savings, P2-41).
+        ptr::write_volatile(POWER_DCDCEN, 1);
+
+        // 2. Select onboard 32.768 kHz crystal (`LFCLKSRC = Xtal = 1`) and wait for `EVENTS_LFCLKSTARTED`.
+        ptr::write_volatile(CLOCK_TASKS_LFCLKSTOP, 1);
+        ptr::write_volatile(CLOCK_EVENTS_LFCLKSTARTED, 0);
+        ptr::write_volatile(CLOCK_LFCLKSRC, 1);
         ptr::write_volatile(CLOCK_TASKS_LFCLKSTART, 1);
-        ptr::write_volatile(RTC0_PRESCALER, 31);
+        let mut xtal_guard = 0u32;
+        while ptr::read_volatile(CLOCK_EVENTS_LFCLKSTARTED) == 0 && xtal_guard < 2_500_000 {
+            xtal_guard = xtal_guard.wrapping_add(1);
+            core::arch::asm!("nop");
+        }
+        if ptr::read_volatile(CLOCK_EVENTS_LFCLKSTARTED) == 0 {
+            // Hardware resilience fallback to internal 32.768 kHz RC oscillator if external crystal is damaged.
+            ptr::write_volatile(CLOCK_TASKS_LFCLKSTOP, 1);
+            ptr::write_volatile(CLOCK_LFCLKSRC, 0);
+            ptr::write_volatile(CLOCK_TASKS_LFCLKSTART, 1);
+            let mut rc_guard = 0u32;
+            while ptr::read_volatile(CLOCK_EVENTS_LFCLKSTARTED) == 0 && rc_guard < 200_000 {
+                rc_guard = rc_guard.wrapping_add(1);
+                core::arch::asm!("nop");
+            }
+        }
+
+        // 3. Enable `GPIOTE.PORT` and `RTC0.COMPARE0` event-to-NVIC pending latches (with global IRQs masked + SEVONPEND=1).
+        ptr::write_volatile(GPIOTE_INTENSET, 1 << 31);
+        ptr::write_volatile(RTC0_PRESCALER, 31); // 32768 / 32 = 1024 Hz
+        ptr::write_volatile(RTC0_INTENSET, 1 << 16); // COMPARE0
         ptr::write_volatile(RTC0_TASKS_START, 1);
     }
 
@@ -689,9 +917,24 @@ mod bare_metal_nrf52840 {
 
     #[no_mangle]
     pub unsafe extern "C" fn Reset() -> ! {
-        // 1. Enable Cortex-M4F hardware FPU coprocessors CP10 & CP11 (`SCB->CPACR` 0xE000_ED88)
+        // 1. Mask global IRQs (`PRIMASK = 1`), clear all inherited UF2-bootloader NVIC enables/pendings,
+        // enable `SEVONPEND` for deterministic `WFE` wakeup, and enable FPU `CP10`/`CP11` followed by `DSB; ISB` (`P2-29`).
+        core::arch::asm!("cpsid i", options(nostack, preserves_flags));
+        const NVIC_ICER0: *mut u32 = 0xE000_E180 as *mut u32;
+        const NVIC_ICER1: *mut u32 = 0xE000_E184 as *mut u32;
+        const NVIC_ICPR0: *mut u32 = 0xE000_E280 as *mut u32;
+        const NVIC_ICPR1: *mut u32 = 0xE000_E284 as *mut u32;
+        ptr::write_volatile(NVIC_ICER0, 0xFFFF_FFFF);
+        ptr::write_volatile(NVIC_ICER1, 0xFFFF_FFFF);
+        ptr::write_volatile(NVIC_ICPR0, 0xFFFF_FFFF);
+        ptr::write_volatile(NVIC_ICPR1, 0xFFFF_FFFF);
+
+        const SCB_SCR: *mut u32 = 0xE000_ED10 as *mut u32;
+        ptr::write_volatile(SCB_SCR, ptr::read_volatile(SCB_SCR) | (1 << 4)); // SEVONPEND = 1
+
         const SCB_CPACR: *mut u32 = 0xE000_ED88 as *mut u32;
         ptr::write_volatile(SCB_CPACR, ptr::read_volatile(SCB_CPACR) | (0xF << 20));
+        core::arch::asm!("dsb", "isb", options(nostack, preserves_flags));
 
         // 2. Copy `.data` from Flash (`_sidata`) to SRAM (`_sdata.._edata`) & zero `.bss` (`_sbss.._ebss`)
         let mut src = &raw const _sidata;
@@ -709,18 +952,23 @@ mod bare_metal_nrf52840 {
             bss = bss.add(1);
         }
 
-        // 3. Configure RAK4631 power rails (`P1.05` SKY13373 RF switch + `P1.02` 3V3_S / cold-charge gate)
+        // 3. Bring up DC-DC buck, LFXO 32.768 kHz crystal, RTC0 + GPIOTE WFE wake latches, and 15s Hardware WDT (`P2-29`, `P2-41`)
+        init_power_clocks_and_rtc0();
+        init_wdt_15s();
+
+        // 4. Configure RAK4631 power rails (`P1.05` SKY13373 RF switch + `P1.02` 3V3_S / fail-closed LiFePO4 MPPT gate)
         let ant_sw = NrfGpioPin::new_output(pins::LORA_ANT_SW_PWR);
-        let chg_gate = NrfGpioPin::new_output(pins::WB_IO2_3V3_S_EN);
+        let mut chg_gate = NrfGpioPin::new_output(pins::WB_IO2_3V3_S_EN);
         let mut led_green = NrfGpioPin::new_output(pins::LED_GREEN);
         ant_sw.configure_output();
         chg_gate.configure_output();
+        let _ = chg_gate.set_low(); // Explicitly start with charging INHIBITED (`P2-08`)!
         led_green.configure_output();
 
         let mut rails = Rak4631PowerRails::new(ant_sw, chg_gate);
         let _ = rails.enable_rf_switch();
 
-        // 4. Configure SX1262 SPI + control GPIOs (`NRST=P1.06`, `BUSY=P1.14`, `DIO1=P1.15`)
+        // 5. Configure SX1262 SPI + control GPIOs (`NRST=P1.06`, `BUSY=P1.14`, `DIO1=P1.15`)
         let spi = Rak4631Sx1262Spi::init();
         let nrst = NrfGpioPin::new_output(pins::LORA_NRST);
         let busy = NrfGpioPin::new_input(pins::LORA_BUSY);
@@ -729,8 +977,8 @@ mod bare_metal_nrf52840 {
         busy.configure_input();
         dio1.configure_input();
 
-        init_rtc0_32khz();
         let hw_seed = read_nrf52840_hardware_seed();
+        let boot_epoch = advance_nvmc_boot_epoch();
         let mut daemon = SolarRepeaterDaemon::new_with_delay(
             hw_seed,
             "RAK4631-SOLAR",
@@ -741,6 +989,9 @@ mod bare_metal_nrf52840 {
             CortexM64MhzDelay,
             RfRegion::Us915,
         );
+        daemon
+            .router
+            .set_announce_seq_floor(boot_epoch.saturating_mul(4096));
 
         let _ = block_on(daemon.boot(0));
         let _ = led_green.set_high();
@@ -748,6 +999,7 @@ mod bare_metal_nrf52840 {
         let mut rtc_wraps = 0u64;
         let mut rtc_prev = 0u32;
         loop {
+            feed_wdt();
             let now_ms = sample_monotonic_ms(&mut rtc_wraps, &mut rtc_prev);
             let telemetry = SolarTelemetry {
                 lifepo4_mv: sample_rak4631_vbat_mv(),

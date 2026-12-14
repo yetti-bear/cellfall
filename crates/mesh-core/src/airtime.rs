@@ -93,40 +93,63 @@ pub fn recommend_lora_profile(
     }
 }
 
+/// Sub-GHz ISM regulatory domain governing hard per-device transmitter duty-cycle caps (`P2-40`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegulatoryRegion {
+    /// FCC Part 15.247 / ISED RSS-247 `902–928 MHz` (`>= 500 kHz` DTS, `ToA <= 400 ms`).
+    Us915FccDts,
+    /// ETSI EN 300 220 `869.4–869.65 MHz` sub-band `g3` (`10.0%` hard transmitter duty-cycle ceiling).
+    Eu868EtsiG3,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AirtimeDecision {
     Admitted { toa_us: u64 },
+    DroppedRegionalDutyCycle,
     DroppedDiscoveryCapExceeded,
     DroppedQoSCongestion { util_pct: u8 },
     DroppedOriginRateLimit,
 }
 
-/// Sliding 60-second rolling channel utilization estimator & 4-tier Emergency QoS token-bucket gate.
+/// Sliding 60-second rolling channel utilization estimator, regional TX duty-cycle limiter, & 4-tier Emergency QoS gate.
 #[derive(Debug, Clone)]
 pub struct AirtimeController {
     pub modulation: LoRaModulation,
-    /// 60 x 1-second buckets recording total RX + TX busy microseconds on the RF channel.
+    pub region: RegulatoryRegion,
+    /// 60 x 1-second buckets recording total RX + TX busy microseconds on the shared RF channel.
     buckets_us: [u64; 60],
     bucket_epochs: [u64; 60],
+    /// 60 x 1-second buckets recording ONLY this node's own transmitter microseconds (for ETSI 10% duty cap).
+    tx_buckets_us: [u64; 60],
+    tx_bucket_epochs: [u64; 60],
     /// Token bucket for `ANNOUNCE` discovery frames (hard-capped at 2% = 20,000 us/s).
     announce_tokens_us: u64,
     last_announce_refill_s: u64,
-    /// Per-SourceId TX airtime spent in the current 10-second fairness window.
+    /// Per-SourceId TX airtime spent in the current 10-second fairness window (bounded to <= 64 origins).
     origin_window_s: u64,
     origin_spent_us: BTreeMap<DestinationId, u64>,
 }
 
 impl AirtimeController {
     pub const ANNOUNCE_RATE_US_PER_SEC: u64 = 20_000; // Strict 2.0% long-term average (20ms/s)
-    pub const ANNOUNCE_MAX_BURST_US: u64 = 1_600_000; // Holds ~3 SF9 announces or 1 SF11 announce
+    pub const ANNOUNCE_MAX_BURST_US: u64 = 1_600_000; // Holds ~5 SF9/500k announces
     /// Single origin cannot consume more than 1.8s of LoRa TX every 10s (18% cap per sender).
     pub const MAX_ORIGIN_US_PER_10S: u64 = 1_800_000;
+    /// Hard ETSI EN 300 220 sub-band `g3` 10.0% transmitter ceiling (`6,000,000 us` per rolling 60s).
+    pub const EU868_G3_MAX_TX_US_PER_60S: u64 = 6_000_000;
 
     pub fn new(modulation: LoRaModulation) -> Self {
+        Self::with_region(modulation, RegulatoryRegion::Us915FccDts)
+    }
+
+    pub fn with_region(modulation: LoRaModulation, region: RegulatoryRegion) -> Self {
         Self {
             modulation,
+            region,
             buckets_us: [0; 60],
             bucket_epochs: [u64::MAX; 60],
+            tx_buckets_us: [0; 60],
+            tx_bucket_epochs: [u64::MAX; 60],
             announce_tokens_us: Self::ANNOUNCE_MAX_BURST_US,
             last_announce_refill_s: 0,
             origin_window_s: 0,
@@ -149,12 +172,43 @@ impl AirtimeController {
         self.buckets_us[idx] = self.buckets_us[idx].saturating_add(us);
     }
 
+    fn add_local_tx_us(&mut self, us: u64, now_s: u64) {
+        let idx = (now_s % 60) as usize;
+        if self.tx_bucket_epochs[idx] != now_s {
+            self.tx_bucket_epochs[idx] = now_s;
+            self.tx_buckets_us[idx] = 0;
+        }
+        self.tx_buckets_us[idx] = self.tx_buckets_us[idx].saturating_add(us);
+        self.add_busy_us(us, now_s);
+    }
+
+    pub fn local_tx_us_last_60s(&self, now_s: u64) -> u64 {
+        let mut total_us = 0u64;
+        for i in 0..60 {
+            if self.tx_bucket_epochs[i] != u64::MAX
+                && now_s.abs_diff(self.tx_bucket_epochs[i]) < 60
+            {
+                total_us = total_us.saturating_add(self.tx_buckets_us[i]);
+            }
+        }
+        total_us
+    }
+
+    fn exceeds_regional_tx_cap(&self, toa_us: u64, now_s: u64) -> bool {
+        match self.region {
+            RegulatoryRegion::Us915FccDts => false,
+            RegulatoryRegion::Eu868EtsiG3 => {
+                self.local_tx_us_last_60s(now_s).saturating_add(toa_us)
+                    > Self::EU868_G3_MAX_TX_US_PER_60S
+            }
+        }
+    }
+
     /// Rolling 60-second channel utilization percentage (`0..=100`).
     pub fn channel_utilization_pct(&self, now_s: u64) -> u8 {
         let mut total_us = 0u64;
         for i in 0..60 {
-            if self.bucket_epochs[i] != u64::MAX && now_s.saturating_sub(self.bucket_epochs[i]) < 60
-            {
+            if self.bucket_epochs[i] != u64::MAX && now_s.abs_diff(self.bucket_epochs[i]) < 60 {
                 total_us = total_us.saturating_add(self.buckets_us[i]);
             }
         }
@@ -172,23 +226,36 @@ impl AirtimeController {
         }
     }
 
-    /// Gate `ANNOUNCE` discovery frames strictly under the 2% airtime token bucket.
+    /// Gate `ANNOUNCE` discovery frames strictly under regional duty limits and the 2% airtime token bucket.
     pub fn try_admit_announce(&mut self, wire_bytes: usize, now_s: u64) -> AirtimeDecision {
         self.refill_announce_tokens(now_s);
         let toa_us = self.modulation.time_on_air_us(wire_bytes);
-        let util_pct = self.channel_utilization_pct(now_s);
-        if util_pct >= 25 {
-            return AirtimeDecision::DroppedQoSCongestion { util_pct };
+        if self.exceeds_regional_tx_cap(toa_us, now_s) {
+            return AirtimeDecision::DroppedRegionalDutyCycle;
         }
         if self.announce_tokens_us < toa_us {
             return AirtimeDecision::DroppedDiscoveryCapExceeded;
         }
         self.announce_tokens_us -= toa_us;
-        self.add_busy_us(toa_us, now_s);
+        self.add_local_tx_us(toa_us, now_s);
         AirtimeDecision::Admitted { toa_us }
     }
 
-    /// Gate data/SOS/voice transmissions according to TransportClass, QoSClass, and per-origin fairness.
+    /// Refunds un-transmitted `Announce` airtime when Trickle overheard suppression cancels a scheduled rebroadcast.
+    pub fn refund_suppressed_announce(&mut self, wire_bytes: usize, now_s: u64) {
+        let toa_us = self.modulation.time_on_air_us(wire_bytes);
+        self.announce_tokens_us =
+            (self.announce_tokens_us.saturating_add(toa_us)).min(Self::ANNOUNCE_MAX_BURST_US);
+        let idx = (now_s % 60) as usize;
+        if self.tx_bucket_epochs[idx] == now_s {
+            self.tx_buckets_us[idx] = self.tx_buckets_us[idx].saturating_sub(toa_us);
+        }
+        if self.bucket_epochs[idx] == now_s {
+            self.buckets_us[idx] = self.buckets_us[idx].saturating_sub(toa_us);
+        }
+    }
+
+    /// Gate data/SOS/voice transmissions according to TransportClass, RegulatoryRegion, QoSClass, and per-origin fairness.
     pub fn try_admit_tx(
         &mut self,
         transport: TransportClass,
@@ -198,14 +265,20 @@ impl AirtimeController {
         now_s: u64,
     ) -> AirtimeDecision {
         if transport != TransportClass::SubGhzNarrow {
-            // BLE, Wi-Fi P2P, HaLow, and Wormhole links do not consume shared 915 MHz LoRa airtime.
+            // BLE, Wi-Fi P2P, HaLow, and Wormhole links do not consume shared sub-GHz LoRa airtime.
             return AirtimeDecision::Admitted { toa_us: 500 };
+        }
+
+        let toa_us = self.modulation.time_on_air_us(wire_bytes);
+        // Hard statutory regional duty-cycle enforcement sits strictly below QoS policy (`P2-40`).
+        if self.exceeds_regional_tx_cap(toa_us, now_s) {
+            return AirtimeDecision::DroppedRegionalDutyCycle;
         }
 
         let util_pct = self.channel_utilization_pct(now_s);
         let ceiling_pct = match qos {
-            QoSClass::P0Sos => 35,
-            QoSClass::P1Verified => 25,
+            QoSClass::P0Sos => 45,
+            QoSClass::P1Verified => 32,
             QoSClass::P2Public => 18,
             QoSClass::P3Bulk => 10,
         };
@@ -213,22 +286,30 @@ impl AirtimeController {
             return AirtimeDecision::DroppedQoSCongestion { util_pct };
         }
 
-        // Per-origin 10-second fairness window (exempting P0 life-safety SOS).
+        // Per-origin 10-second fairness window (bounded to <= 64 tracked origins for MCU SRAM safety).
         let win = now_s / 10;
         if win != self.origin_window_s {
             self.origin_window_s = win;
             self.origin_spent_us.clear();
         }
-        let toa_us = self.modulation.time_on_air_us(wire_bytes);
-        if qos != QoSClass::P0Sos {
-            let spent = self.origin_spent_us.get(&origin).copied().unwrap_or(0);
-            if spent.saturating_add(toa_us) > Self::MAX_ORIGIN_US_PER_10S {
-                return AirtimeDecision::DroppedOriginRateLimit;
-            }
-            self.origin_spent_us.insert(origin, spent + toa_us);
+        let per_origin_cap = if qos == QoSClass::P0Sos {
+            // Even P0Sos from a single unverified origin is capped at 2.4s per 10s (24%) so one Sybil cannot starve others.
+            2_400_000
+        } else {
+            Self::MAX_ORIGIN_US_PER_10S
+        };
+        let spent = self.origin_spent_us.get(&origin).copied().unwrap_or(0);
+        if spent.saturating_add(toa_us) > per_origin_cap {
+            return AirtimeDecision::DroppedOriginRateLimit;
         }
+        if !self.origin_spent_us.contains_key(&origin) && self.origin_spent_us.len() >= 64 {
+            if let Some(first_key) = self.origin_spent_us.keys().next().copied() {
+                self.origin_spent_us.remove(&first_key);
+            }
+        }
+        self.origin_spent_us.insert(origin, spent + toa_us);
 
-        self.add_busy_us(toa_us, now_s);
+        self.add_local_tx_us(toa_us, now_s);
         AirtimeDecision::Admitted { toa_us }
     }
 }

@@ -287,6 +287,7 @@ dependencies = [
 name = "node-nrf52-solar"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "embedded-hal",
  "embedded-hal-async",
  "hal-sx1262",

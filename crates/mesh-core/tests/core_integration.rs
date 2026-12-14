@@ -63,14 +63,14 @@ fn wire_v2_header_roundtrip_and_large_high_bw_frame() {
     let decoded = WireFrame::decode(&encoded).unwrap();
     assert_eq!(decoded, frame);
 
-    let triage = TriageCheckIn {
-        code: TriageCode::NeedMedical,
-        lat_e6: 45_523_064,
-        lon_e6: -122_676_483,
-        timestamp_s: 1_796_970_000,
-        battery_pct: 64,
-        note: "2 injured at Lincoln High gym".into(),
-    };
+    let triage = TriageCheckIn::new_unsigned(
+        TriageCode::NeedMedical,
+        45_523_064,
+        -122_676_483,
+        1_796_970_000,
+        64,
+        "2 injured at Lincoln High gym".into(),
+    );
     let t_enc = triage.encode();
     assert!(t_enc.len() <= 120);
     assert_eq!(TriageCheckIn::decode(&t_enc).unwrap(), triage);
@@ -151,7 +151,8 @@ fn hedged_dual_x25519_and_kci_signed_aead_survive_transit_hops_and_reject_tamper
         [77u8; 32],
         &hdr.aead_aad(),
         msg,
-    );
+    )
+    .unwrap();
     assert!(ct.len() <= 172, "must fit single unfragmented v2 LoRa payload");
 
     // Simulate 3 repeater hops mutating hop_limit, hop_count, next_hop_hint, prev_hop_hint, and FALLBACK_ROUTE.
@@ -177,19 +178,22 @@ fn hedged_dual_x25519_and_kci_signed_aead_survive_transit_hops_and_reject_tamper
         Err(CryptoError::AeadDecryptionFailed)
     );
 
-    // KCI-resistant signed AEAD mode
+    // KCI-resistant inner-encrypted signed AEAD mode
     let signed_ct = seal_signed_message(
         &alice,
         &bob.x25519_public_bytes(),
         [88u8; 32],
         &hdr.aead_aad(),
+        1_797_200_000,
         b"Verified KCI-immune payload",
-    );
+    )
+    .unwrap();
     let opened_signed = open_signed_message(
         &bob,
         &alice.ed25519_public_bytes(),
         &alice.x25519_public_bytes(),
         &hdr.aead_aad(),
+        Some(1_797_200_120),
         &signed_ct,
     )
     .unwrap();
@@ -319,6 +323,7 @@ fn airtime_qos_shedding_and_2_percent_announce_cap() {
 
 #[test]
 fn oracle_free_directed_routing_implicit_ack_signed_delivery_ack_and_dtn_mailbox() {
+    use mesh_core::wire::Millis;
     let iface = InterfaceId(0);
     let caps_rep = AnnouncePayload::CAP_REPEATER | AnnouncePayload::CAP_DTN_MAILBOX;
 
@@ -339,8 +344,8 @@ fn oracle_free_directed_routing_implicit_ack_signed_delivery_ack_and_dtn_mailbox
         RouterAction::Transmit { frame, .. } => frame.clone(),
         _ => panic!("expected announce tx"),
     };
-    let rep1_reb = rep_primary.handle_incoming(iface, None, 8, bob_ann.clone(), 100_000);
-    let rep2_reb = rep_backup.handle_incoming(iface, None, -5, bob_ann, 100_000);
+    let rep1_reb = rep_primary.handle_incoming(iface, None, 8, bob_ann.clone(), Millis(100_000));
+    let rep2_reb = rep_backup.handle_incoming(iface, None, -5, bob_ann, Millis(100_000));
 
     let rep1_ann = rep1_reb
         .into_iter()
@@ -358,8 +363,8 @@ fn oracle_free_directed_routing_implicit_ack_signed_delivery_ack_and_dtn_mailbox
         .expect("rep_backup rebroadcasts Bob announce");
 
     // Alice hears both repeaters with `prev_hop = None`; selects rep_primary via `prev_hop_hint`!
-    alice.handle_incoming(iface, None, -4, rep2_ann, 100_200);
-    alice.handle_incoming(iface, None, 6, rep1_ann, 100_250);
+    alice.handle_incoming(iface, None, -4, rep2_ann, Millis(100_200));
+    alice.handle_incoming(iface, None, 6, rep1_ann, Millis(100_250));
     assert_eq!(
         alice.lookup_route(&bob.local_id(), 101).unwrap().next_hop_hint,
         rep_primary.local_id().next_hop_hint()
@@ -381,8 +386,8 @@ fn oracle_free_directed_routing_implicit_ack_signed_delivery_ack_and_dtn_mailbox
         _ => panic!("expected unicast tx"),
     };
 
-    let r1_act = rep_primary.handle_incoming(iface, None, 6, tx_frame.clone(), 105_000);
-    let r2_act = rep_backup.handle_incoming(iface, None, -4, tx_frame, 105_000);
+    let r1_act = rep_primary.handle_incoming(iface, None, 6, tx_frame.clone(), Millis(105_000));
+    let r2_act = rep_backup.handle_incoming(iface, None, -4, tx_frame, Millis(105_000));
     assert_eq!(r1_act.len(), 1);
     assert!(r2_act.is_empty(), "non-designated backup waits quietly");
     assert_eq!(rep_primary.dtn.len(), 1, "last-mile repeater holds DTN custody");
@@ -392,14 +397,15 @@ fn oracle_free_directed_routing_implicit_ack_signed_delivery_ack_and_dtn_mailbox
         _ => panic!("expected forward"),
     };
 
-    rep_backup.handle_incoming(iface, None, 5, forwarded.clone(), 105_050);
+    rep_backup.handle_incoming(iface, None, 5, forwarded.clone(), Millis(105_050));
+    // Poll well past the [106_432..108_300] ms fallback deadline so assertion is strictly non-vacuous (EV-9)!
     assert!(
-        rep_backup.poll_timers(106_000).is_empty(),
-        "authenticated implicit overhearing ACK cancelled redundant backup retransmission"
+        rep_backup.poll_timers(Millis(110_000)).is_empty(),
+        "implicit overhearing ACK matching expected_primary_prev_hint must cancel backup retransmission"
     );
 
     // Bob receives message cleanly and emits a signed DeliveryAckReceipt!
-    let bob_acts = bob.handle_incoming(iface, None, 8, forwarded, 105_100);
+    let bob_acts = bob.handle_incoming(iface, None, 8, forwarded, Millis(105_100));
     assert!(bob_acts.iter().any(|a| matches!(
         a,
         RouterAction::DeliverLocal { payload, .. } if payload == b"Checking in via neighborhood mesh"
@@ -414,7 +420,7 @@ fn oracle_free_directed_routing_implicit_ack_signed_delivery_ack_and_dtn_mailbox
     assert!(signed_ack.wire_len() <= LORA_MAX_FRAME_LEN);
 
     // rep_primary verifies Bob's Ed25519 DeliveryAckReceipt and releases DTN custody!
-    rep_primary.handle_incoming(iface, None, 8, signed_ack, 105_150);
+    rep_primary.handle_incoming(iface, None, 8, signed_ack, Millis(105_150));
     assert_eq!(rep_primary.dtn.len(), 0, "signed DeliveryAckReceipt released custody");
 
     // Case 2: Primary repeater loses power! Backup repeater steps in after fallback timeout!
@@ -425,15 +431,15 @@ fn oracle_free_directed_routing_implicit_ack_signed_delivery_ack_and_dtn_mailbox
             FrameFlags::NONE,
             bob.local_id(),
             b"Second message after primary repeater died".to_vec(),
-            110,
+            115,
         )
         .unwrap()[0]
     {
         RouterAction::Transmit { frame, .. } => frame.clone(),
         _ => panic!("expected tx2"),
     };
-    assert!(rep_backup.handle_incoming(iface, None, -4, tx2, 110_000).is_empty());
-    let fallback_acts = rep_backup.poll_timers(113_000);
+    assert!(rep_backup.handle_incoming(iface, None, -4, tx2, Millis(115_000)).is_empty());
+    let fallback_acts = rep_backup.poll_timers(Millis(119_000));
     assert_eq!(fallback_acts.len(), 1, "backup repeater promoted after silence");
 
     // Case 3: DTN Mailbox priority eviction protects P0Sos when flash fills up.
@@ -467,7 +473,7 @@ fn oracle_free_directed_routing_implicit_ack_signed_delivery_ack_and_dtn_mailbox
     .unwrap();
     let sos_id = sos.header.packet_id;
     assert!(small_dtn.store(sos.clone(), 210, 3600));
-    let sync_req = CustodySyncRequest::sign_pull(bob.identity(), 215, &[], 5);
+    let sync_req = CustodySyncRequest::sign_pull(bob.identity(), 215, &[], 4);
     let pulled = small_dtn.query_sync(&sync_req, 215, 10);
     assert_eq!(pulled[0].header.packet_id, sos_id, "P0Sos delivered first");
 

@@ -7,10 +7,15 @@ use crate::wire::{DestinationId, QoSClass, WireError, WireFrame};
 
 pub const DEFAULT_TTL_SECONDS: u64 = 72 * 3600; // 72-hour blackout retention
 /// Overhead estimate per `BTreeMap` + `Vec` heap allocation in `#![no_std]` `alloc` so MCU RAM budgets cannot be exceeded.
-pub const PER_ENTRY_HEAP_OVERHEAD: usize = 96;
-/// Maximum `already_have` exact packet IDs carried in a single LoRa `CustodySyncRequest` (`148 + 4*5 = 168 B <= 172 B`).
-pub const MAX_LORA_SYNC_HAVE_IDS: usize = 5;
+pub const PER_ENTRY_HEAP_OVERHEAD: usize = 128;
+/// Maximum `already_have` exact packet IDs carried in a single LoRa `CustodySyncRequest` (`153 + 4*4 = 169 B <= 172 B`).
+pub const MAX_LORA_SYNC_HAVE_IDS: usize = 4;
 pub const MAX_HIGH_BW_SYNC_HAVE_IDS: usize = 64;
+/// Maximum `P0Sos` entries a single source may hold simultaneously before overwriting its own oldest `P0Sos`.
+pub const MAX_P0_PER_SOURCE: usize = 2;
+
+/// Composite DTN custody key `(source, packet_id, content_hash16)` preventing `packet_id` squatting (`P2-17`).
+pub type CustodyKey = (DestinationId, u32, [u8; 16]);
 
 /// Statelessly self-authenticating `DeliveryAck` custody-release receipt (`148 bytes` -> `196 B` v2 LoRa frame).
 ///
@@ -149,11 +154,13 @@ impl DeliveryAckReceipt {
     }
 }
 
-/// Authenticated `CUSTODY_SYNC` request replacing the saturating 512-bit Bloom filter (`B-07`, `B-09`)
-/// with an exact bounded `already_have` packet-ID list and `Ed25519` requester signature.
+/// Authenticated `CUSTODY_SYNC` request (`B-07`, `B-09`, `P2-16`) binding `request_id` (and outer `packet_id`),
+/// monotonic/fresh `timestamp_s`, exact `already_have` packet IDs, and `Ed25519` requester ownership
+/// (`BROADCAST` pulls unconditionally refused).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustodySyncRequest {
     pub target_destination: DestinationId,
+    pub request_id: u32,
     pub timestamp_s: u32,
     pub requester_ed25519_pub: [u8; 32],
     pub requester_x25519_pub: [u8; 32],
@@ -162,11 +169,27 @@ pub struct CustodySyncRequest {
 }
 
 impl CustodySyncRequest {
-    pub const BASE_LEN: usize = 16 + 4 + 32 + 32 + 1 + 64; // 149 bytes + 4 * N (up to 5 IDs = 169B on LoRa!)
+    pub const BASE_LEN: usize = 16 + 4 + 4 + 32 + 32 + 1 + 64; // 153 bytes + 4 * N (up to 4 IDs = 169B on LoRa!)
 
     /// Constructs and signs an authenticated mailbox pull for `requester.destination_id()`.
     pub fn sign_pull(
         requester: &IdentityKeypair,
+        timestamp_s: u32,
+        already_have: &[u32],
+        max_ids: usize,
+    ) -> Self {
+        Self::sign_pull_with_id(
+            requester,
+            timestamp_s ^ 0xA55A_5AA5,
+            timestamp_s,
+            already_have,
+            max_ids,
+        )
+    }
+
+    pub fn sign_pull_with_id(
+        requester: &IdentityKeypair,
+        request_id: u32,
         timestamp_s: u32,
         already_have: &[u32],
         max_ids: usize,
@@ -178,6 +201,7 @@ impl CustodySyncRequest {
         let requester_x25519_pub = requester.x25519_public_bytes();
         let body = Self::signing_body(
             target_destination,
+            request_id,
             timestamp_s,
             &requester_ed25519_pub,
             &requester_x25519_pub,
@@ -186,6 +210,7 @@ impl CustodySyncRequest {
         let signature = requester.sign(&body);
         Self {
             target_destination,
+            request_id,
             timestamp_s,
             requester_ed25519_pub,
             requester_x25519_pub,
@@ -194,10 +219,28 @@ impl CustodySyncRequest {
         }
     }
 
+    /// Wraps this signed pull request in a `WireFrame` whose deterministic `packet_id` is bound to `self.request_id`.
+    pub fn to_wire_frame(&self, hop_limit: u8) -> Result<WireFrame, WireError> {
+        let requester_id =
+            compute_destination_id(&self.requester_ed25519_pub, &self.requester_x25519_pub);
+        WireFrame::new(
+            QoSClass::P2Public,
+            crate::wire::FrameType::CustodySync,
+            hop_limit.min(2).max(1),
+            crate::wire::FrameFlags::NONE,
+            0,
+            DestinationId::BROADCAST,
+            requester_id,
+            self.request_id,
+            self.encode(),
+        )
+    }
+
     /// Internal local query constructor (for in-router opportunistic flush on verified `Announce`).
     pub fn local_for_destination(target_destination: DestinationId) -> Self {
         Self {
             target_destination,
+            request_id: 0,
             timestamp_s: 0,
             requester_ed25519_pub: [0u8; 32],
             requester_x25519_pub: [0u8; 32],
@@ -208,14 +251,16 @@ impl CustodySyncRequest {
 
     fn signing_body(
         target_destination: DestinationId,
+        request_id: u32,
         timestamp_s: u32,
         ed25519_pub: &[u8; 32],
         x25519_pub: &[u8; 32],
         ids: &[u32],
     ) -> Vec<u8> {
-        let mut v = Vec::with_capacity(16 + 16 + 4 + 64 + 1 + ids.len() * 4);
-        v.extend_from_slice(b"cellfall.sync.v2");
+        let mut v = Vec::with_capacity(17 + 16 + 8 + 64 + 1 + ids.len() * 4);
+        v.extend_from_slice(b"cellfall.sync.v2b");
         v.extend_from_slice(&target_destination.0);
+        v.extend_from_slice(&request_id.to_be_bytes());
         v.extend_from_slice(&timestamp_s.to_be_bytes());
         v.extend_from_slice(ed25519_pub);
         v.extend_from_slice(x25519_pub);
@@ -226,15 +271,15 @@ impl CustodySyncRequest {
         v
     }
 
-    /// Verifies cryptographic ownership of the requested mailbox (`allow_broadcast_carrier` must be `false` on LoRa).
-    pub fn verify(&self, allow_broadcast_carrier: bool) -> Result<DestinationId, CryptoError> {
+    /// Verifies cryptographic ownership of the requested mailbox (`BROADCAST` pulls are unconditionally refused, `P2-16`).
+    pub fn verify(&self) -> Result<DestinationId, CryptoError> {
+        if self.target_destination.is_broadcast() || self.target_destination == DestinationId::ZERO
+        {
+            return Err(CryptoError::InvalidPublicKey);
+        }
         let requester_id =
             compute_destination_id(&self.requester_ed25519_pub, &self.requester_x25519_pub);
-        if self.target_destination.is_broadcast() {
-            if !allow_broadcast_carrier {
-                return Err(CryptoError::InvalidPublicKey);
-            }
-        } else if requester_id != self.target_destination {
+        if requester_id != self.target_destination {
             return Err(CryptoError::InvalidPublicKey);
         }
 
@@ -243,6 +288,7 @@ impl CustodySyncRequest {
         let sig = Signature::from_bytes(&self.signature);
         let body = Self::signing_body(
             self.target_destination,
+            self.request_id,
             self.timestamp_s,
             &self.requester_ed25519_pub,
             &self.requester_x25519_pub,
@@ -253,10 +299,36 @@ impl CustodySyncRequest {
         Ok(requester_id)
     }
 
+    /// Verifies signature, mailbox ownership, AND outer `WireFrame` header binding (`source` and `packet_id`)
+    /// so an eavesdropper cannot re-wrap a signed `CustodySyncRequest` under a fresh `packet_id` (`P2-16`).
+    pub fn verify_frame(&self, frame: &WireFrame) -> Result<DestinationId, CryptoError> {
+        let requester_id = self.verify()?;
+        if frame.header.source != requester_id {
+            return Err(CryptoError::InvalidPublicKey);
+        }
+        let expected = WireFrame::new(
+            frame.header.qos,
+            crate::wire::FrameType::CustodySync,
+            1,
+            crate::wire::FrameFlags::NONE,
+            0,
+            frame.header.destination,
+            requester_id,
+            self.request_id,
+            self.encode(),
+        )
+        .map_err(|_| CryptoError::MalformedEnvelope)?;
+        if frame.header.packet_id != expected.header.packet_id {
+            return Err(CryptoError::SignatureVerificationFailed);
+        }
+        Ok(requester_id)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let count = self.already_have.len().min(MAX_HIGH_BW_SYNC_HAVE_IDS);
         let mut out = Vec::with_capacity(Self::BASE_LEN + count * 4);
         out.extend_from_slice(&self.target_destination.0);
+        out.extend_from_slice(&self.request_id.to_be_bytes());
         out.extend_from_slice(&self.timestamp_s.to_be_bytes());
         out.extend_from_slice(&self.requester_ed25519_pub);
         out.extend_from_slice(&self.requester_x25519_pub);
@@ -274,17 +346,18 @@ impl CustodySyncRequest {
         }
         let mut dest = [0u8; 16];
         dest.copy_from_slice(&buf[0..16]);
-        let timestamp_s = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
+        let request_id = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
+        let timestamp_s = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
         let mut requester_ed25519_pub = [0u8; 32];
-        requester_ed25519_pub.copy_from_slice(&buf[20..52]);
+        requester_ed25519_pub.copy_from_slice(&buf[24..56]);
         let mut requester_x25519_pub = [0u8; 32];
-        requester_x25519_pub.copy_from_slice(&buf[52..84]);
-        let count = buf[84] as usize;
+        requester_x25519_pub.copy_from_slice(&buf[56..88]);
+        let count = buf[88] as usize;
         if count > MAX_HIGH_BW_SYNC_HAVE_IDS || buf.len() != Self::BASE_LEN + count * 4 {
             return Err(WireError::MalformedPayload);
         }
         let mut already_have = Vec::with_capacity(count);
-        let mut pos = 85;
+        let mut pos = 89;
         for _ in 0..count {
             already_have.push(u32::from_be_bytes([
                 buf[pos],
@@ -298,6 +371,7 @@ impl CustodySyncRequest {
         signature.copy_from_slice(&buf[pos..pos + 64]);
         Ok(Self {
             target_destination: DestinationId(dest),
+            request_id,
             timestamp_s,
             requester_ed25519_pub,
             requester_x25519_pub,
@@ -311,20 +385,22 @@ impl CustodySyncRequest {
 pub struct StoredEnvelope {
     pub frame: WireFrame,
     pub stored_at_s: u64,
+    pub last_try_s: u64,
     pub expires_at_s: u64,
     pub accounted_bytes: usize,
-    pub retried: bool,
+    pub retry_count: u8,
 }
 
-/// Bounded Store-and-Forward DTN custody mailbox accounting for both wire bytes AND heap structure overhead (`D-03`),
-/// with per-source fairness caps and destination-signed `DeliveryAckReceipt` release (`B-03`).
+/// Bounded Store-and-Forward DTN custody mailbox keyed by `(source, packet_id, content_hash16)` (`P2-17`),
+/// accounting for both wire bytes and heap node overhead (`D-03`), protecting `P0Sos` life-safety custody
+/// from Sybil `P0` eviction, and releasing custody strictly on destination-signed `DeliveryAckReceipt` (`B-03`).
 #[derive(Debug, Clone)]
 pub struct DtnMailbox {
     max_bytes: usize,
     max_per_dest: usize,
     max_per_source: usize,
     used_bytes: usize,
-    entries: BTreeMap<u32, StoredEnvelope>,
+    entries: BTreeMap<CustodyKey, StoredEnvelope>,
 }
 
 impl DtnMailbox {
@@ -355,33 +431,31 @@ impl DtnMailbox {
     }
 
     pub fn get(&self, packet_id: u32) -> Option<&StoredEnvelope> {
-        self.entries.get(&packet_id)
+        self.entries
+            .iter()
+            .find_map(|(k, v)| (k.1 == packet_id).then_some(v))
     }
 
     pub fn prune_expired(&mut self, now_s: u64) {
-        let mut expired_ids = Vec::new();
-        for (&pkt_id, env) in &self.entries {
+        let mut expired_keys = Vec::new();
+        for (&key, env) in &self.entries {
             if now_s >= env.expires_at_s {
-                expired_ids.push(pkt_id);
+                expired_keys.push(key);
             }
         }
-        for id in expired_ids {
-            if let Some(removed) = self.entries.remove(&id) {
+        for k in expired_keys {
+            if let Some(removed) = self.entries.remove(&k) {
                 self.used_bytes = self.used_bytes.saturating_sub(removed.accounted_bytes);
             }
         }
     }
 
     /// Stores an encrypted transit frame for an offline/sleeping destination.
-    /// Evicts lower-priority (`P3Bulk` -> `P2Public` -> `P1Verified`) or oldest equal-priority
-    /// packets when full, guaranteeing `P0Sos` life-safety messages are never evicted by chatter.
     pub fn store(&mut self, frame: WireFrame, now_s: u64, ttl_s: u64) -> bool {
-        let _ = self.store_with_evicted(frame, now_s, ttl_s);
-        true
+        self.store_with_evicted(frame, now_s, ttl_s).0
     }
 
-    /// Stores a frame and returns `(stored, evicted_frames_for_qspi_overflow)` so firmware can spill
-    /// overflow custody frames into external NOR flash (`QspiDtnSlot`) while keeping SRAM strictly bounded (`D-03`).
+    /// Stores a frame and returns `(stored, evicted_frames)` while keeping SRAM strictly bounded (`D-03`, `P2-17`).
     pub fn store_with_evicted(
         &mut self,
         frame: WireFrame,
@@ -390,8 +464,12 @@ impl DtnMailbox {
     ) -> (bool, Vec<WireFrame>) {
         self.prune_expired(now_s);
         let mut spilled = Vec::new();
-        let pkt_id = frame.header.packet_id;
-        if self.entries.contains_key(&pkt_id) {
+        let key: CustodyKey = (
+            frame.header.source,
+            frame.header.packet_id,
+            frame.content_hash16(),
+        );
+        if self.entries.contains_key(&key) {
             return (true, spilled);
         }
         let accounted_bytes = frame.wire_len() + PER_ENTRY_HEAP_OVERHEAD;
@@ -399,8 +477,23 @@ impl DtnMailbox {
             return (false, spilled);
         }
 
-        // Enforce per-source fairness quota so a single sender cannot monopolize custody RAM.
         let src = frame.header.source;
+        if frame.header.qos == QoSClass::P0Sos {
+            let src_p0 = self
+                .entries
+                .values()
+                .filter(|e| e.frame.header.source == src && e.frame.header.qos == QoSClass::P0Sos)
+                .count();
+            if src_p0 >= MAX_P0_PER_SOURCE {
+                if let Some(ev) = self.evict_one_for_source(src, QoSClass::P0Sos) {
+                    spilled.push(ev);
+                } else {
+                    return (false, spilled);
+                }
+            }
+        }
+
+        // Enforce per-source total fairness quota.
         let src_count = self
             .entries
             .values()
@@ -414,7 +507,7 @@ impl DtnMailbox {
             }
         }
 
-        // Enforce per-destination fairness quota.
+        // Enforce per-destination fairness quota (never evicting another sender's P0Sos!).
         let dest = frame.header.destination;
         let dest_count = self
             .entries
@@ -422,7 +515,7 @@ impl DtnMailbox {
             .filter(|e| e.frame.header.destination == dest)
             .count();
         if dest_count >= self.max_per_dest {
-            if let Some(ev) = self.evict_one_for_dest(dest, frame.header.qos) {
+            if let Some(ev) = self.evict_one_for_dest(dest, src, frame.header.qos) {
                 spilled.push(ev);
             } else {
                 return (false, spilled);
@@ -430,7 +523,7 @@ impl DtnMailbox {
         }
 
         while self.used_bytes + accounted_bytes > self.max_bytes {
-            if let Some(ev) = self.evict_lowest_priority(frame.header.qos) {
+            if let Some(ev) = self.evict_lowest_priority(src, frame.header.qos) {
                 spilled.push(ev);
             } else {
                 return (false, spilled);
@@ -439,13 +532,14 @@ impl DtnMailbox {
 
         self.used_bytes += accounted_bytes;
         self.entries.insert(
-            pkt_id,
+            key,
             StoredEnvelope {
                 frame,
                 stored_at_s: now_s,
+                last_try_s: now_s,
                 expires_at_s: now_s.saturating_add(ttl_s),
                 accounted_bytes,
-                retried: false,
+                retry_count: 0,
             },
         );
         (true, spilled)
@@ -471,13 +565,18 @@ impl DtnMailbox {
     fn evict_one_for_dest(
         &mut self,
         dest: DestinationId,
+        incoming_src: DestinationId,
         incoming_qos: QoSClass,
     ) -> Option<WireFrame> {
         let candidate = self
             .entries
             .iter()
             .filter(|(_, e)| {
-                e.frame.header.destination == dest && e.frame.header.qos >= incoming_qos
+                e.frame.header.destination == dest
+                    && (e.frame.header.qos > QoSClass::P0Sos
+                        || (incoming_qos == QoSClass::P0Sos
+                            && e.frame.header.source == incoming_src))
+                    && e.frame.header.qos >= incoming_qos
             })
             .max_by_key(|(_, e)| (e.frame.header.qos as u8, u64::MAX - e.stored_at_s))
             .map(|(&k, _)| k)?;
@@ -487,11 +586,24 @@ impl DtnMailbox {
         Some(removed.frame)
     }
 
-    fn evict_lowest_priority(&mut self, incoming_qos: QoSClass) -> Option<WireFrame> {
+    /// Evicts strictly lower-priority chatter (`P3 -> P2 -> P1`) for `P0Sos`, NEVER allowing
+    /// a newcomer/Sybil `P0Sos` to destroy another sender's non-expired `P0Sos` custody (`P2-17`).
+    fn evict_lowest_priority(
+        &mut self,
+        incoming_src: DestinationId,
+        incoming_qos: QoSClass,
+    ) -> Option<WireFrame> {
         let candidate = self
             .entries
             .iter()
-            .filter(|(_, e)| e.frame.header.qos >= incoming_qos)
+            .filter(|(_, e)| {
+                if incoming_qos == QoSClass::P0Sos {
+                    e.frame.header.qos > QoSClass::P0Sos
+                        || e.frame.header.source == incoming_src
+                } else {
+                    e.frame.header.qos >= incoming_qos
+                }
+            })
             .max_by_key(|(_, e)| (e.frame.header.qos as u8, u64::MAX - e.stored_at_s))
             .map(|(&k, _)| k)?;
 
@@ -502,13 +614,19 @@ impl DtnMailbox {
 
     /// Releases custody ONLY when `receipt` carries a valid `Ed25519` signature from the stored frame's destination (`B-03`).
     pub fn acknowledge_verified(&mut self, receipt: &DeliveryAckReceipt) -> bool {
-        let Some(stored) = self.entries.get(&receipt.acked_packet_id) else {
+        let matched_key = self
+            .entries
+            .iter()
+            .find(|(&(_, pkt_id, hash16), env)| {
+                pkt_id == receipt.acked_packet_id
+                    && hash16 == receipt.content_hash16
+                    && receipt.verify_against_stored(&env.frame).is_ok()
+            })
+            .map(|(&k, _)| k);
+        let Some(key) = matched_key else {
             return false;
         };
-        if receipt.verify_against_stored(&stored.frame).is_err() {
-            return false;
-        }
-        if let Some(removed) = self.entries.remove(&receipt.acked_packet_id) {
+        if let Some(removed) = self.entries.remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(removed.accounted_bytes);
             true
         } else {
@@ -516,8 +634,8 @@ impl DtnMailbox {
         }
     }
 
-    /// Returns queued frames matching `req.target_destination` that are not in `req.already_have`,
-    /// ordered strictly by emergency priority (`P0Sos` first, then oldest first).
+    /// Returns queued frames matching `req.target_destination` (`BROADCAST` never matched, `P2-16`)
+    /// that are not in `req.already_have`, ordered strictly by emergency priority (`P0Sos` first, then oldest first).
     pub fn query_sync(
         &mut self,
         req: &CustodySyncRequest,
@@ -525,13 +643,15 @@ impl DtnMailbox {
         limit: usize,
     ) -> Vec<WireFrame> {
         self.prune_expired(now_s);
+        if req.target_destination.is_broadcast() || req.target_destination == DestinationId::ZERO {
+            return Vec::new();
+        }
         let mut matches: Vec<&StoredEnvelope> = self
             .entries
             .values()
             .filter(|env| {
-                let dest_ok = req.target_destination.is_broadcast()
-                    || env.frame.header.destination == req.target_destination;
-                dest_ok && !req.already_have.contains(&env.frame.header.packet_id)
+                env.frame.header.destination == req.target_destination
+                    && !req.already_have.contains(&env.frame.header.packet_id)
             })
             .collect();
 
@@ -544,16 +664,60 @@ impl DtnMailbox {
     }
 
     pub fn held_ids_for(&self, dest: DestinationId, max_ids: usize) -> Vec<u32> {
+        if dest.is_broadcast() {
+            return Vec::new();
+        }
         self.entries
             .iter()
-            .filter(|(_, env)| dest.is_broadcast() || env.frame.header.destination == dest)
-            .map(|(&id, _)| id)
+            .filter(|(_, env)| env.frame.header.destination == dest)
+            .map(|(&(_, id, _), _)| id)
             .take(max_ids)
             .collect()
     }
 
-    /// Returns up to `limit` unacknowledged locally-originated frames older than `min_age_s`
-    /// for a single bounded end-to-end ARQ retransmission if no `DeliveryAckReceipt` arrived.
+    /// Peeks up to `limit` unacknowledged locally-originated frames whose last attempt was at least
+    /// `min_age_s` ago (`retry_count < 2..4` by QoS class: `4` retries for `P0Sos`/`P1Verified`,
+    /// `2` for `P2/P3`) without consuming a retry slot until a route and airtime budget are actually available (`P2-L2`).
+    pub fn peek_due_local_retries(
+        &self,
+        local_source: DestinationId,
+        now_s: u64,
+        min_age_s: u64,
+        limit: usize,
+    ) -> Vec<(CustodyKey, WireFrame)> {
+        let mut due: Vec<(u8, u64, CustodyKey)> = self
+            .entries
+            .iter()
+            .filter(|(_, env)| {
+                let max_retries = match env.frame.header.qos {
+                    QoSClass::P0Sos | QoSClass::P1Verified => 4,
+                    _ => 2,
+                };
+                env.frame.header.source == local_source
+                    && env.retry_count < max_retries
+                    && now_s < env.expires_at_s
+                    && now_s.saturating_sub(env.last_try_s) >= min_age_s
+            })
+            .map(|(&k, env)| (env.frame.header.qos as u8, env.last_try_s, k))
+            .collect();
+
+        due.sort_unstable();
+        let mut out = Vec::new();
+        for (_, _, key) in due.into_iter().take(limit) {
+            if let Some(env) = self.entries.get(&key) {
+                out.push((key, env.frame.clone()));
+            }
+        }
+        out
+    }
+
+    pub fn mark_local_retried(&mut self, key: &CustodyKey, now_s: u64) {
+        if let Some(env) = self.entries.get_mut(key) {
+            env.retry_count = env.retry_count.saturating_add(1);
+            env.last_try_s = now_s;
+        }
+    }
+
     pub fn take_due_local_retries(
         &mut self,
         local_source: DestinationId,
@@ -561,25 +725,11 @@ impl DtnMailbox {
         min_age_s: u64,
         limit: usize,
     ) -> Vec<WireFrame> {
-        let mut due_ids: Vec<(u8, u64, u32)> = self
-            .entries
-            .iter()
-            .filter(|(_, env)| {
-                env.frame.header.source == local_source
-                    && !env.retried
-                    && now_s < env.expires_at_s
-                    && now_s.saturating_sub(env.stored_at_s) >= min_age_s
-            })
-            .map(|(&id, env)| (env.frame.header.qos as u8, env.stored_at_s, id))
-            .collect();
-
-        due_ids.sort_unstable();
-        let mut out = Vec::new();
-        for (_, _, id) in due_ids.into_iter().take(limit) {
-            if let Some(env) = self.entries.get_mut(&id) {
-                env.retried = true;
-                out.push(env.frame.clone());
-            }
+        let due = self.peek_due_local_retries(local_source, now_s, min_age_s, limit);
+        let mut out = Vec::with_capacity(due.len());
+        for (k, f) in due {
+            self.mark_local_retried(&k, now_s);
+            out.push(f);
         }
         out
     }
