@@ -8,17 +8,17 @@ pub const CELLFALL_BRIDGE_TAG: &str = "[CF-SOS]";
 /// carrying a compact human-readable emergency alert so existing neighborhood Meshtastic radios
 /// display CellFall life-safety pins without reflashing!
 pub fn cellfall_sos_to_meshtastic_serial(frame: &WireFrame) -> Option<Vec<u8>> {
-    let triage = TriageCheckIn::decode(&frame.payload).ok()?;
+    let triage = TriageCheckIn::decode(frame.payload_without_pow()).ok()?;
     let label = match triage.code {
         TriageCode::Safe => "SAFE",
         TriageCode::NeedMedical => "MEDICAL",
         TriageCode::HazardBlocked => "HAZARD",
         TriageCode::ShelterOpen => "SHELTER",
     };
-    let lat = (triage.lat_e6 as f64) / 1_000_000.0;
-    let lon = (triage.lon_e6 as f64) / 1_000_000.0;
+    let lat = ((triage.lat_e6 / 10_000) as f64) / 100.0;
+    let lon = ((triage.lon_e6 / 10_000) as f64) / 100.0;
     let text = format!(
-        "{CELLFALL_BRIDGE_TAG} {label} ({lat:.4},{lon:.4}): {}",
+        "{CELLFALL_BRIDGE_TAG} {label} ({lat:.2},{lon:.2}): {}",
         triage.note
     );
     let body = text.into_bytes();

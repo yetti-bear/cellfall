@@ -20,7 +20,7 @@
 | :--- | :--- | :--- | :--- |
 | `0` | `8 bits` | `Ver(2) \| QoS(2) \| FrameType(4)` | Protocol v2 (`0b10`), QoS `0..3`, FrameType `0..7` |
 | `1` | `8 bits` | `HopLimit(4) \| HopCount(4)` | Decremented/incremented at each repeater (`0..15`) |
-| `2..4` | `16 bits` | `Flags(5) \| PayloadLen(11)` | Big-endian: `HAS_POW`, `REQ_ACK`, `IS_FRAGMENT`, `FALLBACK_ROUTE`/`WORMHOLE_TRANSIT`, `BRIDGED_EXTERNAL` + `0..2047` byte payload length |
+| `2..4` | `16 bits` | `Flags(5) \| PayloadLen(11)` | Big-endian: `REQ_ACK (b0)`, `IS_ATTESTED (b1)`, `HAS_POW (b2)`, `FALLBACK_ROUTE`/`WORMHOLE_TRANSIT (b3)`, `CODEC2_VOICE (b4)` + `0..2047` byte payload length |
 | `4..8` | `32 bits` | `PacketId` | Domain-separated BLAKE3 packet identifier (post-validation 24h dedup) |
 | `8..12` | `32 bits` | `NextHopHint` | First 4 bytes of designated next-hop repeater `DestinationId` (`0` = broadcast) |
 | `12..16` | `32 bits` | `PrevHopHint` | First 4 bytes of actual transmitting node `DestinationId` (for implicit-ACK authentication) |

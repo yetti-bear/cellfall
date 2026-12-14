@@ -1,23 +1,257 @@
 #![cfg_attr(target_arch = "arm", no_std)]
 #![cfg_attr(target_arch = "arm", no_main)]
 
+/// Coalescing 8-byte-aligned free-list block allocator usable in both bare-metal Cortex-M4F SRAM
+/// and host unit tests so long-running solar repeaters never leak heap across `Vec`/`BTreeMap` churn.
+pub mod freelist_alloc {
+    use core::alloc::{GlobalAlloc, Layout};
+    use core::cell::UnsafeCell;
+    use core::ptr;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    /// 96 KiB SRAM heap (`12,288 x 8-byte` words, `<< 232 KiB` nRF52840 app RAM) — supports `16 KiB`
+    /// SRAM DTN + `32 KiB` transient Balloon KDF + `MeshRouter` tables with generous headroom.
+    pub const HEAP_WORDS: usize = (96 * 1024) / 8;
+    const ALLOC_FLAG: usize = 1;
+    const SIZE_MASK: usize = !7;
+
+    #[repr(align(8))]
+    pub struct CoalescingHeap {
+        lock: AtomicBool,
+        initialized: UnsafeCell<bool>,
+        words: UnsafeCell<[u64; HEAP_WORDS]>,
+    }
+
+    unsafe impl Sync for CoalescingHeap {}
+
+    impl CoalescingHeap {
+        pub const fn new() -> Self {
+            Self {
+                lock: AtomicBool::new(false),
+                initialized: UnsafeCell::new(false),
+                words: UnsafeCell::new([0u64; HEAP_WORDS]),
+            }
+        }
+
+        #[inline]
+        fn acquire(&self) {
+            while self
+                .lock
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+        }
+
+        #[inline]
+        fn release(&self) {
+            self.lock.store(false, Ordering::Release);
+        }
+
+        unsafe fn ensure_init(&self) -> (*mut u8, usize) {
+            let base = (*self.words.get()).as_mut_ptr() as *mut u8;
+            let total_bytes = HEAP_WORDS * 8;
+            let init_ptr = self.initialized.get();
+            if !*init_ptr {
+                // Single free block header spanning the entire arena (header = 8 bytes, size includes header).
+                ptr::write(base as *mut usize, total_bytes & SIZE_MASK);
+                *init_ptr = true;
+            }
+            (base, total_bytes)
+        }
+
+        unsafe fn coalesce_all(base: *mut u8, total_bytes: usize) {
+            let mut off = 0usize;
+            while off < total_bytes {
+                let hdr_ptr = base.add(off) as *mut usize;
+                let hdr = ptr::read(hdr_ptr);
+                let blk_size = hdr & SIZE_MASK;
+                if blk_size < 8 || off + blk_size > total_bytes {
+                    break;
+                }
+                if (hdr & ALLOC_FLAG) == 0 {
+                    let mut merged = blk_size;
+                    while off + merged < total_bytes {
+                        let next_ptr = base.add(off + merged) as *const usize;
+                        let next_hdr = ptr::read(next_ptr);
+                        let next_size = next_hdr & SIZE_MASK;
+                        if next_size >= 8
+                            && (next_hdr & ALLOC_FLAG) == 0
+                            && off + merged + next_size <= total_bytes
+                        {
+                            merged += next_size;
+                        } else {
+                            break;
+                        }
+                    }
+                    if merged != blk_size {
+                        ptr::write(hdr_ptr, merged & SIZE_MASK);
+                    }
+                    off += merged;
+                } else {
+                    off += blk_size;
+                }
+            }
+        }
+    }
+
+    unsafe impl GlobalAlloc for CoalescingHeap {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let align = layout.align().max(8);
+            if !align.is_power_of_two() {
+                return ptr::null_mut();
+            }
+            let size_aligned = match layout.size().max(8).checked_add(7) {
+                Some(s) => s & SIZE_MASK,
+                None => return ptr::null_mut(),
+            };
+
+            self.acquire();
+            let (base, total_bytes) = self.ensure_init();
+            let mut result = ptr::null_mut();
+
+            let mut off = 0usize;
+            while off < total_bytes {
+                let hdr_ptr = base.add(off) as *mut usize;
+                let hdr = ptr::read(hdr_ptr);
+                let blk_size = hdr & SIZE_MASK;
+                if blk_size < 8 || off + blk_size > total_bytes {
+                    break;
+                }
+
+                if (hdr & ALLOC_FLAG) == 0 {
+                    // Payload must start at an address aligned to `align`, with an 8B back-offset / block header.
+                    // For align == 8, payload_off = off + 8. For align > 8, split a front padding block (>= 16B) if needed.
+                    let raw_payload_addr = (base as usize) + off + 8;
+                    let aligned_payload_addr = (raw_payload_addr + (align - 1)) & !(align - 1);
+                    let front_pad = aligned_payload_addr - raw_payload_addr;
+
+                    if front_pad == 0 {
+                        let needed = match 8usize.checked_add(size_aligned) {
+                            Some(n) => n,
+                            None => break,
+                        };
+                        if blk_size >= needed {
+                            let rem = blk_size - needed;
+                            if rem >= 8 {
+                                ptr::write(hdr_ptr, needed | ALLOC_FLAG);
+                                let split_ptr = base.add(off + needed) as *mut usize;
+                                ptr::write(split_ptr, rem & SIZE_MASK);
+                            } else {
+                                ptr::write(hdr_ptr, blk_size | ALLOC_FLAG);
+                            }
+                            result = base.add(off + 8);
+                            break;
+                        }
+                    } else if front_pad >= 8 {
+                        let needed_after_pad = match 8usize.checked_add(size_aligned) {
+                            Some(n) => n,
+                            None => break,
+                        };
+                        if blk_size >= front_pad + needed_after_pad {
+                            // Carve front free block of size `front_pad` (>= 8B, multiple of 8B)
+                            ptr::write(hdr_ptr, front_pad & SIZE_MASK);
+                            let aligned_hdr_ptr = base.add(off + front_pad) as *mut usize;
+                            let avail = blk_size - front_pad;
+                            let rem = avail - needed_after_pad;
+                            if rem >= 8 {
+                                ptr::write(aligned_hdr_ptr, needed_after_pad | ALLOC_FLAG);
+                                let tail_ptr =
+                                    base.add(off + front_pad + needed_after_pad) as *mut usize;
+                                ptr::write(tail_ptr, rem & SIZE_MASK);
+                            } else {
+                                ptr::write(aligned_hdr_ptr, avail | ALLOC_FLAG);
+                            }
+                            result = base.add(off + front_pad + 8);
+                            break;
+                        }
+                    }
+                }
+                off += blk_size;
+            }
+
+            self.release();
+            result
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+            if ptr.is_null() {
+                return;
+            }
+            self.acquire();
+            let (base, total_bytes) = self.ensure_init();
+            let base_addr = base as usize;
+            let p_addr = ptr as usize;
+            if p_addr >= base_addr + 8 && p_addr < base_addr + total_bytes {
+                let hdr_ptr = (p_addr - 8) as *mut usize;
+                let hdr = ptr::read(hdr_ptr);
+                let blk_size = hdr & SIZE_MASK;
+                if blk_size >= 8 && (p_addr - 8 - base_addr) + blk_size <= total_bytes {
+                    ptr::write(hdr_ptr, blk_size & SIZE_MASK);
+                    Self::coalesce_all(base, total_bytes);
+                }
+            }
+            self.release();
+        }
+    }
+}
+
 #[cfg(not(target_arch = "arm"))]
 fn main() {
-    // Host target stub so `cargo test` on x86_64 builds workspace binaries cleanly.
+    // Host target entrypoint so workspace builds succeed on x86_64/aarch64 Linux/macOS/Windows.
+}
+
+#[cfg(all(test, not(target_arch = "arm")))]
+mod host_alloc_tests {
+    use super::freelist_alloc::{CoalescingHeap, HEAP_WORDS};
+    use core::alloc::{GlobalAlloc, Layout};
+
+    #[test]
+    fn coalescing_freelist_survives_5000_churn_cycles_without_fragmentation_leak() {
+        static TEST_HEAP: CoalescingHeap = CoalescingHeap::new();
+        unsafe {
+            // Simulate 5,000 cycles of LoRa packet buffers + 32 KiB Balloon KDF scratch allocations
+            for i in 0..5_000usize {
+                let l_pkt = Layout::from_size_align(256 + (i % 512), 8).unwrap();
+                let l_tree = Layout::from_size_align(64, 16).unwrap();
+                let p1 = TEST_HEAP.alloc(l_pkt);
+                let p2 = TEST_HEAP.alloc(l_tree);
+                assert!(!p1.is_null() && !p2.is_null());
+                assert_eq!((p2 as usize) % 16, 0);
+
+                if i % 50 == 0 {
+                    let l_balloon = Layout::from_size_align(32 * 1024, 8).unwrap();
+                    let pb = TEST_HEAP.alloc(l_balloon);
+                    assert!(!pb.is_null(), "32 KiB Balloon KDF block must allocate cleanly");
+                    TEST_HEAP.dealloc(pb, l_balloon);
+                }
+
+                TEST_HEAP.dealloc(p1, l_pkt);
+                TEST_HEAP.dealloc(p2, l_tree);
+            }
+
+            // Full coalescing check: after freeing everything, a single (HEAP_WORDS*8 - 16) block must still succeed!
+            let full_layout = Layout::from_size_align(HEAP_WORDS * 8 - 16, 8).unwrap();
+            let full_ptr = TEST_HEAP.alloc(full_layout);
+            assert!(
+                !full_ptr.is_null(),
+                "Coalescing heap leaked or left unmerged free blocks!"
+            );
+            TEST_HEAP.dealloc(full_ptr, full_layout);
+        }
+    }
 }
 
 #[cfg(target_arch = "arm")]
 mod bare_metal_nrf52840 {
     extern crate alloc;
 
-    use core::alloc::{GlobalAlloc, Layout};
-    use core::cell::UnsafeCell;
     use core::convert::Infallible;
     use core::future::Future;
     use core::panic::PanicInfo;
     use core::pin::Pin;
     use core::ptr;
-    use core::sync::atomic::{AtomicUsize, Ordering};
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
     use embedded_hal::delay::DelayNs;
@@ -28,53 +262,10 @@ mod bare_metal_nrf52840 {
     use node_nrf52_solar::board_rak4631::{pins, saadc_12bit_to_lifepo4_mv, Rak4631PowerRails};
     use node_nrf52_solar::{SolarRepeaterDaemon, SolarTelemetry};
 
-    /// Bounded 48 KiB SRAM heap arena (`<< 232 KiB` available RAM) backing `MeshRouter` + `16 KiB` SRAM DTN (`D-01`, `D-03`).
-    const HEAP_BYTES: usize = 48 * 1024;
-
-    #[repr(align(8))]
-    struct SramHeapArena(UnsafeCell<[u8; HEAP_BYTES]>);
-    unsafe impl Sync for SramHeapArena {}
-
-    struct BumpArenaAllocator {
-        arena: SramHeapArena,
-        offset: AtomicUsize,
-    }
-
-    unsafe impl GlobalAlloc for BumpArenaAllocator {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let align_mask = layout.align().saturating_sub(1);
-            let mut cur = self.offset.load(Ordering::Relaxed);
-            loop {
-                let aligned = (cur + align_mask) & !align_mask;
-                let Some(next) = aligned.checked_add(layout.size()) else {
-                    return ptr::null_mut();
-                };
-                if next > HEAP_BYTES {
-                    return ptr::null_mut();
-                }
-                match self.offset.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::SeqCst,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        let base = self.arena.0.get() as *mut u8;
-                        return base.add(aligned);
-                    }
-                    Err(actual) => cur = actual,
-                }
-            }
-        }
-
-        unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
-    }
+    use crate::freelist_alloc::CoalescingHeap;
 
     #[global_allocator]
-    static GLOBAL_HEAP: BumpArenaAllocator = BumpArenaAllocator {
-        arena: SramHeapArena(UnsafeCell::new([0u8; HEAP_BYTES])),
-        offset: AtomicUsize::new(0),
-    };
+    static GLOBAL_HEAP: CoalescingHeap = CoalescingHeap::new();
 
     extern "C" {
         static _stack_start: u8;
@@ -157,7 +348,6 @@ mod bare_metal_nrf52840 {
 
     #[no_mangle]
     pub unsafe extern "C" fn HardFaultHandler() {
-        // Trigger Cortex-M AIRCR SYSRESETREQ clean watchdog/system reboot on unexpected fault
         const SCB_AIRCR: *mut u32 = 0xE000_ED0C as *mut u32;
         ptr::write_volatile(SCB_AIRCR, (0x05FA << 16) | (1 << 2));
         loop {
@@ -224,7 +414,6 @@ mod bare_metal_nrf52840 {
 
     impl Wait for NrfGpioPin {
         async fn wait_for_high(&mut self) -> Result<(), Self::Error> {
-            // Bounded spin-poll (~2.6s ceiling at 64 MHz) so hardware faults never wedge forever (`D-07`).
             let mut guard = 0u32;
             while !self.is_high() && guard < 25_000_000 {
                 guard = guard.wrapping_add(1);
@@ -255,20 +444,20 @@ mod bare_metal_nrf52840 {
         }
     }
 
-    /// Cycle-accurate 64 MHz Cortex-M4F busy-delay (`64 cycles / us`) for SX1262 `200 us` NRESET pulse.
+    /// Conservative 64 MHz Cortex-M4F busy-delay (`>= 64 cycles / us`) for SX1262 `>= 200 us` NRESET pulse.
     #[derive(Clone, Copy)]
     struct CortexM64MhzDelay;
 
     impl DelayNs for CortexM64MhzDelay {
         fn delay_ns(&mut self, ns: u32) {
-            let loops = ((ns as u64) * 16) / 1000 + 1;
+            let loops = ((ns as u64) * 24) / 1000 + 1;
             for _ in 0..loops {
                 unsafe { core::arch::asm!("nop") };
             }
         }
     }
 
-    /// Minimal bit-banged / SPI Mode-0 master for RAK4631 SX1262 (`P1.10` NSS, `P1.11` SCK, `P1.12` MOSI, `P1.13` MISO).
+    /// SPI Mode-0 master for RAK4631 SX1262 (`P1.10` NSS, `P1.11` SCK, `P1.12` MOSI, `P1.13` MISO).
     struct Rak4631Sx1262Spi {
         nss: NrfGpioPin,
         sck: NrfGpioPin,
@@ -362,7 +551,6 @@ mod bare_metal_nrf52840 {
         }
     }
 
-    /// Polls a single bare-metal `Future` to completion using a zero-alloc static `RawWaker`.
     fn block_on<F: Future>(mut fut: F) -> F::Output {
         unsafe fn clone_raw(_: *const ()) -> RawWaker {
             RawWaker::new(ptr::null(), &VTABLE)
@@ -379,24 +567,107 @@ mod bare_metal_nrf52840 {
         }
     }
 
+    /// Reads the full 256-bit factory-programmed silicon secret (`FICR.IR[0..3] || FICR.ER[0..3]`,
+    /// Nordic nRF52840 PS §4.4.1) so repeater identity is unique, non-public, and stable across reboots.
     unsafe fn read_nrf52840_hardware_seed() -> [u8; 32] {
-        // Read Nordic nRF52840 FICR unique 64-bit DEVICEID + 128-bit Identity Root (IR[0..3])
-        const FICR_DEVICEID0: *const u32 = 0x1000_0060 as *const u32;
-        const FICR_DEVICEID1: *const u32 = 0x1000_0064 as *const u32;
         const FICR_IR_BASE: *const u32 = 0x1000_0080 as *const u32;
+        const FICR_ER_BASE: *const u32 = 0x1000_0090 as *const u32;
         let mut seed = [0u8; 32];
-        seed[0..4].copy_from_slice(&ptr::read_volatile(FICR_DEVICEID0).to_le_bytes());
-        seed[4..8].copy_from_slice(&ptr::read_volatile(FICR_DEVICEID1).to_le_bytes());
         for i in 0..4 {
-            let w = ptr::read_volatile(FICR_IR_BASE.add(i));
-            seed[8 + i * 4..12 + i * 4].copy_from_slice(&w.to_le_bytes());
+            let ir_w = ptr::read_volatile(FICR_IR_BASE.add(i));
+            seed[i * 4..i * 4 + 4].copy_from_slice(&ir_w.to_le_bytes());
+            let er_w = ptr::read_volatile(FICR_ER_BASE.add(i));
+            seed[16 + i * 4..20 + i * 4].copy_from_slice(&er_w.to_le_bytes());
         }
-        seed[24..32].copy_from_slice(b"CF_RAK46");
         seed
     }
 
+    /// Samples Nordic nRF52840 on-die temperature sensor (`TEMP` peripheral `0x4000_C000`, `0.25°C` units)
+    /// for real-time `LiFePO4` cold-charge Schmitt-trigger cutoff (`< +1°C` inhibit, `>= +3°C` re-enable).
+    unsafe fn sample_nrf52840_die_temp_c() -> i8 {
+        const TEMP_TASKS_START: *mut u32 = 0x4000_C000 as *mut u32;
+        const TEMP_TASKS_STOP: *mut u32 = 0x4000_C004 as *mut u32;
+        const TEMP_EVENTS_DATARDY: *mut u32 = 0x4000_C100 as *mut u32;
+        const TEMP_VALUE: *const i32 = 0x4000_C508 as *const i32;
+
+        ptr::write_volatile(TEMP_EVENTS_DATARDY, 0);
+        ptr::write_volatile(TEMP_TASKS_START, 1);
+        let mut guard = 0u32;
+        while ptr::read_volatile(TEMP_EVENTS_DATARDY) == 0 && guard < 100_000 {
+            guard = guard.wrapping_add(1);
+            core::arch::asm!("nop");
+        }
+        if ptr::read_volatile(TEMP_EVENTS_DATARDY) == 0 {
+            ptr::write_volatile(TEMP_TASKS_STOP, 1);
+            // Fail-safe cold assumption (`0°C` -> inhibits charging) if TEMP peripheral ever times out!
+            return 0;
+        }
+        let quarter_deg = ptr::read_volatile(TEMP_VALUE);
+        ptr::write_volatile(TEMP_EVENTS_DATARDY, 0);
+        ptr::write_volatile(TEMP_TASKS_STOP, 1);
+        (quarter_deg / 4).clamp(-55, 125) as i8
+    }
+
+    /// Samples `RAK19007` / `RAK4631` `VBAT` divider on `P0.05` (`AIN3`, `PSELP = 4`) via 12-bit `SAADC` (`0x4000_7000`).
+    unsafe fn sample_rak4631_vbat_mv() -> u16 {
+        const SAADC_TASKS_START: *mut u32 = 0x4000_7000 as *mut u32;
+        const SAADC_TASKS_SAMPLE: *mut u32 = 0x4000_7004 as *mut u32;
+        const SAADC_TASKS_STOP: *mut u32 = 0x4000_7008 as *mut u32;
+        const SAADC_EVENTS_STARTED: *mut u32 = 0x4000_7100 as *mut u32;
+        const SAADC_EVENTS_END: *mut u32 = 0x4000_7104 as *mut u32;
+        const SAADC_EVENTS_STOPPED: *mut u32 = 0x4000_7114 as *mut u32;
+        const SAADC_ENABLE: *mut u32 = 0x4000_7500 as *mut u32;
+        const SAADC_CH0_PSELP: *mut u32 = 0x4000_7510 as *mut u32;
+        const SAADC_CH0_PSELN: *mut u32 = 0x4000_7514 as *mut u32;
+        const SAADC_CH0_CONFIG: *mut u32 = 0x4000_7518 as *mut u32;
+        const SAADC_RESOLUTION: *mut u32 = 0x4000_75F0 as *mut u32;
+        const SAADC_RESULT_PTR: *mut u32 = 0x4000_762C as *mut u32;
+        const SAADC_RESULT_MAXCNT: *mut u32 = 0x4000_7630 as *mut u32;
+
+        let mut raw_sample: i16 = 0;
+        ptr::write_volatile(SAADC_ENABLE, 1);
+        ptr::write_volatile(SAADC_RESOLUTION, 2); // 12-bit (0..4095)
+        ptr::write_volatile(SAADC_CH0_PSELP, 4); // AnalogInput3 = P0.05 (RAK19007 VBAT_AIN)
+        ptr::write_volatile(SAADC_CH0_PSELN, 0); // NC (single-ended)
+        // GAIN = 1/5 (bits 8..10 = 1 -> 0.6V * 5 = 3.0V full-scale matches saadc_12bit_to_lifepo4_mv),
+        // REFSEL = Internal 0.6V (bit 12 = 0), TACQ = 10 us (bits 16..18 = 2)
+        ptr::write_volatile(SAADC_CH0_CONFIG, (1 << 8) | (2 << 16));
+        ptr::write_volatile(SAADC_RESULT_PTR, (&mut raw_sample as *mut i16) as u32);
+        ptr::write_volatile(SAADC_RESULT_MAXCNT, 1);
+
+        ptr::write_volatile(SAADC_EVENTS_STARTED, 0);
+        ptr::write_volatile(SAADC_EVENTS_END, 0);
+        ptr::write_volatile(SAADC_TASKS_START, 1);
+        let mut g1 = 0u32;
+        while ptr::read_volatile(SAADC_EVENTS_STARTED) == 0 && g1 < 50_000 {
+            g1 = g1.wrapping_add(1);
+            core::arch::asm!("nop");
+        }
+
+        ptr::write_volatile(SAADC_TASKS_SAMPLE, 1);
+        let mut g2 = 0u32;
+        while ptr::read_volatile(SAADC_EVENTS_END) == 0 && g2 < 100_000 {
+            g2 = g2.wrapping_add(1);
+            core::arch::asm!("nop");
+        }
+        let valid = ptr::read_volatile(SAADC_EVENTS_END) != 0;
+
+        ptr::write_volatile(SAADC_EVENTS_STOPPED, 0);
+        ptr::write_volatile(SAADC_TASKS_STOP, 1);
+        let mut g3 = 0u32;
+        while ptr::read_volatile(SAADC_EVENTS_STOPPED) == 0 && g3 < 50_000 {
+            g3 = g3.wrapping_add(1);
+            core::arch::asm!("nop");
+        }
+        ptr::write_volatile(SAADC_ENABLE, 0);
+
+        if !valid {
+            return 3200;
+        }
+        saadc_12bit_to_lifepo4_mv(raw_sample.max(0) as u16)
+    }
+
     unsafe fn init_rtc0_32khz() {
-        // Start LFCLK (0x4000_0000) & 24-bit RTC0 (`0x4000_B000`) at 1024 Hz (PRESCALER = 31 -> 0.9765625 ms/tick)
         const CLOCK_TASKS_LFCLKSTART: *mut u32 = 0x4000_0008 as *mut u32;
         const RTC0_TASKS_START: *mut u32 = 0x4000_B000 as *mut u32;
         const RTC0_PRESCALER: *mut u32 = 0x4000_B508 as *mut u32;
@@ -427,14 +698,14 @@ mod bare_metal_nrf52840 {
         let mut dst = &raw mut _sdata;
         let edata = &raw mut _edata;
         while dst < edata {
-            ptr::write(dst, ptr::read(src));
+            ptr::write_volatile(dst, ptr::read_volatile(src));
             dst = dst.add(1);
             src = src.add(1);
         }
         let mut bss = &raw mut _sbss;
         let ebss = &raw mut _ebss;
         while bss < ebss {
-            ptr::write(bss, 0);
+            ptr::write_volatile(bss, 0);
             bss = bss.add(1);
         }
 
@@ -479,9 +750,9 @@ mod bare_metal_nrf52840 {
         loop {
             let now_ms = sample_monotonic_ms(&mut rtc_wraps, &mut rtc_prev);
             let telemetry = SolarTelemetry {
-                lifepo4_mv: saadc_12bit_to_lifepo4_mv(2635),
+                lifepo4_mv: sample_rak4631_vbat_mv(),
                 solar_input_mv: 5000,
-                temp_celsius: 12,
+                temp_celsius: sample_nrf52840_die_temp_c(),
             };
             let _ = rails.apply_solar_charge_policy(telemetry);
             let _ = block_on(daemon.step_lora_cycle(now_ms, telemetry));
