@@ -1,12 +1,12 @@
 # CellFall™ — Pass-3 Final Pre-Launch & Pre-PPA Closure Audit Charter (`Wire v2` Hardened)
 
 **Target Repository**: `yetti-bear/cellfall` (`main` branch — `PROTOCOL_VERSION = 2` Post-Pass-2 Remediated Baseline)  
-**Audit Scope**: Full independent verification of all **52 Pass-2 code findings** (`P2-01`..`P2-43`, `P2-L1`..`P2-L9`), **11 simulator/test evidence-integrity invariants** (`EV-1`..`EV-11`), **17 USPTO `35 U.S.C. § 112(a)` Spec/BOM parity invariants** (`§4 #1`..`#17`), and zero-regression adversarial review of all newly added code (`SEAD` hash chains, Xtensa ESP32-S3 firmware, Android Keystore `AES-256-GCM`, KCI-signed FFI, and multi-seed simulator).  
+**Audit Scope**: Full independent defensive engineering QA & specification conformance verification of all **52 Pass-2 code findings** (`P2-01`..`P2-43`, `P2-L1`..`P2-L9`), **11 simulator/test evidence-integrity invariants** (`EV-1`..`EV-11`), **17 USPTO `35 U.S.C. § 112(a)` Spec/BOM parity invariants** (`§4 #1`..`#17`), and zero-regression correctness review of all newly added code (`SEAD` hash chains, Xtensa ESP32-S3 firmware, Android Keystore `AES-256-GCM`, KCI-signed FFI, and multi-seed simulator).  
 **Classification**: **CONFIDENTIAL — FINAL PRE-PPA (`35 U.S.C. § 102` / `§ 119(e)`) & PRE-BENCH-FLASH GATE**
 
-> **Auditor Posture & Execution Rules (Zero Sycophancy)**:
+> **Reviewer Posture & Execution Rules (Zero Sycophancy, Strictly Defensive QA)**:
 > 1. **Never Trust Claims, Comments, or Commit Messages**: Treat every item below as unverified until you confirm it directly in executable Rust, Dart, Kotlin, JS, HTML, linker-script, and Markdown spec files — and by running the live test/build suite wherever toolchains are present in your execution environment.
-> 2. **Empirical Verification First**: Execute the repository test suites (`cargo test`, `mesh-sim --scenario all --assert-slos`, `./web-portal/build_portal.sh`, `./scripts/flash_rak4631.sh --check-only`, `./scripts/flash_heltec_v3.sh --check-only`, `./scripts/check_trademark.sh`, and `flutter analyze && flutter test` if Flutter is installed) plus targeted adversarial scratch PoCs in `/tmp` **outside** the repository tree. Leave the repository working tree clean except for writing **`CELLFALL_CLAUDE_REDTEAM_PASS3_REPORT.md`** at the workspace root.
+> 2. **Empirical Test Execution & Defensive Reporting**: Execute the repository test suites (`cargo test`, `mesh-sim --scenario all --assert-slos`, `./web-portal/build_portal.sh`, `./scripts/flash_rak4631.sh --check-only`, `./scripts/flash_heltec_v3.sh --check-only`, `./scripts/check_trademark.sh`, and `flutter analyze && flutter test` if Flutter is installed). Report all findings strictly as **defensive software defects, invariant checks, and minimal code patches** (do **not** generate offensive exploit scripts or step-by-step attack walkthroughs), and flush **`CELLFALL_CLAUDE_REDTEAM_PASS3_REPORT.md`** incrementally after each section so progress is saved on disk.
 > 3. **Severity Calibration & Hard Exit Gate**:
 >    - `CRITICAL`: Cryptographic break, multi-hop routing blackhole, unauthenticated remote state destruction/OOM/panic, non-bootable firmware image, LiFePO4 cold-charge/overvoltage hazard, or false life-safety delivery confirmation.
 >    - `HIGH`: Remote DoS/amplification, quota/auth bypass, routing loop/hijack, unencrypted key storage, or Android background radio termination.
@@ -78,15 +78,15 @@ Verify each of the **14 MEDIUM** and **9 LOW** remediations directly in source:
 
 ## 2. Part II — Simulator & Test Evidence-Integrity Audit (`EV-1`..`EV-11`)
 
-Hostilely inspect `crates/mesh-sim/src/{rf_channel.rs,scenarios.rs}`, `crates/mesh-core/src/router.rs`, `mobile-app/test/`, and `.github/workflows/ci.yml`:
+Independently verify `crates/mesh-sim/src/{rf_channel.rs,scenarios.rs}`, `crates/mesh-core/src/router.rs`, `mobile-app/test/`, and `.github/workflows/ci.yml`:
 1. **`EV-1` & `EV-11` (Zero Oracle Helpers)**: Confirm `seed_verified_route` and `set_trust_tier` are completely deleted from `mesh-core` and `mesh-sim`, and enforced by `.github/workflows/ci.yml`.
 2. **`EV-2` (Real E2EE in `dtn-blackout-sleep`)**: Confirm `dtn-blackout-sleep` (`240` nodes) runs `converge_uncoordinated_announces`, seals real `Dual-X25519` ciphertexts (`seal_message`), and counts a delivery **only** when `open_message` at the woken smartphone matches the exact original plaintext across `50` sleeping recipients (`25` `P0Sos` + `25` `P1Verified`) waking `55` minutes later.
 3. **`EV-3` (100% Attempted Denominator & Real E2EE in `metro-1000`)**: Confirm `metro-1000` creates real `MeshRouter` instances for all `878` smartphones alongside `122` LoRa repeaters (`1,000` total nodes), tracks `100%` of the `120` attempted unicasts (`40` `P0Sos` + `80` `P1Verified`, zero pre-filtering), and verifies every delivery by decrypting via `open_message`.
 4. **`EV-4` & `EV-5` (Honest RF Physics)**: Confirm `rf_channel.rs` and `scenarios.rs` apply symmetric log-normal shadow fading (`sigma_db = 6.0 dB`), per-packet Rician fast fading (`1.8 dB`), distance-lossy 2.4 GHz BLE PER, co-channel SINR capture (`6.0 dB` SF9 co-SF capture threshold), and half-duplex radio turnaround.
-5. **`EV-6` (Adaptive Sybil/Replay Adversary in `spam-flood-attack`)**: Confirm `spam-flood-attack` (`300` nodes + `6` malicious rogue SDRs) includes fresh-identity `16-bit` PoW Sybil spam, valid-frame replay attempts, forged-hop `Announce` hijack attempts (blocked by `SEAD` hash chain `P2-07`), and `CustodySync` amplification probes (`P2-16`), asserting `rogue_delivered == 0`.
+5. **`EV-6` (Sybil/Replay Resilience in `spam-flood-attack`)**: Confirm `spam-flood-attack` (`300` nodes + `6` rogue transmitters) tests fresh-identity `16-bit` PoW spam filtering, replay deduplication, `SEAD` hash-chain hop verification (`P2-07`), and `CustodySync` rate limiting (`P2-16`), asserting `rogue_delivered == 0`.
 6. **`EV-7` (Multi-Seed Determinism & Robustness)**: Run `cargo test --release -p mesh-sim` and confirm `multi_seed_simulation_robustness` passes all `4` scenarios (`metro-1000`, `dtn-blackout-sleep`, `spam-flood-attack`, `island-wormhole`) across independent seeds `[10101, 20202, 30303]` without seed cherry-picking.
 7. **`EV-8` (Unweakened SLOs)**: Confirm zero SLO thresholds were lowered in `scenarios.rs` (`metro-1000`: util `< 28.0%`, `P0 >= 94.0%`, `P1 >= 92.0%`; `dtn-blackout-sleep`: `P0 >= 94.0%`, `P1 >= 90.0%`; `spam-flood-attack`: `rogue_delivered == 0`, `P0 >= 90.0%`, `P1 >= 85.0%`, `blocked_spam >= 250`; `island-wormhole`: `P0 >= 90.0%`, `P1 >= 90.0%`).
-8. **`EV-9`, `EV-10` (End-to-End WASM & Mobile Adversarial Regression Tests)**: Run `./web-portal/build_portal.sh` (`verify_wasm.mjs`) and `flutter test` (`widget_test.dart` + `transport_integration_test.dart`) to confirm negative/adversarial tests cover forged `DeliveryAckReceipt`, relay `x25519Hex` MITM substitution, corrupt Keystore vault fail-closed boot, KCI-signed DM tampering, and 24-word 1:1 seed backup.
+8. **`EV-9`, `EV-10` (End-to-End WASM & Mobile Negative Regression Tests)**: Run `./web-portal/build_portal.sh` (`verify_wasm.mjs`) and `flutter test` (`widget_test.dart` + `transport_integration_test.dart`) to confirm negative unit tests cover invalid `DeliveryAckReceipt` rejection, relay `x25519Hex` key-binding validation, corrupt Keystore vault fail-closed boot, KCI-signed DM tamper rejection, and 24-word 1:1 seed backup.
 
 ---
 
@@ -98,10 +98,10 @@ Cross-check `docs/PROTOCOL_SPEC.md`, `docs/HARDWARE_BOM_AND_SOLAR.md`, and `READ
 
 ## 4. Required Output Format (`CELLFALL_CLAUDE_REDTEAM_PASS3_REPORT.md`)
 
-Write **`CELLFALL_CLAUDE_REDTEAM_PASS3_REPORT.md`** at the repository root containing:
+Write **`CELLFALL_CLAUDE_REDTEAM_PASS3_REPORT.md`** incrementally at the repository root containing:
 1. **Final Release & USPTO PPA Gate Verdict (`GO` or `NO-GO`)**: Exact counts of remaining `CRITICAL` / `HIGH` / `MEDIUM` / `LOW` code defects, evidence issues, and `§ 112(a)` spec discrepancies, plus empirical test execution summary.
-2. **Pass-2 Closure Scorecard (`52/52` Defects + `11/11` Evidence + `17/17` Spec Parity)**: Concise status table (`CLOSED` / `PARTIAL` / `REGRESSED` + `file:line`).
-3. **Any Residual or Newly Introduced Pass-3 Findings**: Line-anchored technical write-ups with PoC/reproduction details and minimal patch if anything remains.
+2. **Pass-2 Closure Scorecard (`52/52` Defects + `11/11` Evidence + `17/17` Spec Parity)**: Concise status table (`VERIFIED` / `INCOMPLETE` / `REGRESSION` + `file:line`).
+3. **Any Residual or Newly Introduced Pass-3 Defects**: Line-anchored defensive engineering bug descriptions (invariant expected vs. actual behavior) and minimal defensive code patch if anything remains (no offensive exploit scripts).
 4. **Physical Silicon Bench-Bringup Sign-Off Checklist**: Concrete 1-page checklist for first-power-on testing with physical `RAK4631` + `LiFePO4` solar node, `Heltec WiFi LoRa 32 V3`, and Android smartphones.
 
 ---
