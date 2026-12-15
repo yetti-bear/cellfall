@@ -1,6 +1,6 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 
 use crate::crypto::{compute_destination_id, CryptoError, IdentityKeypair};
 use crate::wire::{DestinationId, QoSClass, WireError, WireFrame};
@@ -125,7 +125,7 @@ impl DeliveryAckReceipt {
             stored_frame.header.source,
             stored_frame.header.destination,
         );
-        vk.verify(&body, &sig)
+        vk.verify_strict(&body, &sig)
             .map_err(|_| CryptoError::SignatureVerificationFailed)
     }
 
@@ -151,7 +151,7 @@ impl DeliveryAckReceipt {
             ack_recipient,
             ack_sender,
         );
-        vk.verify(&body, &sig)
+        vk.verify_strict(&body, &sig)
             .map_err(|_| CryptoError::SignatureVerificationFailed)
     }
 
@@ -331,7 +331,7 @@ impl CustodySyncRequest {
             &self.requester_x25519_pub,
             &self.already_have,
         );
-        vk.verify(&body, &sig)
+        vk.verify_strict(&body, &sig)
             .map_err(|_| CryptoError::SignatureVerificationFailed)?;
         Ok(requester_id)
     }
@@ -713,8 +713,9 @@ impl DtnMailbox {
     }
 
     /// Peeks up to `limit` unacknowledged locally-originated frames whose last attempt was at least
-    /// `min_age_s` ago (`retry_count < 2..4` by QoS class: `4` retries for `P0Sos`/`P1Verified`,
-    /// `2` for `P2/P3`) without consuming a retry slot until a route and airtime budget are actually available (`P2-L2`).
+    /// `min_age_s` ago (`8` retries for life-safety `P0Sos`, `5` for `P1Verified`, `2` for `P2/P3`,
+    /// using `>= 95 s` long-backoff spacing once `retry_count >= 4` so post-burst recovery never adds
+    /// peak-window congestion) without consuming a retry slot until a route and airtime budget exist (`P2-L2`).
     pub fn peek_due_local_retries(
         &self,
         local_source: DestinationId,
@@ -727,13 +728,19 @@ impl DtnMailbox {
             .iter()
             .filter(|(_, env)| {
                 let max_retries = match env.frame.header.qos {
-                    QoSClass::P0Sos | QoSClass::P1Verified => 4,
+                    QoSClass::P0Sos => 8,
+                    QoSClass::P1Verified => 5,
                     _ => 2,
+                };
+                let effective_min_age_s = if env.retry_count >= 4 {
+                    min_age_s.max(95)
+                } else {
+                    min_age_s
                 };
                 env.frame.header.source == local_source
                     && env.retry_count < max_retries
                     && now_s < env.expires_at_s
-                    && now_s.saturating_sub(env.last_try_s) >= min_age_s
+                    && now_s.saturating_sub(env.last_try_s) >= effective_min_age_s
             })
             .map(|(&k, env)| (env.frame.header.qos as u8, env.last_try_s, k))
             .collect();

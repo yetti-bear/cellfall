@@ -208,7 +208,7 @@ mod host_alloc_tests {
     use node_nrf52_solar::{NRF52_MAX_ROUTES, NRF52_SRAM_DTN_BUDGET_BYTES};
 
     #[test]
-    fn coalescing_freelist_survives_5000_churn_cycles_and_full_192_route_16k_dtn_peak_budget() {
+    fn coalescing_freelist_survives_5000_churn_cycles_and_full_256_route_16k_dtn_peak_budget() {
         static TEST_HEAP: CoalescingHeap = CoalescingHeap::new();
         let route_entry_bytes = core::mem::size_of::<RouteEntry>();
         assert!(
@@ -217,18 +217,24 @@ mod host_alloc_tests {
         );
 
         unsafe {
-            // 1. Simultaneously allocate 192 BTreeMap-sized route blocks + 16 KiB DTN + 4 KiB seen ring
-            // + 32 neighbors + 24 scheduled TX packets + 64 KiB Balloon KDF scratch (`P2-03` peak proof!).
+            // 1. Simultaneously allocate 256 (`NRF52_MAX_ROUTES`) BTreeMap-sized route blocks + 16 KiB DTN
+            // + 8 KiB dedup rings + 64 KiB phone-commitment KDF scratch (`P2-03` / `P-17` peak proof!).
             let route_blk = Layout::from_size_align(route_entry_bytes + 64, 8).unwrap();
             let mut live_ptrs = std::vec::Vec::new();
             for _ in 0..NRF52_MAX_ROUTES {
                 let p = TEST_HEAP.alloc(route_blk);
-                assert!(!p.is_null(), "192-route table must fit cleanly in 160 KiB heap");
+                assert!(
+                    !p.is_null(),
+                    "256-route table must fit cleanly in 172 KiB heap"
+                );
                 live_ptrs.push((p, route_blk));
             }
             let dtn_layout = Layout::from_size_align(NRF52_SRAM_DTN_BUDGET_BYTES, 8).unwrap();
             let p_dtn = TEST_HEAP.alloc(dtn_layout);
-            assert!(!p_dtn.is_null(), "16 KiB DTN mailbox must allocate alongside 192 routes");
+            assert!(
+                !p_dtn.is_null(),
+                "16 KiB DTN mailbox must allocate alongside 256 routes"
+            );
             live_ptrs.push((p_dtn, dtn_layout));
 
             let ring_layout = Layout::from_size_align(8 * 1024, 8).unwrap();
@@ -240,7 +246,7 @@ mod host_alloc_tests {
             let p_balloon = TEST_HEAP.alloc(balloon_64k);
             assert!(
                 !p_balloon.is_null(),
-                "64 KiB Balloon KDF scratch must STILL succeed at peak 192-route + 16 KiB DTN occupancy"
+                "64 KiB KDF scratch must STILL succeed at peak 256-route + 16 KiB DTN occupancy"
             );
             TEST_HEAP.dealloc(p_balloon, balloon_64k);
 
@@ -295,7 +301,10 @@ mod bare_metal_nrf52840 {
     use embedded_hal_async::digital::Wait;
     use embedded_hal_async::spi::{ErrorType as SpiErrorType, Operation, SpiDevice};
     use hal_sx1262::RfRegion;
-    use node_nrf52_solar::board_rak4631::{pins, saadc_12bit_to_lifepo4_mv, Rak4631PowerRails};
+    use node_nrf52_solar::board_rak4631::{
+        fill_from_hw_rng_fail_closed, flash_map, identity_salt, pins, saadc_12bit_to_lifepo4_mv,
+        HwRngPeripheral, Rak4631PowerRails,
+    };
     use node_nrf52_solar::{SolarRepeaterDaemon, SolarTelemetry};
 
     use crate::freelist_alloc::CoalescingHeap;
@@ -705,14 +714,15 @@ mod bare_metal_nrf52840 {
         }
     }
 
-    /// On-chip `nRF52840` `NVMC` NOR flash backend (`0x000E_4000..0x000E_C000`, `8 x 4 KiB` erase pages = `128`
-    /// `256 B` `CRC-32C` slots) so bare `RAK4631` solar repeaters preserve `P0Sos`/`P1Verified` DTN custody
-    /// across brownouts and watchdog resets without requiring external QSPI hardware (`M-16`, `P2-31`).
+    /// On-chip `nRF52840` `NVMC` NOR flash backend (`0x000E_3000..0x000E_B000`, `8 x 4 KiB` erase pages = `128`
+    /// `256 B` `CRC-32C` slots, `N-7` flash map) so bare `RAK4631` solar repeaters preserve `P0Sos`/`P1Verified`
+    /// DTN custody across brownouts and watchdog resets without requiring external QSPI hardware (`M-16`, `P2-31`).
+    /// `program_slot` skips all-`0xFF` words, so a release-tombstone patch programs only its own two words (`N-6`).
     struct NvmcDtnFlash;
 
     impl NvmcDtnFlash {
-        const BASE_ADDR: usize = 0x000E_4000;
-        const SECTORS: usize = 8;
+        const BASE_ADDR: usize = flash_map::DTN_RING_BASE as usize;
+        const SECTORS: usize = flash_map::DTN_RING_SECTORS as usize;
     }
 
     impl node_nrf52_solar::board_rak4631::NorFlashBackend for NvmcDtnFlash {
@@ -794,45 +804,112 @@ mod bare_metal_nrf52840 {
         }
     }
 
-    /// Samples 32 true random bytes from the Nordic nRF52840 hardware cryptographic `RNG` (`0x4000_D000`)
-    /// with digital bias correction (`CONFIG.DERCEN = 1`) plus `TEMP` and `RTC0` jitter (`H-11`, `P2-L1`).
+    /// Fail-closed stop (`N-8`, `N-7`): withholds every WDT feed so the running `15 s` hardware watchdog resets
+    /// the MCU; if the watchdog is not running, requests `SYSRESETREQ` directly. Never returns.
+    unsafe fn halt_until_watchdog_reset() -> ! {
+        const WDT_RUNSTATUS: *const u32 = 0x4001_0400 as *const u32;
+        RADIO_WDT_HEALTHY.store(false, core::sync::atomic::Ordering::Relaxed);
+        if (ptr::read_volatile(WDT_RUNSTATUS) & 1) == 0 {
+            HardFaultHandler();
+        }
+        loop {
+            core::arch::asm!("nop");
+        }
+    }
+
+    /// Register-level Nordic nRF52840 cryptographic `RNG` (`0x4000_D000`) for `fill_from_hw_rng_fail_closed` (`N-8`).
+    struct Nrf52840HwRng;
+
+    impl Nrf52840HwRng {
+        const TASKS_START: *mut u32 = 0x4000_D000 as *mut u32;
+        const TASKS_STOP: *mut u32 = 0x4000_D004 as *mut u32;
+        const EVENTS_VALRDY: *mut u32 = 0x4000_D100 as *mut u32;
+        const CONFIG: *mut u32 = 0x4000_D504 as *mut u32;
+        const VALUE: *const u32 = 0x4000_D508 as *const u32;
+        /// Bounded `EVENTS_VALRDY` busy-wait per byte (a healthy RNG with `DERCEN` needs far fewer spins).
+        const VALRDY_GUARD_SPINS: u32 = 200_000;
+
+        /// Enables digital bias correction (`CONFIG.DERCEN = 1`), clears `EVENTS_VALRDY`, and starts the generator.
+        unsafe fn start() -> Self {
+            ptr::write_volatile(Self::CONFIG, 1);
+            ptr::write_volatile(Self::EVENTS_VALRDY, 0);
+            ptr::write_volatile(Self::TASKS_START, 1);
+            Self
+        }
+    }
+
+    impl HwRngPeripheral for Nrf52840HwRng {
+        fn wait_value_ready(&mut self) -> bool {
+            let mut guard = 0u32;
+            unsafe {
+                while ptr::read_volatile(Self::EVENTS_VALRDY) == 0 {
+                    if guard >= Self::VALRDY_GUARD_SPINS {
+                        return false;
+                    }
+                    guard += 1;
+                    core::arch::asm!("nop");
+                }
+            }
+            true
+        }
+
+        fn take_value(&mut self) -> u8 {
+            unsafe {
+                let v = (ptr::read_volatile(Self::VALUE) & 0xFF) as u8;
+                ptr::write_volatile(Self::EVENTS_VALRDY, 0);
+                v
+            }
+        }
+
+        fn restart(&mut self) {
+            unsafe {
+                ptr::write_volatile(Self::TASKS_STOP, 1);
+                ptr::write_volatile(Self::EVENTS_VALRDY, 0);
+                ptr::write_volatile(Self::TASKS_START, 1);
+            }
+        }
+    }
+
+    impl Drop for Nrf52840HwRng {
+        fn drop(&mut self) {
+            unsafe { ptr::write_volatile(Self::TASKS_STOP, 1) };
+        }
+    }
+
+    /// Samples 32 true random bytes from the nRF52840 hardware `RNG` with digital bias correction, mixed with
+    /// `RTC0` and `TEMP` jitter through a BLAKE3 pool (`H-11`, `P2-L1`). `N-8`: `VALUE` is read only after a fresh
+    /// `EVENTS_VALRDY`; a timeout restarts the RNG (at most `HW_RNG_MAX_RESTARTS` times per draw), after which
+    /// the draw fails closed via `halt_until_watchdog_reset` instead of returning stale or partial bytes.
     unsafe fn sample_nrf52840_trng_32() -> [u8; 32] {
-        const RNG_TASKS_START: *mut u32 = 0x4000_D000 as *mut u32;
-        const RNG_TASKS_STOP: *mut u32 = 0x4000_D004 as *mut u32;
-        const RNG_EVENTS_VALRDY: *mut u32 = 0x4000_D100 as *mut u32;
-        const RNG_CONFIG: *mut u32 = 0x4000_D504 as *mut u32;
-        const RNG_VALUE: *const u32 = 0x4000_D508 as *const u32;
+        use zeroize::Zeroize;
         const RTC0_COUNTER: *const u32 = 0x4000_B504 as *const u32;
 
-        ptr::write_volatile(RNG_CONFIG, 1); // DERCEN = 1 (hardware bias correction)
-        ptr::write_volatile(RNG_EVENTS_VALRDY, 0);
-        ptr::write_volatile(RNG_TASKS_START, 1);
-
         let mut entropy = [0u8; 32];
-        for slot in &mut entropy {
-            let mut guard = 0u32;
-            while ptr::read_volatile(RNG_EVENTS_VALRDY) == 0 && guard < 200_000 {
-                guard = guard.wrapping_add(1);
-                core::arch::asm!("nop");
-            }
-            let v = (ptr::read_volatile(RNG_VALUE) & 0xFF) as u8;
-            ptr::write_volatile(RNG_EVENTS_VALRDY, 0);
-            let rtc_lsb = (ptr::read_volatile(RTC0_COUNTER) & 0xFF) as u8;
-            *slot = v ^ rtc_lsb.rotate_left(3);
+        let drew = {
+            let mut rng = Nrf52840HwRng::start();
+            fill_from_hw_rng_fail_closed(&mut rng, &mut entropy)
+        };
+        if !drew {
+            entropy.zeroize();
+            halt_until_watchdog_reset();
         }
-        ptr::write_volatile(RNG_TASKS_STOP, 1);
+        let rtc_ticks = ptr::read_volatile(RTC0_COUNTER);
 
         // Mix one extra hardware die temperature conversion into the TRNG pool (`P2-L1`).
         let temp_c = sample_nrf52840_die_temp_c() as u8;
         let mut h = blake3::Hasher::new_derive_key("cellfall.nrf52840.trng.pool.v2");
         h.update(&entropy);
+        h.update(&rtc_ticks.to_le_bytes());
         h.update(&[temp_c]);
-        use zeroize::Zeroize;
         entropy.zeroize();
-        *h.finalize().as_bytes()
+        let out = *h.finalize().as_bytes();
+        h.zeroize();
+        out
     }
 
-    /// Ensures `UICR.APPROTECT` (`0x1000_1208`) SWD readout protection is programmed (`0x0000_0000`) on field silicon (`H-11`).
+    /// Ensures `UICR.APPROTECT` (`0x1000_1208`) SWD readout protection is programmed (`0x0000_0000`) on field
+    /// silicon (`H-11`) and triggers an immediate `SYSRESETREQ` right after writing UICR so the AHB-AP debug
+    /// lockout latches BEFORE any secret identity material is provisioned (`NEW-FW-11`).
     unsafe fn enforce_uicr_approtect() {
         const UICR_APPROTECT: *mut u32 = 0x1000_1208 as *mut u32;
         if ptr::read_volatile(UICR_APPROTECT as *const u32) == 0xFFFF_FFFF {
@@ -843,129 +920,141 @@ mod bare_metal_nrf52840 {
             wait_nvmc_ready();
             ptr::write_volatile(NVMC_CONFIG, 0);
             wait_nvmc_ready();
+            if ptr::read_volatile(UICR_APPROTECT as *const u32) != 0x0000_0000 {
+                halt_until_watchdog_reset();
+            }
+            HardFaultHandler();
         }
     }
 
-    /// Loads (or generates once via hardware `RNG` + persists to `0x000E_C000` words `0..10`) a non-factory
-    /// 256-bit random device salt (`CRC-32C`-checked), mixes it with `FICR` (`ER`, `IR`, `DEVICEID`),
-    /// advances the wear-leveled boot epoch (`words 16..1024`), and zeroizes all temporary buffers (`H-11`, `P2-L1`, `L-09`)!
-    unsafe fn load_or_provision_seed_and_advance_epoch() -> ([u8; 32], u32) {
+    /// Erases one `4 KiB` `NVMC` page.
+    unsafe fn nvmc_erase_page(page_addr: u32) {
+        wait_nvmc_ready();
+        ptr::write_volatile(NVMC_CONFIG, 2); // EEN = 2
+        wait_nvmc_ready();
+        ptr::write_volatile(NVMC_ERASEPAGE, page_addr);
+        wait_nvmc_ready();
+        ptr::write_volatile(NVMC_CONFIG, 0);
+        wait_nvmc_ready();
+    }
+
+    /// Programs consecutive erased 32-bit words starting at `addr` (one write per word, `nWRITE`).
+    unsafe fn nvmc_program_words(addr: u32, words: &[u32]) {
+        wait_nvmc_ready();
+        ptr::write_volatile(NVMC_CONFIG, 1); // WEN = 1
+        wait_nvmc_ready();
+        let dst = addr as *mut u32;
+        for (i, &w) in words.iter().enumerate() {
+            ptr::write_volatile(dst.add(i), w);
+            wait_nvmc_ready();
+        }
+        ptr::write_volatile(NVMC_CONFIG, 0);
+        wait_nvmc_ready();
+    }
+
+    /// Reads the `[salt (8w) | SALT_MAGIC (1w) | CRC-32C (1w)]` record at words `0..10` of `page_addr`.
+    unsafe fn read_salt_record(page_addr: u32) -> [u32; identity_salt::RECORD_WORDS] {
+        let mut record = [0u32; identity_salt::RECORD_WORDS];
+        let src = page_addr as *const u32;
+        for (i, w) in record.iter_mut().enumerate() {
+            *w = ptr::read_volatile(src.add(i));
+        }
+        record
+    }
+
+    /// Reads an entire `1024`-word (`4 KiB`) `NVMC` epoch page into `out`.
+    unsafe fn read_epoch_page(
+        page_addr: u32,
+        out: &mut [u32; node_nrf52_solar::board_rak4631::boot_epoch::WORDS_PER_PAGE],
+    ) {
+        let src = page_addr as *const u32;
+        for (i, w) in out.iter_mut().enumerate() {
+            *w = ptr::read_volatile(src.add(i));
+        }
+    }
+
+    /// Writes the identity-salt record once onto its dedicated page and verifies it by read-back (`N-7`).
+    /// A record that does not read back intact fails closed (WDT reset); the next boot erases and retries.
+    unsafe fn persist_identity_salt(
+        salt: &[u8; identity_salt::SALT_BYTES],
+        erase_salt_page_first: bool,
+    ) {
         use zeroize::Zeroize;
-        const STATE_PAGE_ADDR: usize = 0x000E_C000;
-        const SALT_MAGIC: u32 = 0xCF5A_1702;
-        const EPOCH_START_WORD: usize = 16;
-        const SLOTS_PER_PAGE: usize = 1024;
-        const EPOCH_MAGIC_MASK: u32 = 0xFF00_0000;
-        const EPOCH_MAGIC_TAG: u32 = 0xCF00_0000;
+        if erase_salt_page_first {
+            nvmc_erase_page(flash_map::IDENTITY_SALT_PAGE);
+        }
+        let mut record = identity_salt::record_for_salt(salt);
+        nvmc_program_words(flash_map::IDENTITY_SALT_PAGE, &record);
+        let mut readback = read_salt_record(flash_map::IDENTITY_SALT_PAGE);
+        let intact = readback == record;
+        record.zeroize();
+        readback.zeroize();
+        if !intact {
+            halt_until_watchdog_reset();
+        }
+    }
+
+    /// Enforces `UICR.APPROTECT` + reset (`NEW-FW-11`), loads (or migrates / provisions once) the write-once
+    /// 256-bit identity salt on `flash_map::IDENTITY_SALT_PAGE` (`0x000E_B000`, magic + `CRC-32C`, `N-7`),
+    /// advances the alternating A/B `CRC-32C`-authenticated boot epoch across `BOOT_EPOCH_PAGE_A` (`0x000E_C000`)
+    /// and `BOOT_EPOCH_PAGE_B` (`0x000E_2000`, `NEW-FW-9`), mixes the salt with `FICR` (`ER`, `IR`, `DEVICEID`),
+    /// and zeroizes all temporary buffers and BLAKE3 hasher state (`H-11`, `P2-L1`, `L-09`).
+    unsafe fn load_or_provision_seed_and_advance_epoch() -> ([u8; 32], u32) {
+        use node_nrf52_solar::board_rak4631::boot_epoch::{self, EpochPage};
+        use zeroize::Zeroize;
 
         const FICR_DEVICEID_BASE: *const u32 = 0x1000_0060 as *const u32;
         const FICR_ER_BASE: *const u32 = 0x1000_0080 as *const u32;
         const FICR_IR_BASE: *const u32 = 0x1000_0090 as *const u32;
 
-        let page_ptr = STATE_PAGE_ADDR as *const u32;
-        let mut salt_bytes = [0u8; 32];
-        for i in 0..8 {
-            let w = ptr::read_volatile(page_ptr.add(i));
-            salt_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        let stored_magic = ptr::read_volatile(page_ptr.add(8));
-        let stored_crc = ptr::read_volatile(page_ptr.add(9));
-        let computed_crc = node_nrf52_solar::board_rak4631::crc32c(&salt_bytes);
+        // 0. Latch `UICR.APPROTECT` with a one-time reset BEFORE generating or reading secret material (`NEW-FW-11`).
+        enforce_uicr_approtect();
 
-        let salt_valid = stored_magic == SALT_MAGIC && stored_crc == computed_crc;
-        if !salt_valid {
-            salt_bytes = sample_nrf52840_trng_32();
-            let crc = node_nrf52_solar::board_rak4631::crc32c(&salt_bytes);
-            let header_blank = (0..10).all(|i| ptr::read_volatile(page_ptr.add(i)) == 0xFFFF_FFFF);
-            if !header_blank {
-                wait_nvmc_ready();
-                ptr::write_volatile(NVMC_CONFIG, 2);
-                wait_nvmc_ready();
-                ptr::write_volatile(NVMC_ERASEPAGE, STATE_PAGE_ADDR as u32);
-                wait_nvmc_ready();
-                ptr::write_volatile(NVMC_CONFIG, 0);
-                wait_nvmc_ready();
+        // 1. Identity salt page (`N-7`): use, migrate once, or provision once.
+        let mut salt_record = read_salt_record(flash_map::IDENTITY_SALT_PAGE);
+        let mut legacy_record = read_salt_record(flash_map::BOOT_EPOCH_PAGE_A);
+        let mut salt_bytes = match identity_salt::plan_salt_page(&salt_record, &legacy_record) {
+            identity_salt::SaltPageAction::UseStored => {
+                identity_salt::salt_from_record(&salt_record)
             }
-            wait_nvmc_ready();
-            ptr::write_volatile(NVMC_CONFIG, 1);
-            wait_nvmc_ready();
-            let dst = STATE_PAGE_ADDR as *mut u32;
-            for i in 0..8 {
-                let w = u32::from_le_bytes([
-                    salt_bytes[i * 4],
-                    salt_bytes[i * 4 + 1],
-                    salt_bytes[i * 4 + 2],
-                    salt_bytes[i * 4 + 3],
-                ]);
-                ptr::write_volatile(dst.add(i), w);
-                wait_nvmc_ready();
+            identity_salt::SaltPageAction::MigrateLegacy {
+                erase_salt_page_first,
+            } => {
+                let salt = identity_salt::salt_from_record(&legacy_record);
+                persist_identity_salt(&salt, erase_salt_page_first);
+                salt
             }
-            ptr::write_volatile(dst.add(8), SALT_MAGIC);
-            wait_nvmc_ready();
-            ptr::write_volatile(dst.add(9), crc);
-            wait_nvmc_ready();
-            ptr::write_volatile(NVMC_CONFIG, 0);
-            wait_nvmc_ready();
-        }
-
-        let mut last_epoch = 0u32;
-        let mut free_slot: Option<usize> = None;
-        for idx in EPOCH_START_WORD..SLOTS_PER_PAGE {
-            let word = ptr::read_volatile(page_ptr.add(idx));
-            if word == 0xFFFF_FFFF {
-                if free_slot.is_none() {
-                    free_slot = Some(idx);
-                }
-            } else if (word & EPOCH_MAGIC_MASK) == EPOCH_MAGIC_TAG {
-                let ep = word & 0x00FF_FFFF;
-                if ep > last_epoch {
-                    last_epoch = ep;
-                }
-            }
-        }
-
-        let next_epoch = (last_epoch.saturating_add(1)).min(0x00FF_FFFE);
-        let encoded_epoch = EPOCH_MAGIC_TAG | next_epoch;
-        let write_idx = match free_slot {
-            Some(idx) => idx,
-            None => {
-                // Preserve persisted TRNG salt (`words 0..10`) across wear-leveled epoch page wrap!
-                let crc = node_nrf52_solar::board_rak4631::crc32c(&salt_bytes);
-                wait_nvmc_ready();
-                ptr::write_volatile(NVMC_CONFIG, 2);
-                wait_nvmc_ready();
-                ptr::write_volatile(NVMC_ERASEPAGE, STATE_PAGE_ADDR as u32);
-                wait_nvmc_ready();
-                ptr::write_volatile(NVMC_CONFIG, 1);
-                wait_nvmc_ready();
-                let dst = STATE_PAGE_ADDR as *mut u32;
-                for i in 0..8 {
-                    let w = u32::from_le_bytes([
-                        salt_bytes[i * 4],
-                        salt_bytes[i * 4 + 1],
-                        salt_bytes[i * 4 + 2],
-                        salt_bytes[i * 4 + 3],
-                    ]);
-                    ptr::write_volatile(dst.add(i), w);
-                    wait_nvmc_ready();
-                }
-                ptr::write_volatile(dst.add(8), SALT_MAGIC);
-                wait_nvmc_ready();
-                ptr::write_volatile(dst.add(9), crc);
-                wait_nvmc_ready();
-                ptr::write_volatile(NVMC_CONFIG, 0);
-                wait_nvmc_ready();
-                EPOCH_START_WORD
+            identity_salt::SaltPageAction::ProvisionFresh {
+                erase_salt_page_first,
+            } => {
+                let salt = sample_nrf52840_trng_32();
+                persist_identity_salt(&salt, erase_salt_page_first);
+                salt
             }
         };
+        salt_record.zeroize();
+        legacy_record.zeroize();
 
-        wait_nvmc_ready();
-        ptr::write_volatile(NVMC_CONFIG, 1);
-        wait_nvmc_ready();
-        ptr::write_volatile((STATE_PAGE_ADDR as *mut u32).add(write_idx), encoded_epoch);
-        wait_nvmc_ready();
-        ptr::write_volatile(NVMC_CONFIG, 0);
-        wait_nvmc_ready();
+        // 2. Alternating A/B `CRC-32C` 2-word boot-epoch log (`NEW-FW-9`): never erases the page holding `last_epoch`.
+        let mut page_a_words = [boot_epoch::BLANK_WORD; boot_epoch::WORDS_PER_PAGE];
+        let mut page_b_words = [boot_epoch::BLANK_WORD; boot_epoch::WORDS_PER_PAGE];
+        read_epoch_page(flash_map::BOOT_EPOCH_PAGE_A, &mut page_a_words);
+        read_epoch_page(flash_map::BOOT_EPOCH_PAGE_B, &mut page_b_words);
+        let plan = boot_epoch::plan_epoch_advance(&page_a_words, &page_b_words);
+        let target_base = match plan.target_page {
+            EpochPage::PageA => flash_map::BOOT_EPOCH_PAGE_A,
+            EpochPage::PageB => flash_map::BOOT_EPOCH_PAGE_B,
+        };
+        if plan.erase_target_first {
+            nvmc_erase_page(target_base);
+        }
+        let target_addr = target_base + (plan.word_offset as u32) * 4;
+        nvmc_program_words(target_addr, &plan.record_words);
+        let rb0 = ptr::read_volatile(target_addr as *const u32);
+        let rb1 = ptr::read_volatile((target_addr + 4) as *const u32);
+        if [rb0, rb1] != plan.record_words {
+            halt_until_watchdog_reset();
+        }
 
         let mut ficr_raw = [0u8; 40];
         for i in 0..4 {
@@ -983,11 +1072,11 @@ mod bare_metal_nrf52840 {
         kdf.update(&salt_bytes);
         kdf.update(&ficr_raw);
         let derived = *kdf.finalize().as_bytes();
+        kdf.zeroize();
         salt_bytes.zeroize();
         ficr_raw.zeroize();
 
-        enforce_uicr_approtect();
-        (derived, next_epoch)
+        (derived, plan.next_epoch)
     }
 
     /// Samples Nordic nRF52840 on-die temperature sensor (`TEMP` peripheral `0x4000_C000`, `0.25°C` units),
@@ -1276,8 +1365,10 @@ mod bare_metal_nrf52840 {
             .router
             .set_announce_seq_floor(boot_epoch.saturating_mul(4096));
 
-        // 6. Mount non-volatile `QspiDtnRing` over `0x000E_4000..0x000E_C000` NVMC NOR flash and restore
-        // any surviving `P0Sos` / `P1Verified` custody envelopes across brownouts or WDT resets (`M-16`, `P2-31`)!
+        // 6. Mount non-volatile `QspiDtnRing` over `0x000E_3000..0x000E_B000` NVMC NOR flash (`N-7`) and restore
+        // surviving, un-released (`N-6` tombstones) `P0Sos` / `P1Verified` custody across brownouts or WDT resets
+        // (`M-16`, `P2-31`, `NEW-FW-12`), passing `0` (`< CALIBRATED_EPOCH_FLOOR_S`) so uncalibrated hardware skips
+        // wall-clock flash expiry across resets while aligning SRAM custody `stored_at_s = 0` with monotonic `RTC0` uptime.
         let mut nvmc_dtn_ring =
             node_nrf52_solar::board_rak4631::QspiDtnRing::mount(NvmcDtnFlash);
         let _ = daemon.recover_dtn_from_flash(&nvmc_dtn_ring, 0);

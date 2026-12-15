@@ -11,8 +11,9 @@ use embedded_hal_async::spi::SpiDevice;
 use hal_sx1262::{RadioError, RfRegion, Sx1262Radio};
 use mesh_core::airtime::LoRaModulation;
 use mesh_core::crypto::{AnnouncePayload, IdentityKeypair};
+use mesh_core::dtn::DEFAULT_TTL_SECONDS;
 use mesh_core::router::{InterfaceId, MeshRouter, RouterAction};
-use mesh_core::wire::{Millis, QoSClass, WireFrame, LORA_MAX_FRAME_LEN};
+use mesh_core::wire::{DestinationId, Millis, QoSClass, WireFrame, LORA_MAX_FRAME_LEN};
 use mesh_core::TransportClass;
 
 pub const IFACE_LORA_SUBGHZ: InterfaceId = InterfaceId(0);
@@ -39,17 +40,14 @@ pub struct SolarTelemetry {
 }
 
 impl SolarTelemetry {
-    /// Fail-closed JEITA LiFePO4 cold-start charge threshold (`+3..=+40°C` and `2500..3600 mV`; `None` inhibits charging!).
+    /// Fail-closed cold-start charge predicate (`M+d`, `N-16`): `true` when a freshly reset
+    /// `board_rak4631::LiFePO4ChargePolicy` would enable the MPPT gate for this sample (`+3..=+40°C` and
+    /// `2,000..=3,450 mV`, trickle pre-charge below `2,500 mV`; `None` or an open lead inhibits charging).
     pub const fn allow_charging(&self) -> bool {
-        match self.lifepo4_mv {
-            Some(mv) => {
-                mv >= 2500
-                    && mv < 3600
-                    && self.temp_celsius >= 3
-                    && self.temp_celsius <= 40
-            }
-            None => false,
-        }
+        board_rak4631::LiFePO4ChargePolicy::new()
+            .next(self.lifepo4_mv, self.temp_celsius)
+            .1
+            .gate_enabled()
     }
 
     /// Low-voltage load-shedding threshold (preserve deep-reserve for P0 SOS only when a connected cell drops `< 3.05 V`).
@@ -64,11 +62,23 @@ struct ScheduledLoRaTx {
     due_ms: u64,
     qos: QoSClass,
     cad_retries: u8,
+    frame: Option<WireFrame>,
     raw: Vec<u8>,
 }
 
 /// Maximum consecutive SX1262 `DeviceFault` / SPI / PLL-lock errors before starving hardware WDT (`M-15`).
 pub const MAX_CONSECUTIVE_RADIO_FAULTS: u8 = 5;
+
+/// Upper bound on tracked journaled custody records (`N-6`); each tracked entry owns one distinct ring slot.
+pub const MAX_JOURNALED_DTN_CUSTODY: usize = 256;
+
+/// One `P0Sos` / `P1Verified` custody frame journaled into `QspiDtnRing` and not yet released (`N-6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JournaledCustody {
+    source: DestinationId,
+    packet_id: u32,
+    location: board_rak4631::DtnRecordLocation,
+}
 
 /// Hardware-independent async repeater & bounded `16 KiB` SRAM + `32 KiB` NOR-flash DTN mailbox task for `RAK4631 (nRF52840 + SX1262)`.
 pub struct SolarRepeaterDaemon<SPI, NRST, BUSY, DIO1, DELAY> {
@@ -79,7 +89,9 @@ pub struct SolarRepeaterDaemon<SPI, NRST, BUSY, DIO1, DELAY> {
     next_announce_due_ms: u64,
     prng_state: u64,
     consecutive_radio_faults: u8,
-    persisted_dtn_keys: Vec<(mesh_core::wire::DestinationId, u32)>,
+    /// Custody records released from flash with a verified tombstone (`N-6`).
+    pub released_dtn_custody: usize,
+    journaled_custody: Vec<JournaledCustody>,
 }
 
 impl<SPI, NRST, BUSY, DIO1, DELAY, SpiE, PinE>
@@ -105,9 +117,9 @@ where
     ) -> Self {
         use zeroize::Zeroize;
         // L-15 / L-09: Derive a domain-separated PRNG subkey instead of reusing raw identity seed bytes,
-        // and zeroize all stack copies of secret seed material after constructing `IdentityKeypair`!
+        // pass the seed by reference to `from_seed_ref`, and zeroize all stack copies immediately!
         let mut prng_key = blake3::derive_key("cellfall.nrf52840.prng.v2", &device_hw_seed);
-        let id = IdentityKeypair::from_seed(device_hw_seed);
+        let id = IdentityKeypair::from_seed_ref(&device_hw_seed);
         device_hw_seed.zeroize();
 
         let caps = AnnouncePayload::CAP_REPEATER | AnnouncePayload::CAP_DTN_MAILBOX;
@@ -154,7 +166,8 @@ where
             next_announce_due_ms: boot_jitter_ms,
             prng_state: seed_u64,
             consecutive_radio_faults: 0,
-            persisted_dtn_keys: Vec::with_capacity(32),
+            released_dtn_custody: 0,
+            journaled_custody: Vec::with_capacity(32),
         }
     }
 
@@ -202,68 +215,147 @@ where
         }
     }
 
-    /// Restores `CRC-32C`-verified DTN custody frames from non-volatile NOR flash (`QspiDtnRing`) into
-    /// `self.router.dtn` in ascending `generation` order after a watchdog reset or brownout (`M-16`, `P2-31`).
+    /// Number of journaled custody records currently tracked for release (`N-6`).
+    pub fn journaled_custody_count(&self) -> usize {
+        self.journaled_custody.len()
+    }
+
+    fn is_journaled(&self, source: DestinationId, packet_id: u32) -> bool {
+        self.journaled_custody
+            .iter()
+            .any(|j| j.source == source && j.packet_id == packet_id)
+    }
+
+    fn track_journaled(
+        &mut self,
+        source: DestinationId,
+        packet_id: u32,
+        location: board_rak4631::DtnRecordLocation,
+    ) {
+        self.journaled_custody
+            .retain(|j| j.location.slot != location.slot);
+        if self.journaled_custody.len() < MAX_JOURNALED_DTN_CUSTODY {
+            self.journaled_custody.push(JournaledCustody {
+                source,
+                packet_id,
+                location,
+            });
+        }
+    }
+
+    /// Stops tracking `(source, packet_id)` WITHOUT a tombstone: its flash copy stays restorable (`N-6`).
+    fn untrack_journaled(&mut self, source: DestinationId, packet_id: u32) {
+        self.journaled_custody
+            .retain(|j| !(j.source == source && j.packet_id == packet_id));
+    }
+
+    /// Drops tracking for records that lived in a sector the ring just erased, so frames still in
+    /// custody are journaled again on the next pass (`N-6`).
+    fn forget_erased_sector(&mut self, erased_sector: Option<usize>) {
+        if let Some(sector) = erased_sector {
+            self.journaled_custody
+                .retain(|j| j.location.sector() != sector);
+        }
+    }
+
+    /// Restores un-released `CRC-32C`-verified DTN custody frames from non-volatile NOR flash (`QspiDtnRing`) into
+    /// `self.router.dtn` in ascending `generation` order after a watchdog reset or brownout (`M-16`, `P2-31`, `NEW-FW-12`).
+    /// Release-tombstoned slots are skipped (`N-6`). When `now_epoch_or_uptime_s < CALIBRATED_EPOCH_FLOOR_S` (e.g., `0`
+    /// at uncalibrated MCU reset), the ring skips wall-clock flash expiry across resets (relying on 128-slot ring
+    /// rotation + `N-6` `DeliveryAckReceipt` release tombstones) and stamps restored SRAM custody with `now_epoch_or_uptime_s`
+    /// so continuous-uptime `72 h` SRAM TTL (`poll_timers`) remains aligned with the monotonic `RTC0` clock.
     pub fn recover_dtn_from_flash<B: board_rak4631::NorFlashBackend>(
         &mut self,
         ring: &board_rak4631::QspiDtnRing<B>,
-        now_s: u64,
+        now_epoch_or_uptime_s: u64,
     ) -> usize {
         let mut restored = 0usize;
-        for (_gen, _qos, raw) in ring.recover_valid_frames(now_s as u32) {
-            if let Ok(frame) = WireFrame::decode(&raw) {
-                let key = (frame.header.source, frame.header.packet_id);
-                if self
-                    .router
-                    .dtn
-                    .store(frame, now_s, mesh_core::dtn::DEFAULT_TTL_SECONDS)
-                {
-                    if !self.persisted_dtn_keys.contains(&key) && self.persisted_dtn_keys.len() < 128
-                    {
-                        self.persisted_dtn_keys.push(key);
-                    }
-                    restored += 1;
-                }
+        for record in ring.recover_live_records(now_epoch_or_uptime_s) {
+            let Ok(frame) = WireFrame::decode(&record.wire_frame) else {
+                continue;
+            };
+            let (source, packet_id) = (frame.header.source, frame.header.packet_id);
+            let (stored, evicted) = self.router.dtn.store_with_evicted(
+                frame,
+                now_epoch_or_uptime_s,
+                DEFAULT_TTL_SECONDS,
+            );
+            for ev in &evicted {
+                // An evicted frame keeps its own flash slot as the overflow copy; it is no longer released here.
+                self.untrack_journaled(ev.header.source, ev.header.packet_id);
+            }
+            if stored {
+                self.track_journaled(source, packet_id, record.location);
+                restored += 1;
             }
         }
         restored
     }
 
-    /// Flushes `qspi_spill_queue` evictions AND newly stored `P0Sos`/`P1Verified` custody frames
-    /// into non-volatile `QspiDtnRing` flash so life-safety packets survive resets/brownouts (`M-16`, `P2-31`).
+    /// Keeps `QspiDtnRing` flash in step with SRAM custody (`M-16`, `P2-31`, `N-6`, `NEW-FW-12`):
+    /// 1. `qspi_spill_queue` evictions are journaled as overflow copies (never tombstoned by this daemon).
+    /// 2. Journaled `P0Sos` / `P1Verified` custody that is no longer in `router.dtn` (verified `DeliveryAck`
+    ///    receipt or TTL expiry, checked with `DtnMailbox::get(packet_id)`) gets a release tombstone so it is
+    ///    never reloaded after a reset. A `packet_id` still held for any source keeps its record (fail-safe).
+    /// 3. Newly stored `P0Sos` / `P1Verified` custody frames are journaled and tracked by slot + generation.
+    ///    When `now_s < CALIBRATED_EPOCH_FLOOR_S` (uncalibrated MCU clock), `expires_epoch_s` is recorded as `0`
+    ///    so flash recovery explicitly skips wall-clock expiry until calibrated (`NEW-FW-12`).
     pub fn sync_dtn_to_flash<B: board_rak4631::NorFlashBackend>(
         &mut self,
         ring: &mut board_rak4631::QspiDtnRing<B>,
         now_s: u64,
     ) -> usize {
         let mut written = 0usize;
-        let expires_s = (now_s.saturating_add(mesh_core::dtn::DEFAULT_TTL_SECONDS))
-            .min(u32::MAX as u64) as u32;
+        let expires_s = if now_s >= mesh_core::wire::CALIBRATED_EPOCH_FLOOR_S {
+            (now_s.saturating_add(DEFAULT_TTL_SECONDS)).min(u32::MAX as u64) as u32
+        } else {
+            0
+        };
 
         while let Some(spilled) = self.router.qspi_spill_queue.pop_front() {
             self.spilled_dtn_evictions = self.spilled_dtn_evictions.saturating_add(1);
+            let (source, packet_id) = (spilled.header.source, spilled.header.packet_id);
+            if self.is_journaled(source, packet_id) {
+                // Already in flash: its record becomes the overflow copy and stays restorable.
+                self.untrack_journaled(source, packet_id);
+                continue;
+            }
             if let Ok(raw) = spilled.encode() {
-                if ring.append_frame(spilled.header.qos as u8, expires_s, &raw) {
+                let outcome = ring.append_record(spilled.header.qos as u8, expires_s, &raw);
+                self.forget_erased_sector(outcome.erased_sector);
+                if outcome.record.is_some() {
                     written += 1;
                 }
             }
         }
 
-        let pull_all = mesh_core::dtn::CustodySyncRequest::local_for_destination(
-            mesh_core::wire::DestinationId::BROADCAST,
-        );
-        let _ = pull_all;
-        for entry_frame in self.router.dtn.snapshot_priority_frames(32) {
-            let key = (entry_frame.header.source, entry_frame.header.packet_id);
-            if self.persisted_dtn_keys.contains(&key) {
+        let mut idx = 0usize;
+        while idx < self.journaled_custody.len() {
+            let entry = self.journaled_custody[idx];
+            if self.router.dtn.get(entry.packet_id).is_some() {
+                idx += 1;
                 continue;
             }
+            // `Failed` leaves the record restorable (fail-safe); it is untracked so the release is not retried forever.
+            if ring.release_slot(entry.location) == board_rak4631::DtnReleaseOutcome::Released {
+                self.released_dtn_custody = self.released_dtn_custody.saturating_add(1);
+            }
+            self.journaled_custody.swap_remove(idx);
+        }
+
+        for entry_frame in self.router.dtn.snapshot_priority_frames(32) {
+            let (source, packet_id) = (entry_frame.header.source, entry_frame.header.packet_id);
+            if self.is_journaled(source, packet_id) {
+                continue;
+            }
+            if self.journaled_custody.len() >= MAX_JOURNALED_DTN_CUSTODY {
+                break;
+            }
             if let Ok(raw) = entry_frame.encode() {
-                if ring.append_frame(entry_frame.header.qos as u8, expires_s, &raw) {
-                    if self.persisted_dtn_keys.len() >= 128 {
-                        self.persisted_dtn_keys.remove(0);
-                    }
-                    self.persisted_dtn_keys.push(key);
+                let outcome = ring.append_record(entry_frame.header.qos as u8, expires_s, &raw);
+                self.forget_erased_sector(outcome.erased_sector);
+                if let Some(location) = outcome.record {
+                    self.track_journaled(source, packet_id, location);
                     written += 1;
                 }
             }
@@ -288,7 +380,19 @@ where
         earliest.min(LORA_RX_SLICE_TIMEOUT_MS as u64) as u32
     }
 
+    #[cfg(test)]
     fn enqueue_lora_tx(&mut self, due_ms: u64, qos: QoSClass, raw: Vec<u8>) {
+        let parsed = WireFrame::decode(&raw).ok();
+        self.enqueue_lora_tx_with_frame(due_ms, qos, parsed, raw);
+    }
+
+    fn enqueue_lora_tx_with_frame(
+        &mut self,
+        due_ms: u64,
+        qos: QoSClass,
+        frame: Option<WireFrame>,
+        raw: Vec<u8>,
+    ) {
         if self.tx_queue.len() >= MAX_SCHEDULED_LORA_TX {
             // Evict lowest-priority (highest numeric QoS) frame only if incoming frame has higher urgency.
             if let Some((worst_idx, worst)) = self
@@ -308,12 +412,14 @@ where
             due_ms,
             qos,
             cad_retries: 0,
+            frame,
             raw,
         });
     }
 
     /// Transmits all queued LoRa frames whose `due_ms <= now_ms`, applying random `50..=400 ms`
-    /// backoff on `ChannelBusyCadDetected` (`5x` for `P0Sos`, `3x` for `P1..P3`, `P2-21`).
+    /// backoff on `ChannelBusyCadDetected` (`5x` for `P0Sos`, `3x` for `P1..P3`, `P2-21`), and notifies
+    /// `self.router.notify_tx_done` at physical `IRQ_TX_DONE` completion (`C-1`).
     pub async fn flush_due_lora_tx(&mut self, now_ms: u64) -> Result<usize, RadioError<SpiE, PinE>> {
         // Dispatch highest-urgency (`P0Sos` first), earliest-due frames first.
         self.tx_queue
@@ -331,6 +437,19 @@ where
             match self.radio.transmit_frame(&item.raw).await {
                 Ok(()) => {
                     self.consecutive_radio_faults = 0;
+                    if let Some(ref tx_frame) = item.frame {
+                        let toa_ms = (self
+                            .router
+                            .airtime
+                            .modulation
+                            .time_on_air_us(item.raw.len())
+                            + 999)
+                            / 1000;
+                        self.router.notify_tx_done(
+                            tx_frame,
+                            Millis::from_ms(now_ms.saturating_add(toa_ms)),
+                        );
+                    }
                     sent += 1;
                 }
                 Err(RadioError::ChannelBusyCadDetected) => {
@@ -398,7 +517,8 @@ where
                 if interface_id == IFACE_LORA_SUBGHZ {
                     if let Ok(raw) = out_f.encode() {
                         let due_ms = now_ms.saturating_add(delay_ms as u64);
-                        self.enqueue_lora_tx(due_ms, out_f.header.qos, raw);
+                        let qos = out_f.header.qos;
+                        self.enqueue_lora_tx_with_frame(due_ms, qos, Some(out_f), raw);
                     }
                 } else if interface_id == IFACE_BLE_NUS {
                     ble_egress.push(out_f);
@@ -488,11 +608,18 @@ pub mod board_rak4631;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::board_rak4631::test_support::{MockNorFlash, MockPin};
     use crate::board_rak4631::*;
     use core::convert::Infallible;
     use embedded_hal_async::spi::Operation;
     use hal_sx1262::{opcodes, IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_TX_DONE};
+    use mesh_core::dtn::DeliveryAckReceipt;
     use mesh_core::wire::{FrameFlags, FrameType};
+
+    /// Calibrated wall-clock origination time used by the custody tests (`M-16`, `N-6`).
+    const CUSTODY_T0_S: u64 = 1_800_000_000;
+    /// Seed of the custody frame's destination identity (signs the `DeliveryAck` receipt, `B-03`).
+    const CUSTODY_DEST_SEED: [u8; 32] = [0x77; 32];
 
     #[derive(Default, Clone, Copy)]
     struct MockDelay;
@@ -500,46 +627,12 @@ mod tests {
         fn delay_ns(&mut self, _ns: u32) {}
     }
 
-    #[derive(Default)]
-    struct MockPin {
-        high: bool,
-    }
-    impl embedded_hal::digital::ErrorType for MockPin {
-        type Error = Infallible;
-    }
-    impl embedded_hal::digital::OutputPin for MockPin {
-        fn set_low(&mut self) -> Result<(), Self::Error> {
-            self.high = false;
-            Ok(())
-        }
-        fn set_high(&mut self) -> Result<(), Self::Error> {
-            self.high = true;
-            Ok(())
-        }
-    }
-    impl Wait for MockPin {
-        async fn wait_for_high(&mut self) -> Result<(), Self::Error> {
-            Ok(())
-        }
-        async fn wait_for_low(&mut self) -> Result<(), Self::Error> {
-            Ok(())
-        }
-        async fn wait_for_rising_edge(&mut self) -> Result<(), Self::Error> {
-            Ok(())
-        }
-        async fn wait_for_falling_edge(&mut self) -> Result<(), Self::Error> {
-            Ok(())
-        }
-        async fn wait_for_any_edge(&mut self) -> Result<(), Self::Error> {
-            Ok(())
-        }
-    }
-
     struct CadMockSpi {
         cad_busy_calls_remaining: usize,
         last_cmd: u8,
         tx_sent: usize,
         device_errors: u16,
+        last_tx_payload: Vec<u8>,
     }
     impl embedded_hal_async::spi::ErrorType for CadMockSpi {
         type Error = Infallible;
@@ -549,13 +642,23 @@ mod tests {
             &mut self,
             operations: &mut [Operation<'_, u8>],
         ) -> Result<(), Infallible> {
+            let mut capture_next_write_buf = false;
             for op in operations {
                 match op {
                     Operation::Write(w) => {
-                        if let Some(&cmd) = w.first() {
+                        if capture_next_write_buf {
+                            self.last_tx_payload = w.to_vec();
+                            capture_next_write_buf = false;
+                        } else if let Some(&cmd) = w.first() {
                             self.last_cmd = cmd;
                             if cmd == opcodes::SET_TX {
                                 self.tx_sent += 1;
+                            } else if cmd == opcodes::WRITE_BUFFER {
+                                if w.len() > 2 {
+                                    self.last_tx_payload = w[2..].to_vec();
+                                } else {
+                                    capture_next_write_buf = true;
+                                }
                             }
                         }
                     }
@@ -592,253 +695,475 @@ mod tests {
         }
     }
 
-    struct MockNorFlash {
-        bytes: Vec<u8>,
-    }
-    impl MockNorFlash {
-        fn new(sectors: usize) -> Self {
-            Self {
-                bytes: alloc::vec![0xFFu8; sectors * QspiDtnSlot::SECTOR_BYTES],
-            }
-        }
-    }
-    impl NorFlashBackend for MockNorFlash {
-        fn sector_count(&self) -> usize {
-            self.bytes.len() / QspiDtnSlot::SECTOR_BYTES
-        }
-        fn read_slot(&self, slot_idx: usize, out: &mut [u8; QspiDtnSlot::SLOT_BYTES]) -> bool {
-            let off = slot_idx * QspiDtnSlot::SLOT_BYTES;
-            if off + QspiDtnSlot::SLOT_BYTES > self.bytes.len() {
-                return false;
-            }
-            out.copy_from_slice(&self.bytes[off..off + QspiDtnSlot::SLOT_BYTES]);
-            true
-        }
-        fn erase_sector(&mut self, sector_idx: usize) -> bool {
-            let off = sector_idx * QspiDtnSlot::SECTOR_BYTES;
-            if off + QspiDtnSlot::SECTOR_BYTES > self.bytes.len() {
-                return false;
-            }
-            self.bytes[off..off + QspiDtnSlot::SECTOR_BYTES].fill(0xFF);
-            true
-        }
-        fn program_slot(
-            &mut self,
-            slot_idx: usize,
-            data: &[u8; QspiDtnSlot::SLOT_BYTES],
-        ) -> bool {
-            let off = slot_idx * QspiDtnSlot::SLOT_BYTES;
-            if off + QspiDtnSlot::SLOT_BYTES > self.bytes.len() {
-                return false;
-            }
-            // Real NOR flash physics: programming can ONLY clear bits (`&= data[i]`)!
-            for i in 0..QspiDtnSlot::SLOT_BYTES {
-                self.bytes[off + i] &= data[i];
-            }
-            true
+    type TestDaemon = SolarRepeaterDaemon<CadMockSpi, MockPin, MockPin, MockPin, MockDelay>;
+
+    fn block_on_sync<F: core::future::Future>(fut: F) -> F::Output {
+        let waker = core::task::Waker::noop();
+        let mut ctx = core::task::Context::from_waker(waker);
+        let mut pinned = core::pin::pin!(fut);
+        match pinned.as_mut().poll(&mut ctx) {
+            core::task::Poll::Ready(v) => v,
+            core::task::Poll::Pending => panic!("mock future must resolve synchronously"),
         }
     }
 
-    #[test]
-    fn rak4631_fail_closed_jeita_charger_upper_45c_cutoff_qspi_pins_and_uf2_work() {
-        // L-12: Verify WisCore_RAK4631_Board QSPI IO-slot pins match official schematic (`P0.03/26/30/29/28/02`),
-        // NOT Nordic nRF52840-DK pins (`P0.19/17/20..23`)!
-        assert_eq!(pins::QSPI_SCK, 3);
-        assert_eq!(pins::QSPI_CSN, 26);
-        assert_eq!(pins::QSPI_IO0, 30);
-        assert_eq!(pins::QSPI_IO1, 29);
-        assert_eq!(pins::QSPI_IO2, 28);
-        assert_eq!(pins::QSPI_IO3, 2);
-
-        let mut rails = Rak4631PowerRails::new(MockPin::default(), MockPin::default());
-        rails.enable_rf_switch().unwrap();
-        assert!(rails.ant_sw_pwr.high);
-
-        let faulted = SolarTelemetry {
-            lifepo4_mv: None,
-            solar_input_mv: 5100,
-            temp_celsius: 22,
-        };
-        assert!(!faulted.allow_charging());
-        assert!(!faulted.critical_reserve_mode());
-        assert!(!rails.apply_solar_charge_policy(faulted).unwrap());
-        assert!(!rails.charge_enable_gate.high);
-
-        let chilly = SolarTelemetry {
-            lifepo4_mv: Some(3300),
-            solar_input_mv: 5100,
-            temp_celsius: 2,
-        };
-        assert!(!rails.apply_solar_charge_policy(chilly).unwrap());
-        assert!(!rails.charge_enable_gate.high);
-
-        let hot_start = SolarTelemetry {
-            lifepo4_mv: Some(3300),
-            solar_input_mv: 5100,
-            temp_celsius: 42,
-        };
-        assert!(!rails.apply_solar_charge_policy(hot_start).unwrap());
-
-        let warm_enough = SolarTelemetry {
-            lifepo4_mv: Some(3320),
-            solar_input_mv: 5100,
-            temp_celsius: 4,
-        };
-        assert!(rails.apply_solar_charge_policy(warm_enough).unwrap());
-        assert!(rails.charge_enable_gate.high);
-
-        assert!(rails.apply_solar_charge_policy(chilly).unwrap());
-        let warm_hold = SolarTelemetry {
-            lifepo4_mv: Some(3350),
-            solar_input_mv: 5100,
-            temp_celsius: 44,
-        };
-        assert!(rails.apply_solar_charge_policy(warm_hold).unwrap());
-        let overtemp = SolarTelemetry {
-            lifepo4_mv: Some(3350),
-            solar_input_mv: 5100,
-            temp_celsius: 46,
-        };
-        assert!(!rails.apply_solar_charge_policy(overtemp).unwrap());
-        assert!(!rails.charge_enable_gate.high);
-
-        let mv = saadc_12bit_to_lifepo4_mv(2635);
-        assert!((3320..=3360).contains(&mv));
-
-        let mut slot = [0xFFu8; QspiDtnSlot::SLOT_BYTES];
-        assert!(QspiDtnSlot::encode_slot(0, 1_900_000_000, &[0x42; 72], &mut slot));
-        let (qos, exp, body) = QspiDtnSlot::decode_slot(&slot).unwrap();
-        assert_eq!((qos, exp, body.len()), (0, 1_900_000_000, 72));
-        // Metadata tamper (`expires_epoch_s` byte 9) MUST also fail CRC-32C (`M-16`, `P2-31`)!
-        slot[9] ^= 0x01;
-        assert!(QspiDtnSlot::decode_slot(&slot).is_none());
-
-        let mut uf2_blk = [0u8; 512];
-        uf2::encode_uf2_block(uf2::RAK4631_APP_FLASH_BASE, 0, 1, b"CELLFALL", &mut uf2_blk);
-        assert_eq!(&uf2_blk[0..4], &0x0A32_4655u32.to_le_bytes());
-        assert_eq!(&uf2_blk[28..32], &0xADA5_2840u32.to_le_bytes());
-        assert_eq!(&uf2_blk[508..512], &0x0AB1_6F30u32.to_le_bytes());
-    }
-
-    #[test]
-    fn scheduled_tx_queue_non_vacuous_counter_radio_wdt_health_and_qspi_dtn_brownout_recovery() {
-        fn block_on_sync<F: core::future::Future>(fut: F) -> F::Output {
-            let waker = core::task::Waker::noop();
-            let mut ctx = core::task::Context::from_waker(waker);
-            let mut pinned = core::pin::pin!(fut);
-            match pinned.as_mut().poll(&mut ctx) {
-                core::task::Poll::Ready(v) => v,
-                core::task::Poll::Pending => panic!("mock future must resolve synchronously"),
-            }
-        }
-
-        let spi = CadMockSpi {
-            cad_busy_calls_remaining: 2,
-            last_cmd: 0,
-            tx_sent: 0,
-            device_errors: 0,
-        };
-        let mut daemon = SolarRepeaterDaemon::new_with_delay(
-            [0x33; 32],
-            "SOLAR-TEST",
-            spi,
-            MockPin::default(),
-            MockPin::default(),
-            MockPin::default(),
-            MockDelay,
-            RfRegion::Eu868,
-        );
-        // Verify non-vacuous `radio_tx_count_for_test` starts at 0 even when `tx_queue` IS empty!
-        assert_eq!(daemon.radio_tx_count_for_test(), 0);
-        assert_eq!(
-            daemon.router.airtime.region,
-            mesh_core::airtime::RegulatoryRegion::Eu868EtsiG3
-        );
-        assert!((500..=8_500).contains(&daemon.next_announce_due_ms));
-
-        daemon.enqueue_lora_tx(180, QoSClass::P0Sos, alloc::vec![0xAA; 64]);
-        assert_eq!(block_on_sync(daemon.flush_due_lora_tx(100)).unwrap(), 0);
-        assert_eq!(daemon.radio_tx_count_for_test(), 0);
-
-        assert_eq!(block_on_sync(daemon.flush_due_lora_tx(180)).unwrap(), 0);
-        assert_eq!(daemon.pending_lora_tx_count(), 1);
-        assert_eq!(daemon.radio_tx_count_for_test(), 0);
-
-        assert_eq!(block_on_sync(daemon.flush_due_lora_tx(650)).unwrap(), 0);
-        assert_eq!(daemon.pending_lora_tx_count(), 1);
-
-        assert_eq!(block_on_sync(daemon.flush_due_lora_tx(1_200)).unwrap(), 1);
-        assert_eq!(daemon.pending_lora_tx_count(), 0);
-        assert_eq!(daemon.radio_tx_count_for_test(), 1);
-
-        // M-15: Simulate wedged SX1262 PLL (`PLL_LOCK_ERR = 1 << 6`) -> after 5 polls, `radio_healthy()` turns FALSE so WDT resets!
-        assert!(daemon.radio_healthy());
-        let mut wedged_daemon = SolarRepeaterDaemon::new_with_delay(
-            [0x44; 32],
-            "WEDGED-TEST",
+    fn test_daemon(
+        seed: [u8; 32],
+        alias: &str,
+        cad_busy_calls: usize,
+        device_errors: u16,
+        region: RfRegion,
+    ) -> TestDaemon {
+        SolarRepeaterDaemon::new_with_delay(
+            seed,
+            alias,
             CadMockSpi {
-                cad_busy_calls_remaining: 0,
+                cad_busy_calls_remaining: cad_busy_calls,
                 last_cmd: 0,
                 tx_sent: 0,
-                device_errors: 1 << 6, // Persistent PLL_LOCK_ERR
+                device_errors,
+                last_tx_payload: Vec::new(),
             },
             MockPin::default(),
             MockPin::default(),
             MockPin::default(),
             MockDelay,
-            RfRegion::Us915,
-        );
-        for step in 0..MAX_CONSECUTIVE_RADIO_FAULTS {
-            let healthy = block_on_sync(wedged_daemon.poll_radio_health());
-            if step + 1 < MAX_CONSECUTIVE_RADIO_FAULTS {
-                assert!(healthy);
-            } else {
-                assert!(!healthy, "M-15: 5th consecutive SX1262 DeviceFault must mark radio unhealthy to starve WDT");
-            }
-        }
-        assert!(!wedged_daemon.radio_healthy());
+            region,
+        )
+    }
 
-        // M-16 / P2-31: Store P0Sos custody frame, journal to QspiDtnRing NOR flash, simulate torn power-loss write
-        // in the next slot, reboot a fresh SolarRepeaterDaemon from empty SRAM, and prove P0Sos is recovered intact!
-        let mut ring = QspiDtnRing::mount(MockNorFlash::new(2)); // 2 x 4KiB sectors = 32 slots
-        let dst = IdentityKeypair::from_seed([0x77; 32]).destination_id();
+    /// EU868 repeater whose first two CAD probes report a busy channel (`P2-21`).
+    fn eu868_cad_busy_daemon() -> TestDaemon {
+        test_daemon([0x33; 32], "SOLAR-TEST", 2, 0, RfRegion::Eu868)
+    }
+
+    /// Repeater with a persistent SX1262 `PLL_LOCK_ERR` (`1 << 6`, `M-15`).
+    fn wedged_pll_daemon() -> TestDaemon {
+        test_daemon([0x44; 32], "WEDGED-TEST", 0, 1 << 6, RfRegion::Us915)
+    }
+
+    /// Fresh repeater after an MCU reset: empty SRAM DTN mailbox (`M-16`).
+    fn rebooted_daemon() -> TestDaemon {
+        test_daemon([0x33; 32], "SOLAR-TEST", 0, 0, RfRegion::Us915)
+    }
+
+    /// Queues one `P0Sos` frame due at `180 ms` and flushes at each of `flush_times_ms`, returning the last result.
+    fn flush_p0_frame_due_at_180ms(daemon: &mut TestDaemon, flush_times_ms: &[u64]) -> usize {
+        daemon.enqueue_lora_tx(180, QoSClass::P0Sos, alloc::vec![0xAA; 64]);
+        let mut sent = 0;
+        for &t in flush_times_ms {
+            sent = block_on_sync(daemon.flush_due_lora_tx(t)).unwrap();
+        }
+        sent
+    }
+
+    /// Polls radio health `polls` times and returns the last verdict.
+    fn poll_health_times(daemon: &mut TestDaemon, polls: u8) -> bool {
+        let mut healthy = daemon.radio_healthy();
+        for _ in 0..polls {
+            healthy = block_on_sync(daemon.poll_radio_health());
+        }
+        healthy
+    }
+
+    /// Originates one `P0Sos` `REQ_ACK` unicast into DTN custody (`M-16`).
+    fn originate_p0_custody(daemon: &mut TestDaemon) {
+        let dst = IdentityKeypair::from_seed(CUSTODY_DEST_SEED).destination_id();
         let _ = daemon.router.originate_frame(
             QoSClass::P0Sos,
             FrameType::UnicastData,
             FrameFlags(FrameFlags::REQ_ACK),
             dst,
             b"BROWNOUT SURVIVING P0 SOS".to_vec(),
-            1_800_000_000,
+            CUSTODY_T0_S,
         );
-        assert_eq!(daemon.sync_dtn_to_flash(&mut ring, 1_800_000_000), 1);
+    }
 
-        // Simulate brownout mid-write on slot 1 (corrupted partial bytes)
+    /// Daemon holding one `P0Sos` custody frame that is already journaled into a 2-sector ring.
+    fn journaled_custody() -> (TestDaemon, QspiDtnRing<MockNorFlash>) {
+        let mut daemon = eu868_cad_busy_daemon();
+        let mut ring = QspiDtnRing::mount(MockNorFlash::new(2)); // 2 x 4 KiB sectors = 32 slots
+        originate_p0_custody(&mut daemon);
+        let _ = daemon.sync_dtn_to_flash(&mut ring, CUSTODY_T0_S);
+        (daemon, ring)
+    }
+
+    /// Releases the journaled custody frame with a destination-signed `DeliveryAck` receipt (`B-03`).
+    fn acknowledge_custody(daemon: &mut TestDaemon) {
+        let stored = daemon.router.dtn.snapshot_priority_frames(1);
+        let receipt = DeliveryAckReceipt::sign_for_frame(
+            &IdentityKeypair::from_seed(CUSTODY_DEST_SEED),
+            &stored[0],
+        );
+        assert!(daemon.router.dtn.acknowledge_verified(&receipt));
+    }
+
+    /// Simulated brownout mid-write on slot 1 (corrupted partial header bytes).
+    fn tear_slot_one(ring: &mut QspiDtnRing<MockNorFlash>) {
         let mut torn = [0xFFu8; QspiDtnSlot::SLOT_BYTES];
         torn[0..6].copy_from_slice(&[0xCF, 0xD8, 40, 0, 0, 0]);
         assert!(ring.backend.program_slot(1, &torn));
+    }
 
-        // Simulate MCU reset: remount flash ring & boot brand-new repeater with empty SRAM DTN mailbox!
-        let remounted_ring = QspiDtnRing::mount(ring.backend);
-        assert_eq!(remounted_ring.next_generation(), 2);
-        let mut rebooted = SolarRepeaterDaemon::new_with_delay(
-            [0x33; 32],
-            "SOLAR-TEST",
-            CadMockSpi {
-                cad_busy_calls_remaining: 0,
-                last_cmd: 0,
-                tx_sent: 0,
-                device_errors: 0,
-            },
-            MockPin::default(),
-            MockPin::default(),
-            MockPin::default(),
-            MockDelay,
-            RfRegion::Us915,
+    /// MCU reset model: remount the ring and recover into a brand-new daemon.
+    fn reboot_and_recover(
+        ring: QspiDtnRing<MockNorFlash>,
+        boot_epoch_s: u64,
+    ) -> (TestDaemon, usize) {
+        let remounted = QspiDtnRing::mount(ring.backend);
+        let mut rebooted = rebooted_daemon();
+        let restored = rebooted.recover_dtn_from_flash(&remounted, boot_epoch_s);
+        (rebooted, restored)
+    }
+
+    // ---- P2-08 telemetry predicates ----
+
+    #[test]
+    fn missing_vbat_reading_inhibits_cold_start_charging() {
+        let faulted = SolarTelemetry {
+            lifepo4_mv: None,
+            solar_input_mv: 5100,
+            temp_celsius: 22,
+        };
+        assert!(!faulted.allow_charging());
+    }
+
+    #[test]
+    fn missing_vbat_reading_does_not_shed_traffic() {
+        let faulted = SolarTelemetry {
+            lifepo4_mv: None,
+            solar_input_mv: 5100,
+            temp_celsius: 22,
+        };
+        assert!(!faulted.critical_reserve_mode());
+    }
+
+    #[test]
+    fn cold_start_charging_allowed_at_resume_threshold() {
+        let at_resume = SolarTelemetry {
+            lifepo4_mv: Some(LIFEPO4_CHARGE_RESUME_MV),
+            solar_input_mv: 5100,
+            temp_celsius: 22,
+        };
+        assert!(at_resume.allow_charging());
+    }
+
+    #[test]
+    fn cold_start_charging_inhibited_inside_hysteresis_band() {
+        let in_band = SolarTelemetry {
+            lifepo4_mv: Some(LIFEPO4_CHARGE_RESUME_MV + 1),
+            solar_input_mv: 5100,
+            temp_celsius: 22,
+        };
+        assert!(!in_band.allow_charging());
+    }
+
+    // ---- P2-21 scheduled LoRa TX queue and CAD backoff ----
+
+    #[test]
+    fn radio_tx_counter_starts_at_zero_with_empty_queue() {
+        // Verify non-vacuous `radio_tx_count_for_test` starts at 0 even when `tx_queue` IS empty!
+        assert_eq!(eu868_cad_busy_daemon().radio_tx_count_for_test(), 0);
+    }
+
+    #[test]
+    fn eu868_daemon_uses_etsi_g3_airtime_region() {
+        assert_eq!(
+            eu868_cad_busy_daemon().router.airtime.region,
+            mesh_core::airtime::RegulatoryRegion::Eu868EtsiG3
         );
-        assert_eq!(rebooted.router.dtn.len(), 0);
-        let restored = rebooted.recover_dtn_from_flash(&remounted_ring, 1_800_000_120);
+    }
+
+    #[test]
+    fn boot_announce_jitter_within_500_to_8500_ms() {
+        assert!((500..=8_500).contains(&eu868_cad_busy_daemon().next_announce_due_ms));
+    }
+
+    #[test]
+    fn frame_not_yet_due_is_not_transmitted() {
+        let mut daemon = eu868_cad_busy_daemon();
+        assert_eq!(flush_p0_frame_due_at_180ms(&mut daemon, &[100]), 0);
+        assert_eq!(daemon.radio_tx_count_for_test(), 0);
+    }
+
+    #[test]
+    fn busy_cad_defers_due_frame_without_transmitting() {
+        let mut daemon = eu868_cad_busy_daemon();
+        assert_eq!(flush_p0_frame_due_at_180ms(&mut daemon, &[100, 180]), 0);
+        assert_eq!(daemon.pending_lora_tx_count(), 1);
+        assert_eq!(daemon.radio_tx_count_for_test(), 0);
+    }
+
+    #[test]
+    fn second_busy_cad_keeps_frame_queued() {
+        let mut daemon = eu868_cad_busy_daemon();
+        assert_eq!(
+            flush_p0_frame_due_at_180ms(&mut daemon, &[100, 180, 650]),
+            0
+        );
+        assert_eq!(daemon.pending_lora_tx_count(), 1);
+    }
+
+    #[test]
+    fn frame_transmits_once_cad_reports_clear_channel() {
+        let mut daemon = eu868_cad_busy_daemon();
+        assert_eq!(
+            flush_p0_frame_due_at_180ms(&mut daemon, &[100, 180, 650, 1_200]),
+            1
+        );
+        assert_eq!(daemon.pending_lora_tx_count(), 0);
+        assert_eq!(daemon.radio_tx_count_for_test(), 1);
+    }
+
+    // ---- M-15 radio health / WDT starvation ----
+
+    #[test]
+    fn fresh_daemon_reports_radio_healthy() {
+        assert!(eu868_cad_busy_daemon().radio_healthy());
+    }
+
+    #[test]
+    fn wedged_pll_stays_healthy_through_fourth_consecutive_fault() {
+        let mut daemon = wedged_pll_daemon();
+        for _ in 0..MAX_CONSECUTIVE_RADIO_FAULTS - 1 {
+            assert!(block_on_sync(daemon.poll_radio_health()));
+        }
+    }
+
+    #[test]
+    fn wedged_pll_marks_radio_unhealthy_on_fifth_consecutive_fault() {
+        let mut daemon = wedged_pll_daemon();
+        assert!(
+            !poll_health_times(&mut daemon, MAX_CONSECUTIVE_RADIO_FAULTS),
+            "M-15: 5th consecutive SX1262 DeviceFault must mark radio unhealthy to starve WDT"
+        );
+    }
+
+    #[test]
+    fn wedged_pll_radio_healthy_stays_false_after_threshold() {
+        let mut daemon = wedged_pll_daemon();
+        let _ = poll_health_times(&mut daemon, MAX_CONSECUTIVE_RADIO_FAULTS);
+        assert!(!daemon.radio_healthy());
+    }
+
+    // ---- M-16 / P2-31 QspiDtnRing brownout recovery ----
+
+    #[test]
+    fn p0_custody_journals_one_record_to_flash() {
+        let mut daemon = eu868_cad_busy_daemon();
+        let mut ring = QspiDtnRing::mount(MockNorFlash::new(2));
+        originate_p0_custody(&mut daemon);
+        assert_eq!(daemon.sync_dtn_to_flash(&mut ring, CUSTODY_T0_S), 1);
+    }
+
+    #[test]
+    fn torn_slot_after_custody_record_does_not_advance_generation() {
+        let (_daemon, mut ring) = journaled_custody();
+        tear_slot_one(&mut ring);
+        assert_eq!(QspiDtnRing::mount(ring.backend).next_generation(), 2);
+    }
+
+    #[test]
+    fn rebooted_daemon_starts_with_empty_mailbox() {
+        assert_eq!(rebooted_daemon().router.dtn.len(), 0);
+    }
+
+    #[test]
+    fn p0_custody_survives_brownout_via_qspi_ring() {
+        let (_daemon, mut ring) = journaled_custody();
+        tear_slot_one(&mut ring);
+        let (_rebooted, restored) = reboot_and_recover(ring, CUSTODY_T0_S + 120);
         assert_eq!(restored, 1, "M-16: P0Sos custody must survive MCU brownout/reset via QspiDtnRing");
+    }
+
+    #[test]
+    fn recovered_custody_lands_in_sram_mailbox() {
+        let (_daemon, mut ring) = journaled_custody();
+        tear_slot_one(&mut ring);
+        let (rebooted, _) = reboot_and_recover(ring, CUSTODY_T0_S + 120);
         assert_eq!(rebooted.router.dtn.len(), 1);
+    }
+
+    // ---- N-6 release tombstones ----
+
+    #[test]
+    fn verified_receipt_release_tombstones_journaled_custody() {
+        let (mut daemon, mut ring) = journaled_custody();
+        acknowledge_custody(&mut daemon);
+        let _ = daemon.sync_dtn_to_flash(&mut ring, CUSTODY_T0_S + 30);
+        assert_eq!(daemon.released_dtn_custody, 1);
+    }
+
+    #[test]
+    fn released_custody_does_not_reload_after_remount() {
+        let (mut daemon, mut ring) = journaled_custody();
+        acknowledge_custody(&mut daemon);
+        let _ = daemon.sync_dtn_to_flash(&mut ring, CUSTODY_T0_S + 30);
+        let (rebooted, restored) = reboot_and_recover(ring, 7);
+        assert_eq!((restored, rebooted.router.dtn.len()), (0, 0));
+    }
+
+    #[test]
+    fn unreleased_custody_still_reloads_after_remount() {
+        let (mut daemon, mut ring) = journaled_custody();
+        let _ = daemon.sync_dtn_to_flash(&mut ring, CUSTODY_T0_S + 30);
+        let (rebooted, restored) = reboot_and_recover(ring, 7);
+        assert_eq!((restored, rebooted.router.dtn.len()), (1, 1));
+    }
+
+    #[test]
+    fn custody_expired_out_of_mailbox_is_tombstoned() {
+        let (mut daemon, mut ring) = journaled_custody();
+        let after_ttl = CUSTODY_T0_S + DEFAULT_TTL_SECONDS + 1;
+        daemon.router.dtn.prune_expired(after_ttl);
+        let _ = daemon.sync_dtn_to_flash(&mut ring, after_ttl);
+        let (_rebooted, restored) = reboot_and_recover(ring, 7);
+        assert_eq!(restored, 0);
+    }
+
+    #[test]
+    fn release_survives_torn_tombstone_program_via_spare_region() {
+        let (mut daemon, mut ring) = journaled_custody();
+        acknowledge_custody(&mut daemon);
+        ring.backend.torn_program_byte_limit = Some(QspiDtnSlot::TOMBSTONE_REGION_OFFSETS[0] + 3);
+        let _ = daemon.sync_dtn_to_flash(&mut ring, CUSTODY_T0_S + 30);
+        let (_rebooted, restored) = reboot_and_recover(ring, 7);
+        assert_eq!(restored, 0);
+    }
+
+    #[test]
+    fn released_custody_is_no_longer_tracked() {
+        let (mut daemon, mut ring) = journaled_custody();
+        assert_eq!(daemon.journaled_custody_count(), 1);
+        acknowledge_custody(&mut daemon);
+        let _ = daemon.sync_dtn_to_flash(&mut ring, CUSTODY_T0_S + 30);
+        assert_eq!(daemon.journaled_custody_count(), 0);
+    }
+
+    #[test]
+    fn recovered_custody_is_tracked_for_later_release() {
+        let (_daemon, ring) = journaled_custody();
+        let (rebooted, _) = reboot_and_recover(ring, 7);
+        assert_eq!(rebooted.journaled_custody_count(), 1);
+    }
+
+    #[test]
+    fn custody_released_after_reboot_does_not_reload_again() {
+        let (_daemon, ring) = journaled_custody();
+        let remounted = QspiDtnRing::mount(ring.backend);
+        let mut rebooted = rebooted_daemon();
+        let _ = rebooted.recover_dtn_from_flash(&remounted, 0);
+        let mut ring = remounted;
+        acknowledge_custody(&mut rebooted);
+        let _ = rebooted.sync_dtn_to_flash(&mut ring, 60);
+        let (_second_boot, restored) = reboot_and_recover(ring, 0);
+        assert_eq!(restored, 0);
+    }
+
+    #[test]
+    fn new_fw12_uncalibrated_clock_stamps_zero_flash_expiry_and_preserves_uptime_ttl() {
+        let mut daemon = rebooted_daemon();
+        let mut ring = QspiDtnRing::mount(MockNorFlash::new(2));
+        let dst = IdentityKeypair::from_seed(CUSTODY_DEST_SEED).destination_id();
+        let _ = daemon.router.originate_frame(
+            QoSClass::P0Sos,
+            FrameType::UnicastData,
+            FrameFlags(FrameFlags::REQ_ACK),
+            dst,
+            b"UNCALIBRATED CLOCK P0 SOS".to_vec(),
+            42, // Uncalibrated MCU uptime (< 1_700_000_000)
+        );
+        assert_eq!(daemon.sync_dtn_to_flash(&mut ring, 42), 1);
+        let live = ring.recover_live_records(0);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].expires_epoch_s, 0);
+
+        let (mut rebooted, restored) = reboot_and_recover(ring, 0);
+        assert_eq!(restored, 1);
+        // Continuous-uptime SRAM TTL expires cleanly after `DEFAULT_TTL_SECONDS + 1` of monotonic RTC0 uptime.
+        rebooted.router.dtn.prune_expired(DEFAULT_TTL_SECONDS + 1);
+        assert_eq!(rebooted.router.dtn.len(), 0);
+    }
+
+    #[test]
+    fn c1_tx_done_notification_anchors_neighbor_challenge_rtt_window() {
+        let run_with_response_at = |resp_time_ms: u64| -> bool {
+            let mut daemon = rebooted_daemon();
+            let peer_kp = IdentityKeypair::from_seed([0x61; 32]);
+            let peer_ann_payload =
+                AnnouncePayload::sign_new(&peer_kp, AnnouncePayload::CAP_REPEATER, 1, 0, "PEER");
+            let mut peer_ann = WireFrame::new(
+                QoSClass::P1Verified,
+                FrameType::Announce,
+                8,
+                FrameFlags::NONE,
+                0,
+                DestinationId::BROADCAST,
+                peer_kp.destination_id(),
+                7,
+                peer_ann_payload.encode(),
+            )
+            .unwrap();
+            peer_ann
+                .attach_micro_pow(daemon.router.pow_difficulty_bits)
+                .unwrap();
+
+            let mut ble_egress = Vec::new();
+            let actions = daemon.router.handle_incoming(
+                IFACE_LORA_SUBGHZ,
+                None,
+                8,
+                peer_ann,
+                Millis::from_ms(1_000),
+            );
+            daemon.stage_actions(1_000, actions, &mut ble_egress);
+            assert_eq!(daemon.pending_lora_tx_count(), 1);
+
+            // Flush scheduled NeighborChallenge at t = 15_000 ms -> TX_DONE (~15_265 ms) tightens window to 373 ms!
+            let sent = block_on_sync(daemon.flush_due_lora_tx(15_000)).unwrap();
+            assert_eq!(sent, 1);
+
+            let chal_frame = WireFrame::decode(&daemon.radio.spi().last_tx_payload)
+                .expect("captured SX1262 NeighborChallenge frame");
+            let chal = mesh_core::crypto::NeighborChallengePayload::decode(
+                chal_frame.payload_without_pow(),
+            )
+            .expect("valid NeighborChallengePayload");
+            let resp_payload = mesh_core::crypto::NeighborResponsePayload::sign_new(
+                &peer_kp,
+                &chal.nonce,
+                daemon.router.local_id(),
+                0,
+            );
+            let resp = WireFrame::new(
+                QoSClass::P1Verified,
+                FrameType::NeighborResponse,
+                1,
+                FrameFlags::NONE,
+                0,
+                daemon.router.local_id(),
+                peer_kp.destination_id(),
+                9,
+                resp_payload.encode(),
+            )
+            .unwrap();
+            let _ = daemon.router.handle_incoming(
+                IFACE_LORA_SUBGHZ,
+                None,
+                8,
+                resp,
+                Millis::from_ms(resp_time_ms),
+            );
+            daemon
+                .router
+                .lookup_route(&peer_kp.destination_id(), resp_time_ms / 1000)
+                .is_some()
+        };
+
+        // Honest 1-hop response ~300 ms after TX_DONE (`15_565 ms <= 15_265 + 373`) installs the verified 1-hop route:
+        assert!(run_with_response_at(15_565));
+        // Relayedwormhole response ~900 ms after TX_DONE (`16_165 ms`, inside old 1,400 ms grace, outside 373 ms C-1 grace) is rejected:
+        assert!(!run_with_response_at(16_165));
     }
 
     impl<DELAY: DelayNs> SolarRepeaterDaemon<CadMockSpi, MockPin, MockPin, MockPin, DELAY> {

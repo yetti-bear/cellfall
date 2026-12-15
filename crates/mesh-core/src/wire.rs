@@ -1,4 +1,4 @@
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -9,6 +9,13 @@ pub const PROTOCOL_VERSION: u8 = 2;
 pub const HEADER_LEN: usize = 48;
 pub const LORA_MAX_FRAME_LEN: usize = 220;
 pub const LORA_MAX_PAYLOAD_LEN: usize = LORA_MAX_FRAME_LEN - HEADER_LEN; // 172 bytes
+
+/// Hop limit stamped on locally originated `SosBroadcast` frames by every client (FFI, WASM, firmware) (`N-15`).
+pub const DEFAULT_SOS_HOP_LIMIT: u8 = 7;
+
+/// Hop limit stamped on locally originated client unicast / announce frames (FFI, WASM) (`N-15`).
+pub const DEFAULT_CLIENT_HOP_LIMIT: u8 = 12;
+
 pub const HIGH_BW_MAX_FRAME_LEN: usize = 1400;
 pub const HIGH_BW_MAX_PAYLOAD_LEN: usize = HIGH_BW_MAX_FRAME_LEN - HEADER_LEN; // 1352 bytes
 pub const MAX_PAYLOAD_LEN: usize = 2047; // 11-bit length field ceiling
@@ -36,13 +43,13 @@ impl Millis {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum QoSClass {
-    /// Life-safety SOS & medical/hazard triage (reserved up to 35% channel utilization).
+    /// Life-safety SOS & medical/hazard triage (admitted below 45% channel utilization, `P-15`).
     P0Sos = 0,
-    /// Verified E2EE direct messages & routing control (admitted up to 25% utilization).
+    /// Verified E2EE direct messages & routing control (admitted below 32% utilization).
     P1Verified = 1,
-    /// Unverified captive-portal & public traffic (sheds > 18% utilization).
+    /// Unverified captive-portal & public traffic (admitted below 18% utilization).
     P2Public = 2,
-    /// Ultra-compressed Codec2 voice memos & bulk media (< 10% util on LoRa, open on Wi-Fi/HaLow).
+    /// Ultra-compressed Codec2 voice memos & bulk media (admitted below 10% util on LoRa, open on Wi-Fi/HaLow).
     P3Bulk = 3,
 }
 
@@ -564,7 +571,7 @@ impl FragmentAssembler {
         let cap = max_inflight.max(4);
         Self {
             max_inflight: cap,
-            max_total_bytes: cap * HIGH_BW_MAX_FRAME_LEN * 4,
+            max_total_bytes: cap * 32 * HIGH_BW_MAX_PAYLOAD_LEN,
             inflight: BTreeMap::new(),
         }
     }
@@ -592,15 +599,21 @@ impl FragmentAssembler {
 
         let slice = &frag_payload[FRAG_META_LEN..];
 
-        // Evict expired bundles (> 120s old) or oldest entries until under count and byte caps (P2-L4).
+        // Evict expired bundles (> 120s old) or oldest entries until under count and byte caps (P2-L4, FZ-02, FZ-04).
         self.inflight
             .retain(|_, b| now_s.saturating_sub(b.created_s) <= 120);
         let key = (source, bundle_id);
         loop {
             let current_bytes: usize = self.inflight.values().map(|b| b.used_bytes).sum();
+            let replaced_bytes = self
+                .inflight
+                .get(&key)
+                .and_then(|b| b.parts.get(&idx))
+                .map_or(0, |v| v.len());
             let over_count =
                 !self.inflight.contains_key(&key) && self.inflight.len() >= self.max_inflight;
-            let over_bytes = current_bytes + slice.len() > self.max_total_bytes;
+            let over_bytes =
+                current_bytes.saturating_sub(replaced_bytes) + slice.len() > self.max_total_bytes;
             if (!over_count && !over_bytes) || self.inflight.is_empty() {
                 break;
             }
@@ -645,15 +658,31 @@ impl FragmentAssembler {
     }
 }
 
-/// Coarsens a micro-degree (`1e-6°`) latitude or longitude to a `0.01°` (`~1.1 km`) neighborhood grid
-/// so cleartext `"I'm OKAY"` / privacy-preserving broadcasts never reveal a home street address.
+/// Coordinate value meaning "no GPS fix" in a `TriageCheckIn` (`N-10`, `L-16`). It lies outside every valid
+/// latitude/longitude (`|lat| <= 90e6`, `|lon| <= 180e6`), so a receiver never mistakes it for a real fix
+/// (for example Null Island `0, 0`).
+pub const UNKNOWN_COORD_E6: i32 = i32::MIN;
+
+/// Coarsens a micro-degree (`1e-6°`) latitude or longitude to a `0.01°` (`~1.1 km`) neighborhood grid,
+/// per axis and rounding half away from zero, so cleartext `"I'm OKAY"` / privacy-preserving broadcasts
+/// never reveal a home street address.
+///
+/// `UNKNOWN_COORD_E6` is returned unchanged (`N-10`). The rounding is done in `i64`, so no `i32` input can
+/// overflow under `overflow-checks = true`; every non-sentinel input maps to a multiple of `10_000` that
+/// fits in `i32`.
 pub const fn coarsen_coord_e6(coord_e6: i32) -> i32 {
-    let step = 10_000i32;
-    if coord_e6 >= 0 {
-        ((coord_e6 + step / 2) / step) * step
-    } else {
-        ((coord_e6 - step / 2) / step) * step
+    if coord_e6 == UNKNOWN_COORD_E6 {
+        return UNKNOWN_COORD_E6;
     }
+    let step = 10_000i64;
+    let c = coord_e6 as i64;
+    let rounded = if c >= 0 {
+        ((c + step / 2) / step) * step
+    } else {
+        ((c - step / 2) / step) * step
+    };
+    // |rounded| <= 2_147_480_000 for every `i32` input other than `i32::MIN`, so the cast is lossless.
+    rounded as i32
 }
 
 /// Returns `true` if `c` is an ASCII/C1 control character (`0x00..=0x1F`, `0x7F..=0x9F`)
@@ -831,7 +860,7 @@ impl TriageCheckIn {
 
     /// Verifies that `self.auth` is present, derives to `claimed_source`, and carries a valid `Ed25519` signature.
     pub fn verify_signature(&self, claimed_source: DestinationId) -> bool {
-        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        use ed25519_dalek::{Signature, VerifyingKey};
         let Some(ref auth) = self.auth else {
             return false;
         };
@@ -855,7 +884,7 @@ impl TriageCheckIn {
             self.battery_pct,
             self.note.as_bytes(),
         );
-        vk.verify(&transcript, &Signature::from_bytes(&auth.signature))
+        vk.verify_strict(&transcript, &Signature::from_bytes(&auth.signature))
             .is_ok()
     }
 
@@ -900,7 +929,10 @@ impl TriageCheckIn {
         let lat_e6 = i32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
         let lon_e6 = i32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]);
         let timestamp_s = u32::from_be_bytes([buf[9], buf[10], buf[11], buf[12]]);
-        let battery_pct = buf[13].min(100);
+        if buf[13] > 100 {
+            return Err(WireError::MalformedPayload);
+        }
+        let battery_pct = buf[13];
         let note_len = buf[14] as usize;
         let expected_len = 15 + note_len + if is_signed { TriageAuth::LEN } else { 0 };
         if note_len > Self::MAX_NOTE_BYTES || buf.len() != expected_len {
@@ -938,4 +970,314 @@ impl TriageCheckIn {
             auth,
         })
     }
+}
+
+/// UNIX seconds at or above which a node treats `now_s` as calibrated wall-clock time (`M-04`, `N-9`).
+pub const CALIBRATED_EPOCH_FLOOR_S: u64 = 1_700_000_000;
+/// `±` wall-clock freshness window for signed `SosBroadcast` / triage check-ins (`M-04`).
+pub const SOS_FRESHNESS_WINDOW_S: u64 = 3_600;
+/// Retention window of the SOS / Bulletin payload-digest replay cache (`M-04`).
+pub const SOS_DIGEST_WINDOW_S: u64 = 86_400;
+/// Upper bound on SOS / Bulletin digest-cache entries (router and gateway wormhole ingress) (`M-04`).
+pub const SOS_DIGEST_CACHE_MAX: usize = 2_048;
+
+/// Wall-clock freshness rule for a signed check-in `timestamp_s` (`M-04`).
+///
+/// - Uncalibrated receiver (`now_s < CALIBRATED_EPOCH_FLOOR_S`): accept (no wall clock to compare).
+/// - Calibrated receiver, `timestamp_s == 0` (uncalibrated originator): accept only when
+///   `require_timestamp_when_calibrated` is `false` (local mesh relay); gateway wormhole ingress passes `true`.
+/// - Otherwise `timestamp_s >= CALIBRATED_EPOCH_FLOOR_S` and `|now_s - timestamp_s| <= SOS_FRESHNESS_WINDOW_S`.
+pub fn sos_timestamp_acceptable(
+    timestamp_s: u32,
+    now_s: u64,
+    require_timestamp_when_calibrated: bool,
+) -> bool {
+    if now_s < CALIBRATED_EPOCH_FLOOR_S {
+        return true;
+    }
+    if timestamp_s == 0 {
+        return !require_timestamp_when_calibrated;
+    }
+    let ts = timestamp_s as u64;
+    ts >= CALIBRATED_EPOCH_FLOOR_S && now_s.abs_diff(ts) <= SOS_FRESHNESS_WINDOW_S
+}
+
+/// Payload digest keyed on `(source, frame_type, payload)` so a re-wrapped SOS / Bulletin with a fresh outer
+/// `packet_id` and PoW is still recognized as a replay (`M-04`).
+pub fn sos_dedup_digest(source: DestinationId, frame_type: FrameType, payload: &[u8]) -> [u8; 16] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"cellfall.sos.dedup.v2");
+    h.update(&source.0);
+    h.update(&[frame_type as u8]);
+    h.update(payload);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&h.finalize().as_bytes()[0..16]);
+    out
+}
+
+/// Bounded `24 h` SOS / Bulletin payload-digest replay cache shared by `MeshRouter` and gateway wormhole
+/// ingress (`M-04`). Entries older than `SOS_DIGEST_WINDOW_S` are purged on insert; when full the oldest entry
+/// is evicted.
+#[derive(Debug, Clone)]
+pub struct SosDigestCache {
+    entries: VecDeque<([u8; 16], u64)>,
+    capacity: usize,
+}
+
+impl SosDigestCache {
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.clamp(1, SOS_DIGEST_CACHE_MAX);
+        Self {
+            entries: VecDeque::with_capacity(capacity.min(256)),
+            capacity,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains(
+        &self,
+        source: DestinationId,
+        frame_type: FrameType,
+        payload: &[u8],
+        now_s: u64,
+    ) -> bool {
+        let digest = sos_dedup_digest(source, frame_type, payload);
+        self.entries
+            .iter()
+            .any(|&(d, ts)| d == digest && now_s.saturating_sub(ts) <= SOS_DIGEST_WINDOW_S)
+    }
+
+    /// Records the digest; returns `false` when it was already present inside the window.
+    pub fn insert(
+        &mut self,
+        source: DestinationId,
+        frame_type: FrameType,
+        payload: &[u8],
+        now_s: u64,
+    ) -> bool {
+        self.entries
+            .retain(|&(_, ts)| now_s.saturating_sub(ts) <= SOS_DIGEST_WINDOW_S);
+        let digest = sos_dedup_digest(source, frame_type, payload);
+        if self.entries.iter().any(|&(d, _)| d == digest) {
+            return false;
+        }
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((digest, now_s));
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{
+        NeighborChallengePayload, NeighborResponsePayload, NEIGHBOR_CHALLENGE_POW_BITS,
+    };
+
+    const NOW: u64 = 1_765_000_000;
+
+    #[test]
+    fn hop_limit_and_frame_size_constants_are_pinned() {
+        assert_eq!(DEFAULT_SOS_HOP_LIMIT, 7);
+        assert_eq!(DEFAULT_CLIENT_HOP_LIMIT, 12);
+        assert_eq!(HEADER_LEN, 48);
+        assert_eq!(LORA_MAX_FRAME_LEN, 220);
+        assert_eq!(LORA_MAX_PAYLOAD_LEN, 172);
+    }
+
+    #[test]
+    fn wire_frame_hop_limit_is_capped_at_15() {
+        let src = DestinationId([1; 16]);
+        let dst = DestinationId([2; 16]);
+        let f = WireFrame::new(
+            QoSClass::P2Public,
+            FrameType::UnicastData,
+            40,
+            FrameFlags::NONE,
+            dst.next_hop_hint(),
+            dst,
+            src,
+            3,
+            alloc::vec![0u8; 8],
+        )
+        .expect("frame");
+        assert_eq!(f.header.hop_limit, 15);
+        assert_eq!(f.header.hop_count, 0);
+    }
+
+    #[test]
+    fn neighbor_control_frames_fit_lora_mtu_with_header_bound_pow() {
+        let src = DestinationId([1; 16]);
+        let dst = DestinationId([2; 16]);
+        let mut chal = WireFrame::new(
+            QoSClass::P1Verified,
+            FrameType::NeighborChallenge,
+            1,
+            FrameFlags::NONE,
+            dst.next_hop_hint(),
+            dst,
+            src,
+            7,
+            alloc::vec![0u8; NeighborChallengePayload::LEN],
+        )
+        .expect("challenge frame");
+        assert!(chal.verify_pow(NEIGHBOR_CHALLENGE_POW_BITS).is_none());
+        chal.attach_micro_pow(NEIGHBOR_CHALLENGE_POW_BITS)
+            .expect("8-bit PoW");
+        assert_eq!(chal.wire_len(), 200);
+        assert!(chal.wire_len() <= LORA_MAX_FRAME_LEN);
+        assert!(chal.verify_pow(NEIGHBOR_CHALLENGE_POW_BITS).is_some());
+        assert_eq!(
+            chal.payload_without_pow().len(),
+            NeighborChallengePayload::LEN
+        );
+        // prev_hop_hint is transit-mutable and outside the PoW context.
+        chal.header.prev_hop_hint ^= 0xFFFF_FFFF;
+        assert!(chal.verify_pow(NEIGHBOR_CHALLENGE_POW_BITS).is_some());
+        let enc = chal.encode().expect("encode");
+        assert_eq!(enc.len(), 200);
+        assert_eq!(WireFrame::decode(&enc).expect("decode"), chal);
+
+        let resp = WireFrame::new(
+            QoSClass::P1Verified,
+            FrameType::NeighborResponse,
+            1,
+            FrameFlags::NONE,
+            src.next_hop_hint(),
+            src,
+            dst,
+            9,
+            alloc::vec![0u8; NeighborResponsePayload::LEN],
+        )
+        .expect("response frame");
+        assert_eq!(resp.wire_len(), 212);
+        assert!(resp.wire_len() <= LORA_MAX_FRAME_LEN);
+    }
+
+    #[test]
+    fn sos_timestamp_acceptable_table() {
+        // Uncalibrated receiver: no wall clock to compare against.
+        assert!(sos_timestamp_acceptable(0, 1_000, true));
+        assert!(sos_timestamp_acceptable(
+            12_345,
+            CALIBRATED_EPOCH_FLOOR_S - 1,
+            true
+        ));
+        // Calibrated receiver, uncalibrated originator (ts == 0): local relay only.
+        assert!(sos_timestamp_acceptable(0, NOW, false));
+        assert!(!sos_timestamp_acceptable(0, NOW, true));
+        // Non-zero pre-floor stamp rejected even when numerically close to now.
+        let near_floor = CALIBRATED_EPOCH_FLOOR_S + 10;
+        assert!(!sos_timestamp_acceptable(
+            (CALIBRATED_EPOCH_FLOOR_S - 1) as u32,
+            near_floor,
+            false
+        ));
+        assert!(sos_timestamp_acceptable(
+            CALIBRATED_EPOCH_FLOOR_S as u32,
+            near_floor,
+            true
+        ));
+        // +/- SOS_FRESHNESS_WINDOW_S boundaries.
+        assert!(sos_timestamp_acceptable(NOW as u32, NOW, true));
+        assert!(sos_timestamp_acceptable(
+            (NOW - SOS_FRESHNESS_WINDOW_S) as u32,
+            NOW,
+            true
+        ));
+        assert!(!sos_timestamp_acceptable(
+            (NOW - SOS_FRESHNESS_WINDOW_S - 1) as u32,
+            NOW,
+            false
+        ));
+        assert!(sos_timestamp_acceptable(
+            (NOW + SOS_FRESHNESS_WINDOW_S) as u32,
+            NOW,
+            true
+        ));
+        assert!(!sos_timestamp_acceptable(
+            (NOW + SOS_FRESHNESS_WINDOW_S + 1) as u32,
+            NOW,
+            false
+        ));
+    }
+
+    #[test]
+    fn sos_digest_cache_dedups_within_window_and_expires_after() {
+        let src = DestinationId([0x42; 16]);
+        let mut c = SosDigestCache::new(256);
+        assert!(c.is_empty());
+        assert!(c.insert(src, FrameType::SosBroadcast, b"sos-a", NOW));
+        assert!(!c.insert(src, FrameType::SosBroadcast, b"sos-a", NOW + 10));
+        assert_eq!(c.len(), 1);
+        assert!(c.contains(
+            src,
+            FrameType::SosBroadcast,
+            b"sos-a",
+            NOW + SOS_DIGEST_WINDOW_S
+        ));
+        // Source, frame type and payload all key the digest.
+        assert!(!c.contains(src, FrameType::Bulletin, b"sos-a", NOW));
+        assert!(!c.contains(
+            DestinationId([0x43; 16]),
+            FrameType::SosBroadcast,
+            b"sos-a",
+            NOW
+        ));
+        assert!(!c.contains(src, FrameType::SosBroadcast, b"sos-b", NOW));
+        // Outside the 24 h window the digest is forgotten and purged on the next insert.
+        let later = NOW + SOS_DIGEST_WINDOW_S + 1;
+        assert!(!c.contains(src, FrameType::SosBroadcast, b"sos-a", later));
+        assert!(c.insert(src, FrameType::SosBroadcast, b"sos-a", later));
+        assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn sos_digest_cache_capacity_is_clamped_and_evicts_oldest() {
+        assert_eq!(SosDigestCache::new(0).capacity(), 1);
+        assert_eq!(SosDigestCache::new(300).capacity(), 300);
+        assert_eq!(SosDigestCache::new(10_000).capacity(), SOS_DIGEST_CACHE_MAX);
+        assert_eq!(SOS_DIGEST_CACHE_MAX, 2_048);
+
+        let src = DestinationId([0x42; 16]);
+        let mut c = SosDigestCache::new(3);
+        for i in 0u8..3 {
+            assert!(c.insert(src, FrameType::SosBroadcast, &[i], NOW + u64::from(i)));
+        }
+        assert_eq!(c.len(), 3);
+        assert!(c.insert(src, FrameType::SosBroadcast, &[3], NOW + 3));
+        assert_eq!(c.len(), 3);
+        assert!(!c.contains(src, FrameType::SosBroadcast, &[0], NOW + 3));
+        assert!(c.contains(src, FrameType::SosBroadcast, &[1], NOW + 3));
+        assert!(c.contains(src, FrameType::SosBroadcast, &[3], NOW + 3));
+    }
+    #[test]
+    fn coarsen_coord_e6_keeps_unknown_sentinel_and_never_overflows() {
+        assert_eq!(UNKNOWN_COORD_E6, i32::MIN);
+        assert_eq!(coarsen_coord_e6(UNKNOWN_COORD_E6), UNKNOWN_COORD_E6);
+        assert_eq!(coarsen_coord_e6(45_523_064), 45_520_000);
+        assert_eq!(coarsen_coord_e6(-122_676_483), -122_680_000);
+        assert_eq!(coarsen_coord_e6(5_000), 10_000);
+        assert_eq!(coarsen_coord_e6(-5_000), -10_000);
+        assert_eq!(coarsen_coord_e6(4_999), 0);
+        assert_eq!(coarsen_coord_e6(0), 0);
+        // Extremes next to the sentinel must not overflow and must not collide with it.
+        assert_eq!(coarsen_coord_e6(i32::MIN + 1), -2_147_480_000);
+        assert_eq!(coarsen_coord_e6(i32::MAX), 2_147_480_000);
+        assert_ne!(coarsen_coord_e6(i32::MIN + 1), UNKNOWN_COORD_E6);
+    }
+
 }

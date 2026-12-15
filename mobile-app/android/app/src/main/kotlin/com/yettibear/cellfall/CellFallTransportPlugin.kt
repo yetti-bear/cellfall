@@ -57,11 +57,13 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.security.KeyStore
 import java.security.ProviderException
 import java.util.ArrayDeque
+import java.util.LinkedHashMap
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -107,9 +109,16 @@ class CellFallTransportPlugin private constructor(
         private const val GATT_SERVICE_VERIFY_TIMEOUT_MS = 10_000L
         // L-23: 5-second GATT write/notification watchdog prevents overlapping writes on slow supervision intervals.
         private const val GATT_WRITE_CALLBACK_WATCHDOG_MS = 5_000L
+        // C-5: Count a BLE link as verified only while a fresh cryptographically verified frame arrived within 300s.
+        private const val BLE_PEER_VERIFIED_FRESHNESS_MS = 300_000L
 
         private const val WIFI_P2P_DISCOVERY_PORT = 19151
         private const val WIFI_P2P_HELLO_TOKEN = "CELLFALL_P2P_HELLO_V2"
+        // NEW-MOB-2: Per-source and global sliding-window caps on UDP 19151 Wi-Fi Direct hello probes.
+        private const val WIFI_P2P_HELLO_WINDOW_MS = 10_000L
+        private const val WIFI_P2P_HELLO_MAX_PER_IP_PER_WINDOW = 1
+        private const val WIFI_P2P_HELLO_MAX_GLOBAL_PER_WINDOW = 4
+        private const val WIFI_P2P_HELLO_MAX_TRACKED_IPS = 64
 
         // Bounded BLE chunking & reassembly limits (`F-05`, `P2-23`, `P2-24`)
         // At default 23-byte ATT MTU (`16 B` payload/chunk), a `1400 B` max frame needs `ceil(1400/16) = 88 <= 96` chunks.
@@ -157,6 +166,8 @@ class CellFallTransportPlugin private constructor(
     private val clientGatts = ConcurrentHashMap<String, BluetoothGatt>()
     private val gattConnectedPeers = ConcurrentHashMap.newKeySet<String>()
     private val gattServiceVerifiedPeers = ConcurrentHashMap.newKeySet<String>()
+    // C-5: BLE peer MAC -> SystemClock.elapsedRealtime() when Dart confirmed a fresh verified Wire v2 frame.
+    private val verifiedBleFramePeers = ConcurrentHashMap<String, Long>()
     private val peerMtus = ConcurrentHashMap<String, Int>()
     private val gattWriteQueues = ConcurrentHashMap<String, ArrayDeque<ByteArray>>()
     private val gattWriteBusy = ConcurrentHashMap<String, AtomicBoolean>()
@@ -195,6 +206,13 @@ class CellFallTransportPlugin private constructor(
     private var wifiP2pReceiverRegistered = false
     @Volatile
     private var wifiP2pDiscoverySocket: DatagramSocket? = null
+    @Volatile
+    private var wifiP2pIsGroupOwner: Boolean = false
+    @Volatile
+    private var activeWifiP2pGroupOwnerIp: String? = null
+    private val wifiP2pHelloRateLock = Any()
+    private val wifiP2pHelloGlobalTimesMs = ArrayDeque<Long>()
+    private val wifiP2pHelloPerIpTimesMs = LinkedHashMap<String, ArrayDeque<Long>>()
 
     private val connectivityManager =
         appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -505,6 +523,7 @@ class CellFallTransportPlugin private constructor(
                         "bluetoothEnabled" to (bluetoothAdapter?.isEnabled == true),
                         "bleRunning" to bleRunning,
                         "blePeersConnected" to (gattServiceVerifiedPeers.size + subscribedCentrals.size),
+                        "bleVerifiedPeersConnected" to countFreshVerifiedBlePeers(),
                         "wifiDirectRunning" to wifiDirectRunning,
                     ),
                 )
@@ -544,13 +563,25 @@ class CellFallTransportPlugin private constructor(
                 stopBleMeshInternal(syncService = true)
                 result.success(true)
             }
+            "markBlePeerVerified" -> {
+                val addr = call.argument<String>("peerAddress") ?: ""
+                if (addr.isNotBlank() &&
+                    (gattServiceVerifiedPeers.contains(addr) || subscribedCentrals.containsKey(addr))
+                ) {
+                    verifiedBleFramePeers[addr] = SystemClock.elapsedRealtime()
+                    result.success(true)
+                } else {
+                    result.success(false)
+                }
+            }
             "txBleFrame" -> {
                 val wireHex = call.argument<String>("wireHex") ?: ""
+                val requireVerifiedPeers = call.argument<Boolean>("requireVerifiedPeers") ?: false
                 val raw = hexToBytes(wireHex)
                 if (raw == null || raw.isEmpty() || raw.size > MAX_WIRE_FRAME_BYTES) {
                     result.success(0)
                 } else {
-                    val sentCount = broadcastBleBytes(raw)
+                    val sentCount = broadcastBleBytes(raw, requireVerifiedPeers)
                     result.success(sentCount)
                 }
             }
@@ -694,6 +725,7 @@ class CellFallTransportPlugin private constructor(
         clientGatts.clear()
         gattConnectedPeers.clear()
         gattServiceVerifiedPeers.clear()
+        verifiedBleFramePeers.clear()
         peerMtus.clear()
         gattWriteQueues.clear()
         gattWriteBusy.clear()
@@ -738,6 +770,7 @@ class CellFallTransportPlugin private constructor(
     private fun cleanupClientPeer(addr: String, gattToClose: BluetoothGatt?) {
         gattConnectedPeers.remove(addr)
         gattServiceVerifiedPeers.remove(addr)
+        verifiedBleFramePeers.remove(addr)
         if (gattToClose != null) {
             clientGatts.remove(addr, gattToClose)
         } else {
@@ -935,6 +968,7 @@ class CellFallTransportPlugin private constructor(
                 val addr = device.address
                 subscribedCentrals.remove(addr)
                 announcedSubscribedCentrals.remove(addr)
+                verifiedBleFramePeers.remove(addr)
                 centralNotifyQueues.remove(addr)
                 centralNotifyBusy.remove(addr)
                 centralNotifyInFlightSeq.remove(addr)
@@ -986,6 +1020,7 @@ class CellFallTransportPlugin private constructor(
                 val disable = value != null && value.size >= 2 && value[0].toInt() == 0 && value[1].toInt() == 0
                 if (disable) {
                     subscribedCentrals.remove(device.address)
+                    verifiedBleFramePeers.remove(device.address)
                     centralNotifyQueues.remove(device.address)
                     centralNotifyBusy.remove(device.address)
                     emitEvent(
@@ -1231,8 +1266,29 @@ class CellFallTransportPlugin private constructor(
         )
     }
 
-    private fun broadcastBleBytes(wireBytes: ByteArray): Int {
-        var targets = 0
+    private fun isBlePeerFreshVerified(addr: String, nowElapsedMs: Long): Boolean {
+        val verifiedAt = verifiedBleFramePeers[addr] ?: return false
+        return (nowElapsedMs - verifiedAt) in 0L..BLE_PEER_VERIFIED_FRESHNESS_MS
+    }
+
+    private fun countFreshVerifiedBlePeers(): Int {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        var count = 0
+        for (addr in gattServiceVerifiedPeers) {
+            if (isBlePeerFreshVerified(addr, nowElapsed)) count += 1
+        }
+        for (addr in subscribedCentrals.keys) {
+            if (!gattServiceVerifiedPeers.contains(addr) && isBlePeerFreshVerified(addr, nowElapsed)) {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    private fun broadcastBleBytes(wireBytes: ByteArray, requireVerifiedPeers: Boolean): Int {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        var totalTargets = 0
+        var verifiedTargets = 0
 
         // 1. Write to verified BLE GATT servers (we are Central) with whole-frame queue admission (`P2-23`, `P2-35`)
         for ((addr, gatt) in clientGatts) {
@@ -1259,7 +1315,10 @@ class CellFallTransportPlugin private constructor(
             if (busy.compareAndSet(false, true)) {
                 drainNextClientChunk(addr, gatt, writeChar)
             }
-            targets += 1
+            totalTargets += 1
+            if (isBlePeerFreshVerified(addr, nowElapsed)) {
+                verifiedTargets += 1
+            }
         }
 
         // 2. Notify subscribed BLE Centrals (we are Peripheral) paced sequentially via `onNotificationSent` (`P2-23`)
@@ -1286,10 +1345,13 @@ class CellFallTransportPlugin private constructor(
                 if (busy.compareAndSet(false, true)) {
                     drainNextCentralNotification(addr)
                 }
-                targets += 1
+                totalTargets += 1
+                if (isBlePeerFreshVerified(addr, nowElapsed)) {
+                    verifiedTargets += 1
+                }
             }
         }
-        return targets
+        return if (requireVerifiedPeers) verifiedTargets else totalTargets
     }
 
     private fun releaseClientBusyAndRescheduleIfNonEmpty(
@@ -1497,11 +1559,13 @@ class CellFallTransportPlugin private constructor(
                     mgr.requestConnectionInfo(ch) { info: WifiP2pInfo? ->
                         if (info != null && info.groupFormed) {
                             val goIp = info.groupOwnerAddress?.hostAddress ?: "192.168.49.1"
-                            // L-24 / P2-35: Complete bidirectional Wi-Fi Direct peer discovery!
-                            // Android gives both peers `groupOwnerIp`, so the GO starts a bounded UDP discovery
-                            // listener on port 19151 while the client sends a hello beacon to `goIp:19151`.
+                            activeWifiP2pGroupOwnerIp = goIp
+                            wifiP2pIsGroupOwner = info.isGroupOwner
+                            // L-24 / P2-35 / NEW-MOB-2: Complete bidirectional Wi-Fi Direct peer discovery!
+                            // Android gives both peers `groupOwnerIp`, so the GO starts a subnet-gated & rate-limited
+                            // UDP discovery listener on port 19151 while the client sends a hello beacon to `goIp:19151`.
                             if (info.isGroupOwner) {
-                                startWifiP2pGroupOwnerDiscoveryServer()
+                                startWifiP2pGroupOwnerDiscoveryServer(goIp)
                             } else {
                                 sendWifiP2pClientHelloToGo(goIp)
                             }
@@ -1522,15 +1586,79 @@ class CellFallTransportPlugin private constructor(
         }
     }
 
-    private fun startWifiP2pGroupOwnerDiscoveryServer() {
+    private fun isPeerInActiveWifiP2pGroupSubnet(peerAddr: InetAddress?): Boolean {
+        if (!wifiP2pIsGroupOwner) return false
+        val goIpStr = activeWifiP2pGroupOwnerIp ?: return false
+        val peerV4 = peerAddr as? Inet4Address ?: return false
+        if (peerV4.isLoopbackAddress || peerV4.isAnyLocalAddress || peerV4.isMulticastAddress) {
+            return false
+        }
+        val goV4 = try {
+            InetAddress.getByName(goIpStr) as? Inet4Address
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        val goBytes = goV4.address
+        val peerBytes = peerV4.address
+        return goBytes.size == 4 &&
+            peerBytes.size == 4 &&
+            goBytes[0] == peerBytes[0] &&
+            goBytes[1] == peerBytes[1] &&
+            goBytes[2] == peerBytes[2] &&
+            goBytes[3] != peerBytes[3]
+    }
+
+    private fun allowWifiP2pHelloProbe(peerIp: String): Boolean {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        synchronized(wifiP2pHelloRateLock) {
+            while (wifiP2pHelloGlobalTimesMs.isNotEmpty() &&
+                nowElapsed - wifiP2pHelloGlobalTimesMs.peekFirst()!! >= WIFI_P2P_HELLO_WINDOW_MS
+            ) {
+                wifiP2pHelloGlobalTimesMs.pollFirst()
+            }
+            if (wifiP2pHelloGlobalTimesMs.size >= WIFI_P2P_HELLO_MAX_GLOBAL_PER_WINDOW) {
+                return false
+            }
+            val perIpQueue = wifiP2pHelloPerIpTimesMs.getOrPut(peerIp) { ArrayDeque() }
+            while (perIpQueue.isNotEmpty() &&
+                nowElapsed - perIpQueue.peekFirst()!! >= WIFI_P2P_HELLO_WINDOW_MS
+            ) {
+                perIpQueue.pollFirst()
+            }
+            if (perIpQueue.size >= WIFI_P2P_HELLO_MAX_PER_IP_PER_WINDOW) {
+                return false
+            }
+            perIpQueue.addLast(nowElapsed)
+            wifiP2pHelloGlobalTimesMs.addLast(nowElapsed)
+            while (wifiP2pHelloPerIpTimesMs.size > WIFI_P2P_HELLO_MAX_TRACKED_IPS) {
+                val eldestKey = wifiP2pHelloPerIpTimesMs.keys.firstOrNull() ?: break
+                wifiP2pHelloPerIpTimesMs.remove(eldestKey)
+            }
+            return true
+        }
+    }
+
+    private fun startWifiP2pGroupOwnerDiscoveryServer(goIp: String) {
         if (wifiP2pDiscoverySocket != null) return
         val sock = try {
             DatagramSocket(null).apply {
                 reuseAddress = true
-                bind(InetSocketAddress(WIFI_P2P_DISCOVERY_PORT))
+                val bindAddr = try {
+                    InetSocketAddress(InetAddress.getByName(goIp), WIFI_P2P_DISCOVERY_PORT)
+                } catch (_: Exception) {
+                    InetSocketAddress(WIFI_P2P_DISCOVERY_PORT)
+                }
+                bind(bindAddr)
             }
         } catch (_: Exception) {
-            return
+            try {
+                DatagramSocket(null).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(WIFI_P2P_DISCOVERY_PORT))
+                }
+            } catch (_: Exception) {
+                return
+            }
         }
         wifiP2pDiscoverySocket = sock
         Thread(
@@ -1541,16 +1669,14 @@ class CellFallTransportPlugin private constructor(
                     try {
                         val pkt = DatagramPacket(buf, buf.size)
                         sock.receive(pkt)
-                        if (pkt.length >= expected.size) {
-                            var match = true
+                        // NEW-MOB-2: Exact token length, active P2P group /24 subnet check, and per-IP + global rate limit!
+                        if (pkt.length == expected.size && isPeerInActiveWifiP2pGroupSubnet(pkt.address)) {
+                            var diff = 0
                             for (i in expected.indices) {
-                                if (buf[i] != expected[i]) {
-                                    match = false
-                                    break
-                                }
+                                diff = diff or (buf[i].toInt() xor expected[i].toInt())
                             }
                             val peerIp = pkt.address?.hostAddress
-                            if (match && !peerIp.isNullOrBlank()) {
+                            if (diff == 0 && !peerIp.isNullOrBlank() && allowWifiP2pHelloProbe(peerIp)) {
                                 emitEvent(
                                     mapOf(
                                         "type" to "wifi_p2p_peer_ip",
@@ -1572,7 +1698,12 @@ class CellFallTransportPlugin private constructor(
     }
 
     private fun sendWifiP2pClientHelloToGo(goIp: String) {
-        stopWifiP2pDiscoverySocket()
+        val sock = wifiP2pDiscoverySocket
+        wifiP2pDiscoverySocket = null
+        try {
+            sock?.close()
+        } catch (_: Exception) {
+        }
         Thread(
             {
                 val payload = WIFI_P2P_HELLO_TOKEN.toByteArray(Charsets.UTF_8)
@@ -1605,6 +1736,12 @@ class CellFallTransportPlugin private constructor(
     }
 
     private fun stopWifiP2pDiscoverySocket() {
+        wifiP2pIsGroupOwner = false
+        activeWifiP2pGroupOwnerIp = null
+        synchronized(wifiP2pHelloRateLock) {
+            wifiP2pHelloGlobalTimesMs.clear()
+            wifiP2pHelloPerIpTimesMs.clear()
+        }
         val sock = wifiP2pDiscoverySocket
         wifiP2pDiscoverySocket = null
         try {

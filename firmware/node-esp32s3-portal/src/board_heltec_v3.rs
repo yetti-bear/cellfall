@@ -91,6 +91,216 @@ pub const fn crc32c(bytes: &[u8]) -> u32 {
     !crc
 }
 
+/// Write-once TRNG identity-salt sector (`0x003FE000`, `cf_identity` in `partitions.csv`) paired with
+/// separate alternating A/B `CRC-32C`-authenticated boot-epoch sectors (`0x003FC000` `cf_epoch_a` and
+/// `0x003FD000` `cf_epoch_b`) so per-boot epoch updates NEVER erase or rewrite the device identity salt,
+/// every flash operation checks its return code + read-back, and brownout mid-erase cannot roll back the
+/// epoch or rotate the node's cryptographic identity (`NEW-FW-1`, `NEW-FW-4`, `C-6`).
+pub mod heltec_flash_identity {
+    pub const SECTOR_BYTES: u32 = 4096;
+    pub const WORDS_PER_SECTOR: usize = 1024;
+    pub const BLANK_WORD: u32 = 0xFFFF_FFFF;
+
+    pub const EPOCH_A_SECTOR: u32 = 0x003F_C000 / SECTOR_BYTES; // Sector 1020 (cf_epoch_a)
+    pub const EPOCH_A_ADDR: u32 = EPOCH_A_SECTOR * SECTOR_BYTES;
+    pub const EPOCH_B_SECTOR: u32 = 0x003F_D000 / SECTOR_BYTES; // Sector 1021 (cf_epoch_b)
+    pub const EPOCH_B_ADDR: u32 = EPOCH_B_SECTOR * SECTOR_BYTES;
+    pub const ID_SALT_SECTOR: u32 = 0x003F_E000 / SECTOR_BYTES; // Sector 1022 (cf_identity)
+    pub const ID_SALT_ADDR: u32 = ID_SALT_SECTOR * SECTOR_BYTES;
+
+    /// Write-once v2 salt record (`10` words: `[SALT_V2_MAGIC | salt(8w = 32B) | crc32c(salt)]`).
+    pub const SALT_V2_MAGIC: u32 = 0xCF53_3303;
+    pub const SALT_V2_WORDS: usize = 10;
+    /// Legacy Pass-4/Pass-5 combined 11-word record (`[0xCF53_3302 | epoch | salt(8w) | crc32c]`), migrated once.
+    pub const LEGACY_COMBINED_MAGIC: u32 = 0xCF53_3302;
+    pub const LEGACY_COMBINED_WORDS: usize = 11;
+
+    pub const MAX_EPOCH: u32 = 0x00FF_FFFE;
+    const EPOCH_TAG_MASK: u32 = 0xFF00_0000;
+    const EPOCH_VAL_MASK: u32 = 0x00FF_FFFF;
+    const EPOCH_REC_TAG: u32 = 0xCE00_0000;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SaltResolution {
+        /// Valid write-once `SALT_V2_MAGIC` record already on `ID_SALT_SECTOR`: write nothing to `ID_SALT_SECTOR`!
+        UseStoredV2([u8; 32]),
+        /// Valid legacy 11-word combined record found on `ID_SALT_SECTOR`: migrate once to write-once v2 format
+        /// ONLY AFTER seeding the A/B epoch sectors with `legacy_epoch + 1` so neither salt nor epoch can be lost.
+        MigrateLegacy {
+            salt: [u8; 32],
+            legacy_epoch: u32,
+        },
+        /// Blank or corrupt `ID_SALT_SECTOR`: provision fresh TRNG salt once (`erase_first` if non-blank).
+        ProvisionFresh { erase_first: bool },
+    }
+
+    pub fn encode_salt_v2_record(salt: &[u8; 32]) -> [u32; SALT_V2_WORDS] {
+        let mut rec = [0u32; SALT_V2_WORDS];
+        rec[0] = SALT_V2_MAGIC;
+        for (i, chunk) in salt.chunks_exact(4).enumerate() {
+            rec[1 + i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        rec[9] = super::crc32c(salt);
+        rec
+    }
+
+    pub fn inspect_id_sector_header(words11: &[u32; LEGACY_COMBINED_WORDS]) -> SaltResolution {
+        use zeroize::Zeroize;
+        if words11[0] == SALT_V2_MAGIC {
+            let mut salt = [0u8; 32];
+            for i in 0..8 {
+                salt[i * 4..i * 4 + 4].copy_from_slice(&words11[1 + i].to_le_bytes());
+            }
+            if super::crc32c(&salt) == words11[9] {
+                return SaltResolution::UseStoredV2(salt);
+            }
+            salt.zeroize();
+        }
+        if words11[0] == LEGACY_COMBINED_MAGIC {
+            let ep = words11[1];
+            let mut salt = [0u8; 32];
+            for i in 0..8 {
+                salt[i * 4..i * 4 + 4].copy_from_slice(&words11[2 + i].to_le_bytes());
+            }
+            let mut crc_in = [0u8; 40];
+            crc_in[0..4].copy_from_slice(&words11[0].to_le_bytes());
+            crc_in[4..8].copy_from_slice(&ep.to_le_bytes());
+            crc_in[8..40].copy_from_slice(&salt);
+            let ok = super::crc32c(&crc_in) == words11[10];
+            crc_in.zeroize();
+            if ok {
+                return SaltResolution::MigrateLegacy {
+                    salt,
+                    legacy_epoch: ep.min(MAX_EPOCH),
+                };
+            }
+            salt.zeroize();
+        }
+        let all_blank = words11[..SALT_V2_WORDS].iter().all(|&w| w == BLANK_WORD);
+        SaltResolution::ProvisionFresh {
+            erase_first: !all_blank,
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum HeltecEpochSector {
+        SectorA,
+        SectorB,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct HeltecEpochPlan {
+        pub target: HeltecEpochSector,
+        pub erase_target_first: bool,
+        pub word_offset: usize,
+        pub next_epoch: u32,
+        pub record_words: [u32; 2],
+    }
+
+    pub const fn encode_epoch_record(epoch: u32) -> [u32; 2] {
+        let clamped = if epoch == 0 {
+            1
+        } else if epoch > MAX_EPOCH {
+            MAX_EPOCH
+        } else {
+            epoch
+        };
+        let w0 = EPOCH_REC_TAG | (clamped & EPOCH_VAL_MASK);
+        let w1 = super::crc32c(&w0.to_le_bytes());
+        [w0, w1]
+    }
+
+    pub const fn decode_epoch_record(w0: u32, w1: u32) -> Option<u32> {
+        if (w0 & EPOCH_TAG_MASK) != EPOCH_REC_TAG {
+            return None;
+        }
+        let ep = w0 & EPOCH_VAL_MASK;
+        if ep == 0 || ep > MAX_EPOCH {
+            return None;
+        }
+        if super::crc32c(&w0.to_le_bytes()) != w1 {
+            return None;
+        }
+        Some(ep)
+    }
+
+    pub fn scan_epoch_sector(words: &[u32; WORDS_PER_SECTOR]) -> (u32, Option<usize>, bool) {
+        let mut max_ep = 0u32;
+        let mut next_free_after_dirty = 0usize;
+        let mut all_blank = true;
+        let mut off = 0usize;
+        while off + 1 < WORDS_PER_SECTOR {
+            let w0 = words[off];
+            let w1 = words[off + 1];
+            if w0 != BLANK_WORD || w1 != BLANK_WORD {
+                all_blank = false;
+                next_free_after_dirty = off + 2;
+                if let Some(ep) = decode_epoch_record(w0, w1) {
+                    if ep > max_ep {
+                        max_ep = ep;
+                    }
+                }
+            }
+            off += 2;
+        }
+        let append_off = if next_free_after_dirty + 1 < WORDS_PER_SECTOR {
+            Some(next_free_after_dirty)
+        } else {
+            None
+        };
+        (max_ep, append_off, all_blank)
+    }
+
+    /// Plans an A/B ping-pong epoch advance (`NEW-FW-1`): NEVER erases the sector holding `last_epoch`.
+    pub fn plan_epoch_advance(
+        sector_a: &[u32; WORDS_PER_SECTOR],
+        sector_b: &[u32; WORDS_PER_SECTOR],
+        legacy_floor_epoch: u32,
+    ) -> HeltecEpochPlan {
+        let (max_a, append_a, blank_a) = scan_epoch_sector(sector_a);
+        let (max_b, append_b, blank_b) = scan_epoch_sector(sector_b);
+        let last_epoch = max_a.max(max_b).max(legacy_floor_epoch.min(MAX_EPOCH));
+        let next_epoch = last_epoch.saturating_add(1).clamp(1, MAX_EPOCH);
+        let record_words = encode_epoch_record(next_epoch);
+
+        if max_a >= max_b {
+            if let Some(off) = append_a {
+                HeltecEpochPlan {
+                    target: HeltecEpochSector::SectorA,
+                    erase_target_first: false,
+                    word_offset: off,
+                    next_epoch,
+                    record_words,
+                }
+            } else {
+                HeltecEpochPlan {
+                    target: HeltecEpochSector::SectorB,
+                    erase_target_first: !blank_b,
+                    word_offset: 0,
+                    next_epoch,
+                    record_words,
+                }
+            }
+        } else if let Some(off) = append_b {
+            HeltecEpochPlan {
+                target: HeltecEpochSector::SectorB,
+                erase_target_first: false,
+                word_offset: off,
+                next_epoch,
+                record_words,
+            }
+        } else {
+            HeltecEpochPlan {
+                target: HeltecEpochSector::SectorA,
+                erase_target_first: !blank_a,
+                word_offset: 0,
+                next_epoch,
+                record_words,
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ButtonHoldTracker {
     pressed_since_ms: Option<u64>,
@@ -297,12 +507,18 @@ impl<'a> PortalAssetBundle<'a> {
     }
 }
 
+/// Gzipped captive-portal bundle embedded from the out-of-tree dist dir (`Lx-5`): `build.rs` resolves
+/// `PORTAL_DIST_DIR` / `$CARGO_TARGET_DIR/portal-dist` (as written by `web-portal/build_portal.sh`) and exports it
+/// as `CELLFALL_PORTAL_DIST_DIR`.
 #[cfg(feature = "embed-portal-dist")]
 pub const EMBEDDED_PORTAL_DIST: PortalAssetBundle<'static> = PortalAssetBundle {
-    index_html_gz: include_bytes!("../../../web-portal/dist/index.html.gz"),
-    styles_css_gz: include_bytes!("../../../web-portal/dist/styles.css.gz"),
-    app_js_gz: include_bytes!("../../../web-portal/dist/app.js.gz"),
-    mesh_wasm_gz: include_bytes!("../../../web-portal/dist/mesh_wasm.wasm.gz"),
+    index_html_gz: include_bytes!(concat!(env!("CELLFALL_PORTAL_DIST_DIR"), "/index.html.gz")),
+    styles_css_gz: include_bytes!(concat!(env!("CELLFALL_PORTAL_DIST_DIR"), "/styles.css.gz")),
+    app_js_gz: include_bytes!(concat!(env!("CELLFALL_PORTAL_DIST_DIR"), "/app.js.gz")),
+    mesh_wasm_gz: include_bytes!(concat!(
+        env!("CELLFALL_PORTAL_DIST_DIR"),
+        "/mesh_wasm.wasm.gz"
+    )),
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,8 +580,9 @@ pub fn route_captive_http_request<'a>(
     }
 }
 
-/// Strict Captive-Portal `Content-Security-Policy` header shared with `mesh-gateway` (`L-01`, `P2-12`).
-pub const CAPTIVE_PORTAL_CSP_VALUE: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'";
+// Strict Captive-Portal `Content-Security-Policy` value (`L-01`, `P2-12`): an alias of the single
+// `mesh_core::CAPTIVE_PORTAL_CSP_VALUE` that `mesh-gateway` also serves, so the two can never drift apart.
+pub use mesh_core::CAPTIVE_PORTAL_CSP_VALUE;
 
 /// Serializes a `CaptiveHttpResponse` into a complete HTTP/1.1 wire response carrying mandatory
 /// `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store` headers (`L-01`, `P2-12`).
@@ -395,6 +612,14 @@ pub fn format_captive_http_response(resp: CaptiveHttpResponse<'_>) -> Vec<u8> {
     }
 }
 
+/// Single captive-portal HTTP entry point (`L-01`): routes `raw_request` with `route_captive_http_request` and
+/// serializes the result with `format_captive_http_response`, so every reply (`200` gzipped asset, `302` probe
+/// redirect, `404`) carries the shared `Content-Security-Policy` and `X-Content-Type-Options: nosniff` headers.
+/// A Heltec HTTP server loop answers each request with these bytes and never formats responses itself.
+pub fn serve_captive_http_request(raw_request: &[u8], assets: &PortalAssetBundle<'_>) -> Vec<u8> {
+    format_captive_http_response(route_captive_http_request(raw_request, assets))
+}
+
 /// RFC 1035 & EDNS0-compliant captive DNS responder (`D-10`):
 /// - Parses the first `QNAME` label-by-label (`<= 255` bytes, rejecting malformed/pointer labels) + `QTYPE` + `QCLASS`,
 ///   stripping any trailing `EDNS0` `OPT` Additional RRs so the Answer RR is NEVER appended after Additional!
@@ -422,6 +647,10 @@ pub fn encode_captive_dns_wildcard_reply(query: &[u8], out_buf: &mut [u8; 512]) 
         }
         let label_len = query[pos] as usize;
         if label_len == 0 {
+            name_len += 1;
+            if name_len > 255 {
+                return None;
+            }
             pos += 1;
             break;
         }
@@ -430,7 +659,7 @@ pub fn encode_captive_dns_wildcard_reply(query: &[u8], out_buf: &mut [u8; 512]) 
             return None;
         }
         name_len += 1 + label_len;
-        if name_len > 255 {
+        if name_len >= 255 {
             return None;
         }
         pos += 1 + label_len;
@@ -505,6 +734,7 @@ pub struct HeltecV3BoardNode<SPI, NRST, BUSY, DIO1, I2C, OLEDRST, VEXT, DELAY> {
     next_announce_due_ms: u64,
     prng_state: u64,
     last_batt_pct: u8,
+    consecutive_radio_faults: u8,
 }
 
 impl<SPI, NRST, BUSY, DIO1, I2C, OLEDRST, VEXT, DELAY, SpiE, PinE, I2cE>
@@ -520,9 +750,45 @@ where
     DELAY: DelayNs,
 {
     pub const MAX_TX_QUEUE: usize = 32;
+    /// Maximum consecutive SX1262 `DeviceFault` / SPI / timeout errors before starving `TIMG0` WDT (`NEW-FW-10`).
+    pub const MAX_CONSECUTIVE_RADIO_FAULTS: u8 = 5;
 
     pub fn new_with_delay(
         mut efuse_seed: [u8; 32],
+        owner_label: &str,
+        region: RfRegion,
+        spi: SPI,
+        nrst: NRST,
+        busy: BUSY,
+        dio1: DIO1,
+        delay: DELAY,
+        i2c: I2C,
+        oled_rst: OLEDRST,
+        vext_active_low: VEXT,
+    ) -> Self {
+        use zeroize::Zeroize;
+        let out = Self::new_with_seed_ref(
+            &efuse_seed,
+            owner_label,
+            region,
+            spi,
+            nrst,
+            busy,
+            dio1,
+            delay,
+            i2c,
+            oled_rst,
+            vext_active_low,
+        );
+        efuse_seed.zeroize();
+        out
+    }
+
+    /// Constructs `HeltecV3BoardNode` from a borrowed `&[u8; 32]` seed reference so no by-value stack copy
+    /// of the identity seed is created (`L-09`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_seed_ref(
+        efuse_seed: &[u8; 32],
         owner_label: &str,
         region: RfRegion,
         spi: SPI,
@@ -541,9 +807,8 @@ where
         };
         let radio =
             Sx1262Radio::new_with_delay(spi, nrst, busy, dio1, delay, region, modulation);
-        let mut prng_key = blake3::derive_key("cellfall.esp32s3.prng.v2", &efuse_seed);
-        let controller = Esp32PortalController::new(efuse_seed, owner_label, region);
-        efuse_seed.zeroize();
+        let mut prng_key = blake3::derive_key("cellfall.esp32s3.prng.v2", efuse_seed);
+        let controller = Esp32PortalController::new_with_seed_ref(efuse_seed, owner_label, region);
         let oled = Ssd1306Oled::new(i2c, oled_rst, vext_active_low);
         let mut seed_u64 = u64::from_le_bytes([
             prng_key[0],
@@ -570,6 +835,34 @@ where
             next_announce_due_ms: boot_jitter_ms,
             prng_state: seed_u64,
             last_batt_pct: 101, // 101 = USB / N/A until real LiPo ADC sample verifies (`M-plus`)
+            consecutive_radio_faults: 0,
+        }
+    }
+
+    /// `true` while the SX1262 transceiver has fewer than `MAX_CONSECUTIVE_RADIO_FAULTS` consecutive
+    /// `OpError` / SPI / timeout lockups (`NEW-FW-10`: `heltec_v3` feeds `TIMG0` WDT only when `true`!).
+    pub const fn radio_healthy(&self) -> bool {
+        self.consecutive_radio_faults < Self::MAX_CONSECUTIVE_RADIO_FAULTS
+    }
+
+    /// Polls SX1262 `GetDeviceErrors` (`0x17`) for fatal `XOSC_START_ERR` (`1<<5`), `PLL_LOCK_ERR` (`1<<6`),
+    /// or `PA_RAMP_ERR` (`1<<8`), recording a fault if any persists so `TIMG0` WDT resets a wedged radio (`NEW-FW-10`).
+    pub async fn poll_radio_health(&mut self) -> bool {
+        const FATAL_ERR_MASK: u16 = (1 << 5) | (1 << 6) | (1 << 8);
+        match self.radio.get_device_errors().await {
+            Ok(flags) if (flags & FATAL_ERR_MASK) == 0 => {
+                self.consecutive_radio_faults = 0;
+                true
+            }
+            Ok(_bad_flags) => {
+                let _ = self.radio.clear_device_errors().await;
+                self.consecutive_radio_faults = self.consecutive_radio_faults.saturating_add(1);
+                self.radio_healthy()
+            }
+            Err(_) => {
+                self.consecutive_radio_faults = self.consecutive_radio_faults.saturating_add(1);
+                self.radio_healthy()
+            }
         }
     }
 
@@ -580,7 +873,11 @@ where
         adc_pin_mv: Option<u16>,
         now_ms: u64,
     ) -> Result<(), RadioError<SpiE, PinE>> {
-        self.radio.init(default_slot).await?;
+        if let Err(e) = self.radio.init(default_slot).await {
+            self.consecutive_radio_faults = Self::MAX_CONSECUTIVE_RADIO_FAULTS;
+            return Err(e);
+        }
+        self.consecutive_radio_faults = 0;
         self.controller.update_power_policy(vbus_mv, false, 0, now_ms);
         let batt_pct = match adc_pin_mv {
             Some(mv) => vbat_mv_to_percent(adc_mv_to_vbat_mv(mv)),
@@ -655,6 +952,19 @@ where
             };
             match self.radio.transmit_frame(&raw).await {
                 Ok(()) => {
+                    self.consecutive_radio_faults = 0;
+                    let toa_ms = (self
+                        .controller
+                        .router
+                        .airtime
+                        .modulation
+                        .time_on_air_us(raw.len())
+                        + 999)
+                        / 1000;
+                    self.controller.router.notify_tx_done(
+                        &item.frame,
+                        Millis::from_ms(now_ms.saturating_add(toa_ms)),
+                    );
                     sent += 1;
                     if item.is_okay_button {
                         okay_tx_completed = true;
@@ -673,10 +983,12 @@ where
                         remaining.push(item);
                     }
                 }
-                Err(RadioError::Timeout)
-                | Err(RadioError::FrameTooLarge)
-                | Err(RadioError::CrcError) => {}
+                Err(RadioError::FrameTooLarge) | Err(RadioError::CrcError) => {}
+                Err(RadioError::Timeout) => {
+                    self.consecutive_radio_faults = self.consecutive_radio_faults.saturating_add(1);
+                }
                 Err(e) => {
+                    self.consecutive_radio_faults = self.consecutive_radio_faults.saturating_add(1);
                     self.tx_queue = remaining;
                     return Err(e);
                 }
@@ -796,6 +1108,7 @@ where
         let mut rx_buf = [0u8; LORA_MAX_FRAME_LEN];
         match self.radio.receive_bounded(slice_ms, &mut rx_buf).await {
             Ok(meta) => {
+                self.consecutive_radio_faults = 0;
                 // Always mirror raw valid RF frames up to any attached USB-Serial SLIP `mesh-gateway` host (`P2-04`, `P2-06`).
                 if let Ok(frame) = WireFrame::decode(&rx_buf[..meta.len]) {
                     local_client_frames.push(rx_buf[..meta.len].to_vec());
@@ -820,8 +1133,14 @@ where
                 }
                 Ok(local_client_frames)
             }
-            Err(RadioError::Timeout) | Err(RadioError::CrcError) => Ok(local_client_frames),
-            Err(e) => Err(e),
+            Err(RadioError::Timeout) | Err(RadioError::CrcError) => {
+                let _ = self.poll_radio_health().await;
+                Ok(local_client_frames)
+            }
+            Err(e) => {
+                self.consecutive_radio_faults = self.consecutive_radio_faults.saturating_add(1);
+                Err(e)
+            }
         }
     }
 }

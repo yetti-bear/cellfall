@@ -2,7 +2,7 @@
 name = "node-nrf52-solar"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "AGPL-3.0-only"
 description = "Ultra-low-power nRF52840 + SX1262 (RAK4631 / XIAO) standalone solar repeater and flash DTN mailbox firmware"
 
 [dependencies]
@@ -10,8 +10,11 @@ mesh-core = { path = "../../crates/mesh-core", default-features = false }
 hal-sx1262 = { path = "../hal-sx1262" }
 embedded-hal = "1.0"
 embedded-hal-async = "1.0"
-blake3 = { version = "1.5", default-features = false }
+blake3 = { version = "1.5", default-features = false, features = ["zeroize"] }
 zeroize = { version = "1.7", default-features = false }
+# L-09: enable dalek secret-key zeroize-on-drop (already in Cargo.lock through mesh-core; feature-only change).
+ed25519-dalek = { version = "2.1", default-features = false, features = ["zeroize"] }
+x25519-dalek = { version = "2.0", default-features = false, features = ["zeroize"] }
 
 [profile.release]
 opt-level = "s"

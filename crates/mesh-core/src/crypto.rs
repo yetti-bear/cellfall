@@ -2,15 +2,23 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
+use zeroize::Zeroize;
 
 use crate::wire::{sanitize_mesh_text, validate_safe_mesh_text, DestinationId, WireError};
 use crate::wordlist2048::RECOVERY_WORDLIST_2048;
 
 /// Default 16-bit BLAKE3 micro-Proof-of-Work required on frames from unverified sources.
 pub const DEFAULT_PUBLIC_POW_BITS: u8 = 16;
+
+/// BLAKE3 Micro-PoW difficulty for gateway SMS-relay requests (`"cellfall.sms.pow.v1"`), enforced by
+/// `mesh-gateway` and mined by the WASM, FFI, web-portal and mobile clients (`H-3`).
+pub const DEFAULT_SMS_POW_BITS: u8 = 18;
+
+/// `blake3::Hasher::new_derive_key` context for the SMS-relay Micro-PoW (`H-3`, `P-17`).
+pub const SMS_POW_DOMAIN: &str = "cellfall.sms.pow.v1";
 
 /// Number of words in a `96-bit` (`12-byte`) salted memory-hard Captive-Portal transfer/pairing phrase (`A-03`).
 pub const TRANSFER_PHRASE_WORDS: usize = 12;
@@ -115,25 +123,42 @@ pub struct IdentityKeypair {
     destination_id: DestinationId,
 }
 
+/// L-09: the `256-bit` master seed is wiped on drop; `SigningKey` and `StaticSecret` zeroize themselves
+/// through the dalek `zeroize` features enabled in the workspace manifest.
+impl Drop for IdentityKeypair {
+    fn drop(&mut self) {
+        self.master_seed.zeroize();
+    }
+}
+
 impl IdentityKeypair {
-    pub fn from_seed(master_seed: [u8; 32]) -> Self {
-        let sign_seed = blake3::derive_key("cellfall.identity.ed25519.v1", &master_seed);
-        let dh_seed = blake3::derive_key("cellfall.identity.x25519.v1", &master_seed);
+    pub fn from_seed_ref(master_seed: &[u8; 32]) -> Self {
+        let mut sign_seed = blake3::derive_key("cellfall.identity.ed25519.v1", master_seed);
+        let mut dh_seed = blake3::derive_key("cellfall.identity.x25519.v1", master_seed);
 
         let signing_key = SigningKey::from_bytes(&sign_seed);
         let verifying_key = signing_key.verifying_key();
         let dh_secret = StaticSecret::from(dh_seed);
+        // L-09: wipe the derived key-seed temporaries once the dalek keys own the material.
+        sign_seed.zeroize();
+        dh_seed.zeroize();
         let dh_public = X25519PublicKey::from(&dh_secret);
         let destination_id =
             compute_destination_id(&verifying_key.to_bytes(), dh_public.as_bytes());
 
         Self {
-            master_seed,
+            master_seed: *master_seed,
             signing_key,
             dh_secret,
             dh_public,
             destination_id,
         }
+    }
+
+    pub fn from_seed(mut master_seed: [u8; 32]) -> Self {
+        let kp = Self::from_seed_ref(&master_seed);
+        master_seed.zeroize();
+        kp
     }
 
     /// Encodes `12` random bytes (`96 bits` of entropy, `bytes[0..4]` acting as embedded 4-byte domain salt)
@@ -488,7 +513,7 @@ impl AnnouncePayload {
             &self.hop_anchor,
             &self.alias,
         );
-        vk.verify(&body, &sig)
+        vk.verify_strict(&body, &sig)
             .map_err(|_| CryptoError::SignatureVerificationFailed)?;
 
         self.verify_sead_chain_only(claimed_source, hop_count)
@@ -580,23 +605,97 @@ impl AnnouncePayload {
     }
 }
 
-/// Strictly 1-hop `36-byte` neighbor proximity challenge defeating same-distance `hop_count = 0`
-/// `Announce` wormhole/replay attacks (`C-1`, `§ 112(a) #3`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Ed25519 domain separator for the strictly 1-hop neighbor challenge (`C-1`, `N-5`, `P-03`).
+pub const NEIGHBOR_CHALLENGE_DOMAIN: &[u8; 20] = b"cellfall.nbr.chal.v2";
+/// Ed25519 domain separator for the strictly 1-hop neighbor response (`C-1`, `P-03`).
+pub const NEIGHBOR_RESPONSE_DOMAIN: &[u8; 20] = b"cellfall.nbr.resp.v2";
+/// Micro-PoW bits carried by every `NeighborChallenge` whenever the router enforces PoW (`N-5`).
+/// Fixed at `8` bits so a battery MCU answers inside the challenge round-trip window.
+pub const NEIGHBOR_CHALLENGE_POW_BITS: u8 = 8;
+
+/// Self-authenticating strictly 1-hop `148-byte` neighbor proximity challenge (`C-1`, `N-5`, `P-03`).
+///
+/// Wire budget: `48 B` header `+ 148 B` payload `+ 4 B` Micro-PoW `= 200 B <= 220 B` LoRa MTU.
+/// `challenger_id` is `frame.header.source` and `target_id` is `frame.header.destination`; both are
+/// bound into the Ed25519 signing body
+/// `"cellfall.nbr.chal.v2" || nonce || challenger_id || target_id || timestamp_s` (`72 B`), and
+/// `compute_destination_id(ed25519_pub, x25519_pub)` must equal `challenger_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeighborChallengePayload {
     pub nonce: [u8; 16],
-    pub challenger_id: DestinationId,
     pub timestamp_s: u32,
+    pub ed25519_pub: [u8; 32],
+    pub x25519_pub: [u8; 32],
+    pub signature: [u8; 64],
 }
 
 impl NeighborChallengePayload {
-    pub const LEN: usize = 36;
+    pub const LEN: usize = 16 + 4 + 32 + 32 + 64; // 148 bytes
+    pub const SIGNING_BODY_LEN: usize = 20 + 16 + 16 + 16 + 4; // 72 bytes
+
+    pub fn signing_body(
+        nonce: &[u8; 16],
+        challenger_id: DestinationId,
+        target_id: DestinationId,
+        timestamp_s: u32,
+    ) -> [u8; Self::SIGNING_BODY_LEN] {
+        let mut out = [0u8; Self::SIGNING_BODY_LEN];
+        out[0..20].copy_from_slice(NEIGHBOR_CHALLENGE_DOMAIN);
+        out[20..36].copy_from_slice(nonce);
+        out[36..52].copy_from_slice(&challenger_id.0);
+        out[52..68].copy_from_slice(&target_id.0);
+        out[68..72].copy_from_slice(&timestamp_s.to_be_bytes());
+        out
+    }
+
+    /// Signs a fresh challenge from `challenger` to `target_id`.
+    pub fn sign_new(
+        challenger: &IdentityKeypair,
+        nonce: [u8; 16],
+        target_id: DestinationId,
+        timestamp_s: u32,
+    ) -> Self {
+        let body = Self::signing_body(&nonce, challenger.destination_id(), target_id, timestamp_s);
+        Self {
+            nonce,
+            timestamp_s,
+            ed25519_pub: challenger.ed25519_public_bytes(),
+            x25519_pub: challenger.x25519_public_bytes(),
+            signature: challenger.sign(&body),
+        }
+    }
+
+    /// `DestinationId` derived from the embedded key pair.
+    pub fn challenger_id(&self) -> DestinationId {
+        compute_destination_id(&self.ed25519_pub, &self.x25519_pub)
+    }
+
+    /// Verifies key binding (`derived id == header.source`) and the Ed25519 signature over the
+    /// header-carried `(challenger_id, target_id)` pair.
+    pub fn verify(
+        &self,
+        header_source: DestinationId,
+        header_destination: DestinationId,
+    ) -> Result<(), CryptoError> {
+        if self.challenger_id().0.ct_eq(&header_source.0).unwrap_u8() != 1 {
+            return Err(CryptoError::InvalidPublicKey);
+        }
+        let vk = VerifyingKey::from_bytes(&self.ed25519_pub)
+            .map_err(|_| CryptoError::InvalidPublicKey)?;
+        let sig = Signature::from_bytes(&self.signature);
+        let body =
+            Self::signing_body(&self.nonce, header_source, header_destination, self.timestamp_s);
+        vk.verify_strict(&body, &sig)
+            .map_err(|_| CryptoError::SignatureVerificationFailed)
+    }
 
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(Self::LEN);
         out.extend_from_slice(&self.nonce);
-        out.extend_from_slice(&self.challenger_id.0);
         out.extend_from_slice(&self.timestamp_s.to_be_bytes());
+        out.extend_from_slice(&self.ed25519_pub);
+        out.extend_from_slice(&self.x25519_pub);
+        out.extend_from_slice(&self.signature);
         out
     }
 
@@ -606,19 +705,27 @@ impl NeighborChallengePayload {
         }
         let mut nonce = [0u8; 16];
         nonce.copy_from_slice(&buf[0..16]);
-        let mut cid = [0u8; 16];
-        cid.copy_from_slice(&buf[16..32]);
-        let timestamp_s = u32::from_be_bytes([buf[32], buf[33], buf[34], buf[35]]);
+        let timestamp_s = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
+        let mut ed25519_pub = [0u8; 32];
+        ed25519_pub.copy_from_slice(&buf[20..52]);
+        let mut x25519_pub = [0u8; 32];
+        x25519_pub.copy_from_slice(&buf[52..84]);
+        let mut signature = [0u8; 64];
+        signature.copy_from_slice(&buf[84..148]);
         Ok(Self {
             nonce,
-            challenger_id: DestinationId(cid),
             timestamp_s,
+            ed25519_pub,
+            x25519_pub,
+            signature,
         })
     }
 }
 
-/// Strictly 1-hop `164-byte` Ed25519-signed neighbor proximity response (`48 + 164 = 212 B <= 220 B` LoRa MTU)
-/// binding `nonce || challenger_id || rx_timestamp_s` (`C-1`, `§ 112(a) #3`).
+/// Strictly 1-hop `164-byte` Ed25519-signed neighbor proximity response (`48 + 164 = 212 B <= 220 B` LoRa MTU).
+///
+/// Signing body (`72 B`): `"cellfall.nbr.resp.v2" || nonce || challenger_id || responder_id || rx_timestamp_s`,
+/// where `responder_id` is `frame.header.source` of the response (`C-1`, `P-03`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeighborResponsePayload {
     pub nonce: [u8; 16],
@@ -631,30 +738,39 @@ pub struct NeighborResponsePayload {
 
 impl NeighborResponsePayload {
     pub const LEN: usize = 16 + 16 + 4 + 32 + 32 + 64; // 164 bytes
+    pub const SIGNING_BODY_LEN: usize = 20 + 16 + 16 + 16 + 4; // 72 bytes
 
-    fn signing_body(
+    pub fn signing_body(
         nonce: &[u8; 16],
         challenger_id: DestinationId,
+        responder_id: DestinationId,
         rx_timestamp_s: u32,
-    ) -> [u8; 56] {
-        let mut out = [0u8; 56];
-        out[0..20].copy_from_slice(b"cellfall.nbr.resp.v2");
+    ) -> [u8; Self::SIGNING_BODY_LEN] {
+        let mut out = [0u8; Self::SIGNING_BODY_LEN];
+        out[0..20].copy_from_slice(NEIGHBOR_RESPONSE_DOMAIN);
         out[20..36].copy_from_slice(nonce);
         out[36..52].copy_from_slice(&challenger_id.0);
-        out[52..56].copy_from_slice(&rx_timestamp_s.to_be_bytes());
+        out[52..68].copy_from_slice(&responder_id.0);
+        out[68..72].copy_from_slice(&rx_timestamp_s.to_be_bytes());
         out
     }
 
     pub fn sign_new(
         responder: &IdentityKeypair,
-        challenge: &NeighborChallengePayload,
+        nonce: &[u8; 16],
+        challenger_id: DestinationId,
         rx_timestamp_s: u32,
     ) -> Self {
-        let body = Self::signing_body(&challenge.nonce, challenge.challenger_id, rx_timestamp_s);
+        let body = Self::signing_body(
+            nonce,
+            challenger_id,
+            responder.destination_id(),
+            rx_timestamp_s,
+        );
         let signature = responder.sign(&body);
         Self {
-            nonce: challenge.nonce,
-            challenger_id: challenge.challenger_id,
+            nonce: *nonce,
+            challenger_id,
             rx_timestamp_s,
             ed25519_pub: responder.ed25519_public_bytes(),
             x25519_pub: responder.x25519_public_bytes(),
@@ -662,6 +778,8 @@ impl NeighborResponsePayload {
         }
     }
 
+    /// `expected_responder` is the response `frame.header.source`; it must equal the id derived from
+    /// the embedded keys and is bound into the signing body.
     pub fn verify(
         &self,
         expected_responder: DestinationId,
@@ -674,14 +792,19 @@ impl NeighborResponsePayload {
             return Err(CryptoError::SignatureVerificationFailed);
         }
         let derived = compute_destination_id(&self.ed25519_pub, &self.x25519_pub);
-        if derived != expected_responder {
+        if derived.0.ct_eq(&expected_responder.0).unwrap_u8() != 1 {
             return Err(CryptoError::InvalidPublicKey);
         }
         let vk = VerifyingKey::from_bytes(&self.ed25519_pub)
             .map_err(|_| CryptoError::InvalidPublicKey)?;
         let sig = Signature::from_bytes(&self.signature);
-        let body = Self::signing_body(&self.nonce, self.challenger_id, self.rx_timestamp_s);
-        vk.verify(&body, &sig)
+        let body = Self::signing_body(
+            &self.nonce,
+            self.challenger_id,
+            expected_responder,
+            self.rx_timestamp_s,
+        );
+        vk.verify_strict(&body, &sig)
             .map_err(|_| CryptoError::SignatureVerificationFailed)
     }
 
@@ -720,6 +843,50 @@ impl NeighborResponsePayload {
             signature,
         })
     }
+}
+
+/// WebSocket portal-client registration domain separator (`H-8`).
+pub const WS_REGISTRATION_DOMAIN: &[u8; 18] = b"cellfall.ws.reg.v1";
+/// Length of the gateway-issued registration challenge nonce (`H-8`).
+pub const WS_REGISTRATION_NONCE_LEN: usize = 16;
+
+/// `"cellfall.ws.reg.v1" || nonce_16b || dest_16b` (`50 B`) signed by a portal/phone client to prove it holds
+/// the Ed25519 key behind the `DestinationId` it registers on the gateway WebSocket (`H-8`).
+pub fn ws_registration_signing_body(
+    nonce: &[u8; WS_REGISTRATION_NONCE_LEN],
+    dest: &DestinationId,
+) -> [u8; 50] {
+    let mut out = [0u8; 50];
+    out[0..18].copy_from_slice(WS_REGISTRATION_DOMAIN);
+    out[18..34].copy_from_slice(nonce);
+    out[34..50].copy_from_slice(&dest.0);
+    out
+}
+
+impl IdentityKeypair {
+    /// Signs the gateway WebSocket registration challenge for this identity's `DestinationId` (`H-8`).
+    pub fn sign_ws_registration(&self, nonce: &[u8; WS_REGISTRATION_NONCE_LEN]) -> [u8; 64] {
+        self.sign(&ws_registration_signing_body(nonce, &self.destination_id()))
+    }
+}
+
+/// Verifies a WebSocket registration proof: `compute_destination_id(ed, x) == dest` and a strict Ed25519
+/// signature over `ws_registration_signing_body(nonce, dest)` (`H-8`).
+pub fn verify_ws_registration(
+    dest: &DestinationId,
+    ed25519_pub: &[u8; 32],
+    x25519_pub: &[u8; 32],
+    nonce: &[u8; WS_REGISTRATION_NONCE_LEN],
+    signature: &[u8; 64],
+) -> Result<(), CryptoError> {
+    let derived = compute_destination_id(ed25519_pub, x25519_pub);
+    if derived.0.ct_eq(&dest.0).unwrap_u8() != 1 {
+        return Err(CryptoError::InvalidPublicKey);
+    }
+    let vk = VerifyingKey::from_bytes(ed25519_pub).map_err(|_| CryptoError::InvalidPublicKey)?;
+    let sig = Signature::from_bytes(signature);
+    vk.verify_strict(&ws_registration_signing_body(nonce, dest), &sig)
+        .map_err(|_| CryptoError::SignatureVerificationFailed)
 }
 
 /// Hedged Dual-X25519 Authenticated End-to-End Encryption (`ephemeral-static || static-static`).
@@ -898,7 +1065,7 @@ pub fn open_signed_message(
     transcript.extend_from_slice(&recip_pub);
     transcript.extend_from_slice(&inner[0..4]);
     transcript.extend_from_slice(plaintext);
-    vk.verify(&transcript, &Signature::from_bytes(&sig_bytes))
+    vk.verify_strict(&transcript, &Signature::from_bytes(&sig_bytes))
         .map_err(|_| CryptoError::SignatureVerificationFailed)?;
 
     if let Some(now) = now_unix_s {
@@ -959,8 +1126,8 @@ pub fn normalize_e164_phone(raw_phone: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// Computes a salted `64 KiB x 32-pass` (`67,584` compressions) Balloon memory-hard 16-byte pseudonymous
-/// commitment to an E.164 phone number (`A-04`, `P2-39`).
+/// Computes a salted `64 KiB x 32-pass` (`67,584` BLAKE3 hash invocations) data-dependent Balloon-style
+/// memory-hard 16-byte pseudonymous commitment to an E.164 phone number (`A-04`, `P2-39`, `NEW-DOC-1`).
 pub fn compute_salted_phone_commit(phone_salt: &[u8; 16], raw_phone: &str) -> Option<[u8; 16]> {
     let norm = normalize_e164_phone(raw_phone)?;
     let full = balloon_kdf_params(2048, 32, b"cellfall.e164.commit.v2", phone_salt, &norm);
@@ -970,7 +1137,8 @@ pub fn compute_salted_phone_commit(phone_salt: &[u8; 16], raw_phone: &str) -> Op
 }
 
 /// `164-byte` pre-outage signed certificate proving ownership of an E.164 phone number 100% offline,
-/// using a random per-certificate 16-byte salt + `32 KiB` memory-hard commitment (`A-04`, `A-07`).
+/// using a random per-certificate 16-byte salt + `64 KiB x 32-pass` memory-hard commitment
+/// (`compute_salted_phone_commit`, `A-04`, `A-07`, `P-14`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhoneAttestationCert {
     pub phone_salt: [u8; 16],
@@ -1066,7 +1234,7 @@ impl PhoneAttestationCert {
             self.expires_day,
         );
         root_vk
-            .verify(&body, &sig)
+            .verify_strict(&body, &sig)
             .map_err(|_| CryptoError::SignatureVerificationFailed)?;
         Ok(compute_destination_id(&self.ed25519_pub, &self.x25519_pub))
     }
@@ -1167,8 +1335,19 @@ impl SignedBulletin {
         let vk = VerifyingKey::from_bytes(pinned_authority_ed25519)
             .map_err(|_| CryptoError::InvalidPublicKey)?;
         let body = Self::signing_body(self.issued_unix_s, self.expires_unix_s, &self.text);
-        vk.verify(&body, &Signature::from_bytes(&self.signature))
+        vk.verify_strict(&body, &Signature::from_bytes(&self.signature))
             .map_err(|_| CryptoError::SignatureVerificationFailed)
+    }
+
+    /// Verifies the `Ed25519` signature strictly (`verify_strict`, `NEW-CORE-3`) against a pinned authority
+    /// key before evaluating timestamp validity (`NEW-GW-5`).
+    pub fn verify_from_trusted(&self, pinned_authority_ed25519: &[u8; 32]) -> bool {
+        let Ok(vk) = VerifyingKey::from_bytes(pinned_authority_ed25519) else {
+            return false;
+        };
+        let body = Self::signing_body(self.issued_unix_s, self.expires_unix_s, &self.text);
+        vk.verify_strict(&body, &Signature::from_bytes(&self.signature))
+            .is_ok()
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -1277,3 +1456,249 @@ pub const EMERGENCY_WORDLIST: [&str; 256] = [
     "plaza", "plume", "pocket", "polar", "pond", "poplar", "portal", "prairie",
     "prism", "pulse", "pumice", "pylon", "quartz", "quiver", "radar", "radius",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kp(seed: u8) -> IdentityKeypair {
+        IdentityKeypair::from_seed([seed; 32])
+    }
+
+    const TS: u32 = 1_765_000_000;
+
+    #[test]
+    fn neighbor_challenge_is_148_bytes_and_round_trips() {
+        let challenger = kp(1);
+        let target = kp(2);
+        let chal =
+            NeighborChallengePayload::sign_new(&challenger, [7u8; 16], target.destination_id(), TS);
+        let enc = chal.encode();
+        assert_eq!(NeighborChallengePayload::LEN, 148);
+        assert_eq!(enc.len(), NeighborChallengePayload::LEN);
+        let dec = NeighborChallengePayload::decode(&enc).expect("148 B challenge decodes");
+        assert_eq!(dec, chal);
+        assert_eq!(dec.challenger_id(), challenger.destination_id());
+        assert!(NeighborChallengePayload::decode(&enc[..147]).is_err());
+        let mut long = enc.clone();
+        long.push(0);
+        assert!(NeighborChallengePayload::decode(&long).is_err());
+        // 48 B header + 148 B body + 4 B Micro-PoW = 200 B <= 220 B LoRa MTU.
+        assert_eq!(
+            crate::wire::HEADER_LEN + NeighborChallengePayload::LEN + 4,
+            200
+        );
+        assert_eq!(NEIGHBOR_CHALLENGE_POW_BITS, 8);
+    }
+
+    #[test]
+    fn neighbor_challenge_signing_body_layout_is_72_bytes() {
+        let a = DestinationId([0xA1; 16]);
+        let b = DestinationId([0xB2; 16]);
+        let nonce = [0x33u8; 16];
+        let body = NeighborChallengePayload::signing_body(&nonce, a, b, 0x0102_0304);
+        assert_eq!(body.len(), NeighborChallengePayload::SIGNING_BODY_LEN);
+        assert_eq!(body.len(), 72);
+        assert_eq!(&body[0..20], NEIGHBOR_CHALLENGE_DOMAIN);
+        assert_eq!(&body[20..36], &nonce);
+        assert_eq!(&body[36..52], &a.0);
+        assert_eq!(&body[52..68], &b.0);
+        assert_eq!(&body[68..72], &0x0102_0304u32.to_be_bytes());
+    }
+
+    #[test]
+    fn neighbor_challenge_verify_accepts_genuine_and_rejects_tamper_and_rebinding() {
+        let challenger = kp(1);
+        let target = kp(2);
+        let other = kp(3);
+        let src = challenger.destination_id();
+        let dst = target.destination_id();
+        let chal = NeighborChallengePayload::sign_new(&challenger, [9u8; 16], dst, TS);
+        assert_eq!(chal.verify(src, dst), Ok(()));
+
+        // Header destination differs from the signed target_id.
+        assert_eq!(
+            chal.verify(src, other.destination_id()),
+            Err(CryptoError::SignatureVerificationFailed)
+        );
+        // Header source differs from the id derived from the embedded keys.
+        assert_eq!(
+            chal.verify(other.destination_id(), dst),
+            Err(CryptoError::InvalidPublicKey)
+        );
+
+        let mut t = chal.clone();
+        t.nonce[0] ^= 1;
+        assert_eq!(
+            t.verify(src, dst),
+            Err(CryptoError::SignatureVerificationFailed)
+        );
+
+        let mut t = chal.clone();
+        t.timestamp_s ^= 1;
+        assert_eq!(
+            t.verify(src, dst),
+            Err(CryptoError::SignatureVerificationFailed)
+        );
+
+        let mut t = chal.clone();
+        t.signature[10] ^= 1;
+        assert_eq!(
+            t.verify(src, dst),
+            Err(CryptoError::SignatureVerificationFailed)
+        );
+
+        // Embedded keys replaced by another identity: binding holds for that identity, signature does not.
+        let mut t = chal.clone();
+        t.ed25519_pub = other.ed25519_public_bytes();
+        t.x25519_pub = other.x25519_public_bytes();
+        assert_eq!(
+            t.verify(other.destination_id(), dst),
+            Err(CryptoError::SignatureVerificationFailed)
+        );
+
+        // Only one of the two embedded keys replaced: derived id no longer matches the header source.
+        let mut t = chal.clone();
+        t.x25519_pub = other.x25519_public_bytes();
+        assert_eq!(t.verify(src, dst), Err(CryptoError::InvalidPublicKey));
+    }
+
+    #[test]
+    fn neighbor_challenge_and_response_signatures_are_domain_separated() {
+        let id = kp(4);
+        let me = id.destination_id();
+        let nonce = [0x44u8; 16];
+        // Bodies differ only in the 20 B domain prefix when the id/timestamp positions coincide.
+        let c_body = NeighborChallengePayload::signing_body(&nonce, me, me, TS);
+        let r_body = NeighborResponsePayload::signing_body(&nonce, me, me, TS);
+        assert_eq!(&c_body[20..], &r_body[20..]);
+        assert_ne!(&c_body[..20], &r_body[..20]);
+
+        let chal = NeighborChallengePayload::sign_new(&id, nonce, me, TS);
+        let forged = NeighborResponsePayload {
+            nonce,
+            challenger_id: me,
+            rx_timestamp_s: TS,
+            ed25519_pub: id.ed25519_public_bytes(),
+            x25519_pub: id.x25519_public_bytes(),
+            signature: chal.signature,
+        };
+        assert_eq!(
+            forged.verify(me, &nonce, me),
+            Err(CryptoError::SignatureVerificationFailed)
+        );
+    }
+
+    #[test]
+    fn neighbor_response_is_164_bytes_round_trips_and_binds_responder() {
+        let challenger = kp(5);
+        let responder = kp(6);
+        let other = kp(7);
+        let cid = challenger.destination_id();
+        let rid = responder.destination_id();
+        let nonce = [0x5Au8; 16];
+        let resp = NeighborResponsePayload::sign_new(&responder, &nonce, cid, TS);
+
+        let enc = resp.encode();
+        assert_eq!(NeighborResponsePayload::LEN, 164);
+        assert_eq!(enc.len(), NeighborResponsePayload::LEN);
+        let dec = NeighborResponsePayload::decode(&enc).expect("164 B response decodes");
+        assert_eq!(dec, resp);
+        assert!(NeighborResponsePayload::decode(&enc[..163]).is_err());
+        // 48 B header + 164 B body = 212 B <= 220 B LoRa MTU.
+        assert_eq!(crate::wire::HEADER_LEN + NeighborResponsePayload::LEN, 212);
+        assert_eq!(dec.verify(rid, &nonce, cid), Ok(()));
+
+        let body = NeighborResponsePayload::signing_body(&nonce, cid, rid, TS);
+        assert_eq!(body.len(), NeighborResponsePayload::SIGNING_BODY_LEN);
+        assert_eq!(body.len(), 72);
+        assert_eq!(&body[0..20], NEIGHBOR_RESPONSE_DOMAIN);
+        assert_eq!(&body[20..36], &nonce);
+        assert_eq!(&body[36..52], &cid.0);
+        assert_eq!(&body[52..68], &rid.0);
+        assert_eq!(&body[68..72], &TS.to_be_bytes());
+
+        // Claimed under another header source: key binding fails.
+        assert_eq!(
+            resp.verify(other.destination_id(), &nonce, cid),
+            Err(CryptoError::InvalidPublicKey)
+        );
+        // Re-labelled with another identity's keys: binding holds, responder_id in the body does not.
+        let mut t = resp.clone();
+        t.ed25519_pub = other.ed25519_public_bytes();
+        t.x25519_pub = other.x25519_public_bytes();
+        assert_eq!(
+            t.verify(other.destination_id(), &nonce, cid),
+            Err(CryptoError::SignatureVerificationFailed)
+        );
+        // Wrong nonce, wrong local challenger, tampered rx timestamp, tampered signature.
+        assert_eq!(
+            resp.verify(rid, &[0u8; 16], cid),
+            Err(CryptoError::SignatureVerificationFailed)
+        );
+        assert_eq!(
+            resp.verify(rid, &nonce, other.destination_id()),
+            Err(CryptoError::SignatureVerificationFailed)
+        );
+        let mut t = resp.clone();
+        t.rx_timestamp_s = t.rx_timestamp_s.wrapping_add(1);
+        assert_eq!(
+            t.verify(rid, &nonce, cid),
+            Err(CryptoError::SignatureVerificationFailed)
+        );
+        let mut t = resp.clone();
+        t.signature[40] ^= 1;
+        assert_eq!(
+            t.verify(rid, &nonce, cid),
+            Err(CryptoError::SignatureVerificationFailed)
+        );
+    }
+
+    #[test]
+    fn ws_registration_verifies_and_rejects_wrong_nonce_dest_keys_or_signature() {
+        let id = kp(8);
+        let other = kp(9);
+        let nonce = [0x11u8; WS_REGISTRATION_NONCE_LEN];
+        let dest = id.destination_id();
+        let ed = id.ed25519_public_bytes();
+        let x = id.x25519_public_bytes();
+        let sig = id.sign_ws_registration(&nonce);
+        assert_eq!(verify_ws_registration(&dest, &ed, &x, &nonce, &sig), Ok(()));
+
+        let body = ws_registration_signing_body(&nonce, &dest);
+        assert_eq!(body.len(), 50);
+        assert_eq!(&body[0..18], WS_REGISTRATION_DOMAIN);
+        assert_eq!(&body[18..34], &nonce);
+        assert_eq!(&body[34..50], &dest.0);
+
+        let wrong_nonce = [0x12u8; WS_REGISTRATION_NONCE_LEN];
+        assert_eq!(
+            verify_ws_registration(&dest, &ed, &x, &wrong_nonce, &sig),
+            Err(CryptoError::SignatureVerificationFailed)
+        );
+        assert_eq!(
+            verify_ws_registration(&other.destination_id(), &ed, &x, &nonce, &sig),
+            Err(CryptoError::InvalidPublicKey)
+        );
+        assert_eq!(
+            verify_ws_registration(&dest, &ed, &other.x25519_public_bytes(), &nonce, &sig),
+            Err(CryptoError::InvalidPublicKey)
+        );
+        assert_eq!(
+            verify_ws_registration(
+                &other.destination_id(),
+                &other.ed25519_public_bytes(),
+                &other.x25519_public_bytes(),
+                &nonce,
+                &sig
+            ),
+            Err(CryptoError::SignatureVerificationFailed)
+        );
+        let mut bad = sig;
+        bad[5] ^= 1;
+        assert_eq!(
+            verify_ws_registration(&dest, &ed, &x, &nonce, &bad),
+            Err(CryptoError::SignatureVerificationFailed)
+        );
+    }
+}

@@ -5,14 +5,15 @@ use std::ptr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mesh_core::crypto::{
-    compute_destination_id, open_message, open_signed_message, seal_message, seal_signed_message,
-    AnnouncePayload, IdentityKeypair, PhoneAttestationCert, SignedBulletin,
-    DEFAULT_PUBLIC_POW_BITS, TRANSFER_PHRASE_WORDS,
+    compute_destination_id, open_signed_message, seal_signed_message, AnnouncePayload,
+    IdentityKeypair, PhoneAttestationCert, SignedBulletin, DEFAULT_PUBLIC_POW_BITS,
+    DEFAULT_SMS_POW_BITS, SMS_POW_DOMAIN, TRANSFER_PHRASE_WORDS, WS_REGISTRATION_NONCE_LEN,
 };
 use mesh_core::dtn::{CustodySyncRequest, DeliveryAckReceipt};
 use mesh_core::wire::{
-    coarsen_coord_e6, DestinationId, FrameFlags, FrameHeader, FrameType, QoSClass, TriageCheckIn,
-    TriageCode, WireFrame, PROTOCOL_VERSION,
+    coarsen_coord_e6, sos_timestamp_acceptable, DestinationId, FrameFlags, FrameHeader, FrameType,
+    QoSClass, TriageCheckIn, TriageCode, WireFrame, CALIBRATED_EPOCH_FLOOR_S,
+    DEFAULT_CLIENT_HOP_LIMIT, DEFAULT_SOS_HOP_LIMIT, PROTOCOL_VERSION, UNKNOWN_COORD_E6,
 };
 use serde_json::json;
 
@@ -147,7 +148,7 @@ fn unix_now_s() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(1_797_200_000)
+        .unwrap_or(0)
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -180,25 +181,31 @@ fn into_c_string(s: String) -> *mut c_char {
         .into_raw()
 }
 
+/// Leading zero bits of `BLAKE3-derive_key(SMS_POW_DOMAIN, transcript || nonce_le)`: the SMS-relay
+/// Micro-PoW work measure, counted the same way as the gateway's `verify_sms_pow` (`H-3`).
+fn sms_pow_leading_zero_bits(transcript: &str, nonce: u32) -> u32 {
+    let mut hasher = blake3::Hasher::new_derive_key(SMS_POW_DOMAIN);
+    hasher.update(transcript.as_bytes());
+    hasher.update(&nonce.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut zeros = 0u32;
+    for &b in digest.as_bytes() {
+        if b == 0 {
+            zeros += 8;
+        } else {
+            zeros += b.leading_zeros();
+            break;
+        }
+    }
+    zeros
+}
+
 fn mine_sms_pow(transcript: &str, difficulty_bits: u8) -> u32 {
     if difficulty_bits == 0 {
         return 0;
     }
     for nonce in 0..=u32::MAX {
-        let mut hasher = blake3::Hasher::new_derive_key("cellfall.sms.pow.v1");
-        hasher.update(transcript.as_bytes());
-        hasher.update(&nonce.to_le_bytes());
-        let digest = hasher.finalize();
-        let mut zeros = 0u32;
-        for &b in digest.as_bytes() {
-            if b == 0 {
-                zeros += 8;
-            } else {
-                zeros += b.leading_zeros();
-                break;
-            }
-        }
-        if zeros >= difficulty_bits as u32 {
+        if sms_pow_leading_zero_bits(transcript, nonce) >= difficulty_bits as u32 {
             return nonce;
         }
     }
@@ -374,6 +381,9 @@ pub unsafe extern "C" fn cellfall_node_info_json(handle: *const FfiNodeHandle) -
     )
 }
 
+/// Legacy unsigned (non-KCI) DM sealer, compiled only for this crate's unit tests so the test suite can
+/// prove the signed inspectors reject unsigned DMs (`H-10`). It is not exported from release builds (`N-11`).
+#[cfg(test)]
 #[no_mangle]
 pub unsafe extern "C" fn cellfall_seal_dm_hex(
     handle: *mut FfiNodeHandle,
@@ -413,7 +423,7 @@ pub unsafe extern "C" fn cellfall_seal_dm_hex(
     let Ok(seed_frame) = WireFrame::new(
         qos,
         FrameType::UnicastData,
-        12,
+        DEFAULT_CLIENT_HOP_LIMIT,
         FrameFlags(FrameFlags::REQ_ACK),
         0,
         dst_id,
@@ -427,8 +437,13 @@ pub unsafe extern "C" fn cellfall_seal_dm_hex(
     hdr.prev_hop_hint = local_id.next_hop_hint();
 
     let ephem: [u8; 32] = rand::random();
-    let Ok(payload) = seal_message(&h.identity, &rx_x, ephem, &hdr.aead_aad(), pt_str.as_bytes())
-    else {
+    let Ok(payload) = mesh_core::crypto::seal_message(
+        &h.identity,
+        &rx_x,
+        ephem,
+        &hdr.aead_aad(),
+        pt_str.as_bytes(),
+    ) else {
         return into_c_string(String::new());
     };
 
@@ -487,7 +502,7 @@ pub unsafe extern "C" fn cellfall_seal_signed_dm_hex(
     let Ok(seed_frame) = WireFrame::new(
         qos,
         FrameType::UnicastData,
-        12,
+        DEFAULT_CLIENT_HOP_LIMIT,
         FrameFlags(FrameFlags::REQ_ACK),
         0,
         dst_id,
@@ -527,54 +542,10 @@ pub unsafe extern "C" fn cellfall_seal_signed_dm_hex(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn cellfall_open_dm_utf8(
-    handle: *const FfiNodeHandle,
-    sender_x25519_hex: *const c_char,
-    wire_frame_hex: *const c_char,
-) -> *mut c_char {
-    if handle.is_null() || sender_x25519_hex.is_null() || wire_frame_hex.is_null() {
-        return into_c_string(String::new());
-    }
-    let h = &*handle;
-    let sx_str = CStr::from_ptr(sender_x25519_hex).to_string_lossy();
-    let wf_str = CStr::from_ptr(wire_frame_hex).to_string_lossy();
-
-    let Some(sx_vec) = from_hex(&sx_str) else {
-        return into_c_string(String::new());
-    };
-    let Some(wf_vec) = from_hex(&wf_str) else {
-        return into_c_string(String::new());
-    };
-    if sx_vec.len() != 32 {
-        return into_c_string(String::new());
-    }
-    let mut sx = [0u8; 32];
-    sx.copy_from_slice(&sx_vec);
-
-    let Ok(frame) = WireFrame::decode(&wf_vec) else {
-        return into_c_string(String::new());
-    };
-    let ct_slice = if frame.header.flags.contains(FrameFlags::HAS_POW) {
-        let Some(body) = frame.verify_pow(DEFAULT_PUBLIC_POW_BITS) else {
-            return into_c_string(String::new());
-        };
-        body
-    } else if frame.header.qos == QoSClass::P2Public {
-        return into_c_string(String::new());
-    } else {
-        frame.payload_without_pow()
-    };
-
-    match open_message(&h.identity, &sx, &frame.header.aead_aad(), ct_slice) {
-        Ok(pt) => into_c_string(String::from_utf8_lossy(&pt).into_owned()),
-        Err(_) => into_c_string(String::new()),
-    }
-}
-
 /// Opens and verifies a KCI-resistant inner-Ed25519-signed unicast DM (`open_signed_message`, `C-4`, `H-10`, `P2-42`, `§4 #9`).
 /// Enforces that `(sender_ed25519, sender_x25519)` cryptographically binds to `frame.header.source`
-/// and `frame.header.destination == local_id`.
+/// and `frame.header.destination == local_id`. This is the only DM-open export; the legacy unsigned
+/// `cellfall_open_dm_utf8` was removed (`N-11`).
 #[no_mangle]
 pub unsafe extern "C" fn cellfall_open_signed_dm_utf8(
     handle: *const FfiNodeHandle,
@@ -675,7 +646,7 @@ pub unsafe extern "C" fn cellfall_build_announce_hex(
     let Ok(mut frame) = WireFrame::new(
         QoSClass::P1Verified,
         FrameType::Announce,
-        12,
+        DEFAULT_CLIENT_HOP_LIMIT,
         FrameFlags::NONE,
         0,
         DestinationId::BROADCAST,
@@ -711,21 +682,38 @@ pub unsafe extern "C" fn cellfall_build_sos_hex(
         return into_c_string(String::new());
     };
     let note = CStr::from_ptr(note_utf8).to_string_lossy();
-    // P2-34 & §4 #5: Ed25519-signed + Euclidean 0.01-deg (~1.1 km) coarsened SOS broadcast!
+    // P2-34 & §4 #5: Ed25519-signed SOS with each axis coarsened to the 0.01-deg (~1.1 km) grid. With no GPS
+    // fix on either axis both axes carry `UNKNOWN_COORD_E6` (`N-10`), as in the WASM builder.
+    let (lat_c, lon_c) = if lat_e6 == UNKNOWN_COORD_E6 || lon_e6 == UNKNOWN_COORD_E6 {
+        (UNKNOWN_COORD_E6, UNKNOWN_COORD_E6)
+    } else if !(-90_000_000..=90_000_000).contains(&lat_e6)
+        || !(-180_000_000..=180_000_000).contains(&lon_e6)
+    {
+        return into_c_string(String::new());
+    } else {
+        (coarsen_coord_e6(lat_e6), coarsen_coord_e6(lon_e6))
+    };
+    let now_s = unix_now_s();
+    let ts_s = if now_s >= CALIBRATED_EPOCH_FLOOR_S {
+        now_s as u32
+    } else {
+        0
+    };
     let checkin = TriageCheckIn::new_signed(
         &h.identity,
         code,
-        coarsen_coord_e6(lat_e6),
-        coarsen_coord_e6(lon_e6),
-        unix_now_s() as u32,
+        lat_c,
+        lon_c,
+        ts_s,
         battery_pct,
         &note,
         TriageCheckIn::MAX_SIGNED_LORA_NOTE_BYTES,
     );
+    // N-15: one SOS hop limit shared with the WASM and firmware clients.
     let Ok(mut frame) = WireFrame::new(
         QoSClass::P0Sos,
         FrameType::SosBroadcast,
-        7,
+        DEFAULT_SOS_HOP_LIMIT,
         FrameFlags::NONE,
         0,
         DestinationId::BROADCAST,
@@ -850,7 +838,8 @@ pub unsafe extern "C" fn cellfall_verify_delivery_ack_json(
     )
 }
 
-/// Signs an outbound `tx_sms_relay` WebSocket request using length-prefixed `cellfall.sms.v3` + 16-bit Micro-PoW (`P2-19`, `P2-L9`).
+/// Signs an outbound `tx_sms_relay` WebSocket request using length-prefixed `cellfall.sms.v3` and mines the
+/// SMS-relay Micro-PoW at `DEFAULT_SMS_POW_BITS` (18) under `SMS_POW_DOMAIN` (`H-3`, `P2-19`, `P2-L9`).
 #[no_mangle]
 pub unsafe extern "C" fn cellfall_sign_sms_relay_json(
     handle: *const FfiNodeHandle,
@@ -872,7 +861,7 @@ pub unsafe extern "C" fn cellfall_sign_sms_relay_json(
         clean_phone.len(),
         clean_body.len()
     );
-    let pow_nonce = mine_sms_pow(&transcript, DEFAULT_PUBLIC_POW_BITS);
+    let pow_nonce = mine_sms_pow(&transcript, DEFAULT_SMS_POW_BITS);
     let sig = h.identity.sign(transcript.as_bytes());
 
     into_c_string(
@@ -889,6 +878,36 @@ pub unsafe extern "C" fn cellfall_sign_sms_relay_json(
         })
         .to_string(),
     )
+}
+
+/// Signs the gateway WebSocket registration challenge `"cellfall.ws.reg.v1" || nonce_16b || dest_16b`
+/// (`50 B`) with this node's Ed25519 identity key via `IdentityKeypair::sign_ws_registration` (`H-8`).
+///
+/// `nonce_hex` is the `authNonceHex` (32 hex chars = 16 bytes) from the gateway `welcome` frame of the
+/// current WebSocket connection; `dest_16b` is always this node's own `DestinationId`.
+/// Returns a heap C string that the caller frees with `cellfall_string_free`: the 128 lowercase hex chars
+/// of the Ed25519 signature on success, or an empty string (never a null pointer) when `handle` or
+/// `nonce_hex` is null, the nonce is not valid hex, or it does not decode to exactly 16 bytes. Callers must
+/// treat the empty string as "do not send `register_portal_client`".
+#[no_mangle]
+pub unsafe extern "C" fn cellfall_sign_ws_registration_hex(
+    handle: *const FfiNodeHandle,
+    nonce_hex: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() || nonce_hex.is_null() {
+        return into_c_string(String::new());
+    }
+    let h = &*handle;
+    let nonce_str = CStr::from_ptr(nonce_hex).to_string_lossy();
+    let Some(nonce_vec) = from_hex(&nonce_str) else {
+        return into_c_string(String::new());
+    };
+    if nonce_vec.len() != WS_REGISTRATION_NONCE_LEN {
+        return into_c_string(String::new());
+    }
+    let mut nonce = [0u8; WS_REGISTRATION_NONCE_LEN];
+    nonce.copy_from_slice(&nonce_vec);
+    into_c_string(to_hex(&h.identity.sign_ws_registration(&nonce)))
 }
 
 fn compute_sos_replay_digest(source: DestinationId, body: &[u8]) -> [u8; 16] {
@@ -991,7 +1010,7 @@ fn inspect_frame_internal(
             let Ok(sos) = TriageCheckIn::decode(body) else {
                 return json!({"valid": false, "error": "malformed_sos_payload"});
             };
-            let fresh_ok = sos.timestamp_s == 0 || now_s.abs_diff(sos.timestamp_s as u64) <= 3600;
+            let fresh_ok = sos_timestamp_acceptable(sos.timestamp_s, now_s, false);
             if !sos.verify_signature(frame.header.source) || !fresh_ok {
                 return json!({"valid": false, "error": "unsigned_or_stale_sos"});
             }
@@ -1033,6 +1052,7 @@ fn inspect_frame_internal(
             })
         }
         FrameType::UnicastData => {
+            let _ = require_kci_signed_dm;
             let pow_body = if frame.header.flags.contains(FrameFlags::HAS_POW) {
                 let Some(b) = frame.verify_pow(DEFAULT_PUBLIC_POW_BITS) else {
                     return json!({"valid": false, "error": "invalid_pow"});
@@ -1051,39 +1071,38 @@ fn inspect_frame_internal(
                     return json!({"valid": false, "error": "unknown_sender_key"});
                 };
                 let ct_slice = pow_body.unwrap_or_else(|| frame.payload_without_pow());
-                let open_res = if require_kci_signed_dm {
-                    let Some(sed) = known_sender_ed25519.filter(|k| *k != [0u8; 32]) else {
-                        return json!({"valid": false, "error": "missing_sender_ed25519_key"});
-                    };
-                    // C-4 & H-10: Enforce DestinationId binding between header source and pinned keys!
-                    if compute_destination_id(&sed, &sx) != frame.header.source {
-                        return json!({"valid": false, "error": "sender_destination_binding_mismatch"});
-                    }
-                    open_signed_message(
-                        &h.identity,
-                        &sed,
-                        &sx,
-                        &frame.header.aead_aad(),
-                        Some(now_s as u32),
-                        ct_slice,
-                    )
-                } else {
-                    if let Some(sed) = known_sender_ed25519.filter(|k| *k != [0u8; 32]) {
-                        if compute_destination_id(&sed, &sx) != frame.header.source {
-                            return json!({"valid": false, "error": "sender_destination_binding_mismatch"});
-                        }
-                    }
-                    open_message(&h.identity, &sx, &frame.header.aead_aad(), ct_slice)
+                let Some(sed) = known_sender_ed25519.filter(|k| *k != [0u8; 32]) else {
+                    return json!({"valid": false, "error": "missing_sender_ed25519_key"});
                 };
+                // C-4 & H-10: Enforce DestinationId binding between header source and pinned keys!
+                if compute_destination_id(&sed, &sx) != frame.header.source {
+                    return json!({"valid": false, "error": "sender_destination_binding_mismatch"});
+                }
+                let now_opt = (now_s >= CALIBRATED_EPOCH_FLOOR_S).then_some(now_s as u32);
+                let open_res = open_signed_message(
+                    &h.identity,
+                    &sed,
+                    &sx,
+                    &frame.header.aead_aad(),
+                    now_opt,
+                    ct_slice,
+                );
 
                 match open_res {
                     Ok(pt) => {
                         decrypted_utf8 = Some(String::from_utf8_lossy(&pt).into_owned());
                         if frame.header.flags.contains(FrameFlags::REQ_ACK) {
+                            // N-9: stamp wall-clock seconds only when this device's clock is calibrated,
+                            // else 0, matching the router; `is_timestamp_sane` accepts a 0 timestamp.
+                            let receipt_ts = if now_s >= CALIBRATED_EPOCH_FLOOR_S {
+                                now_s as u32
+                            } else {
+                                0
+                            };
                             let receipt = DeliveryAckReceipt::sign_for_frame_at(
                                 &h.identity,
                                 &frame,
-                                now_s as u32,
+                                receipt_ts,
                             );
                             if let Ok(mut ack_frame) = WireFrame::new(
                                 frame.header.qos,
@@ -1281,27 +1300,7 @@ fn parse_optional_key32(ptr: *const c_char) -> Option<[u8; 32]> {
     (out != [0u8; 32]).then_some(out)
 }
 
-/// Decodes, authenticates (PoW + SEAD hop-chain / signature / AEAD BEFORE dedup or self-echo, `H-7`),
-/// deduplicates across separated data vs control rings (`P2-18`), and decrypts inbound `WireFrame`s.
-#[no_mangle]
-pub unsafe extern "C" fn cellfall_inspect_frame_json(
-    handle: *mut FfiNodeHandle,
-    wire_frame_hex: *const c_char,
-    known_sender_x25519_hex: *const c_char,
-) -> *mut c_char {
-    if handle.is_null() || wire_frame_hex.is_null() {
-        return into_c_string(json!({"valid": false, "error": "null_arg"}).to_string());
-    }
-    let h = &mut *handle;
-    let wf_str = CStr::from_ptr(wire_frame_hex).to_string_lossy();
-    let Some(raw) = from_hex(&wf_str) else {
-        return into_c_string(json!({"valid": false, "error": "bad_hex"}).to_string());
-    };
-    let sx = parse_optional_key32(known_sender_x25519_hex);
-    into_c_string(inspect_frame_internal(h, &raw, None, sx, false).to_string())
-}
-
-/// KCI-hardened frame inspector (`C-4`, `H-7`, `H-10`, `P2-42`): enforces `DestinationId` binding
+/// KCI-hardened frame inspector (`C-4`, `H-7`, `H-10`, `N-11`, `P2-42`): enforces `DestinationId` binding
 /// (`compute_destination_id(ed25519, x25519) == frame.header.source`) and inner-Ed25519-signed
 /// `open_signed_message` on inbound `UnicastData` frames addressed to this node, rejecting unsigned
 /// or forged-sender frames BEFORE any dedup or self-echo shortcut!
@@ -1328,6 +1327,7 @@ pub unsafe extern "C" fn cellfall_inspect_signed_frame_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mesh_core::crypto::verify_ws_registration;
 
     #[test]
     fn ffi_c_abi_24word_recovery_c4_binding_h7_pre_dedup_auth_h10_kci_signed_dm_m04_sos_replay_and_l07_152b_ack() {
@@ -1482,6 +1482,17 @@ mod tests {
                 serde_json::from_str(&CStr::from_ptr(unsigned_bob_ptr).to_string_lossy()).unwrap();
             assert_eq!(unsigned_bob["valid"], false);
             cellfall_string_free(unsigned_bob_ptr);
+
+            // H-10 & N-11: the signed DM-open export (behind Dart `openDirectMessage`) also refuses an unsigned DM.
+            // The unsigned sealer is test-only, so this negative lives here rather than in the Dart suite.
+            let unsigned_open_ptr = cellfall_open_signed_dm_utf8(
+                bob,
+                alice_ed.as_ptr(),
+                alice_x.as_ptr(),
+                unsigned_wire_ptr,
+            );
+            assert!(CStr::from_ptr(unsigned_open_ptr).to_bytes().is_empty());
+            cellfall_string_free(unsigned_open_ptr);
             cellfall_string_free(unsigned_wire_ptr);
 
             // Wrong sender keys (Mallory's keys passed for a frame whose header claims Alice) MUST fail DestinationId binding (`H-10`)!
@@ -1563,6 +1574,10 @@ mod tests {
 
             // M-04: Re-wrap the exact signed SOS payload in a new outer WireFrame with a new `packet_id` + valid 16-bit PoW!
             let orig_sos_frame = WireFrame::decode(&from_hex(&sos_hex_str).unwrap()).unwrap();
+            // N-15: SOS and announce builders stamp the shared mesh-core hop limits.
+            assert_eq!(orig_sos_frame.header.hop_limit, DEFAULT_SOS_HOP_LIMIT);
+            let orig_ann_frame = WireFrame::decode(&from_hex(&ann_hex_str).unwrap()).unwrap();
+            assert_eq!(orig_ann_frame.header.hop_limit, DEFAULT_CLIENT_HOP_LIMIT);
             let orig_sos_body = orig_sos_frame
                 .verify_pow(DEFAULT_PUBLIC_POW_BITS)
                 .unwrap()
@@ -1570,7 +1585,7 @@ mod tests {
             let mut replayed_sos_frame = WireFrame::new(
                 QoSClass::P0Sos,
                 FrameType::SosBroadcast,
-                7,
+                DEFAULT_SOS_HOP_LIMIT,
                 FrameFlags::NONE,
                 0,
                 DestinationId::BROADCAST,
@@ -1596,7 +1611,7 @@ mod tests {
             assert_eq!(replay_insp["error"], "replayed_sos_payload");
             cellfall_string_free(replay_insp_ptr);
 
-            // 4. Signed SMS v3 + 16-bit PoW (`P2-19`, `P2-L9`) & CustodySync (`§4 #12`)
+            // 4. Signed SMS v3 + 18-bit SMS PoW (`H-3`, `P2-19`, `P2-L9`) & CustodySync (`§4 #12`)
             let phone = CString::new("+15035550199").unwrap();
             let sms_body = CString::new("Safe in Portland").unwrap();
             let sms_ptr = cellfall_sign_sms_relay_json(alice, phone.as_ptr(), sms_body.as_ptr());
@@ -1604,6 +1619,21 @@ mod tests {
                 serde_json::from_str(&CStr::from_ptr(sms_ptr).to_string_lossy()).unwrap();
             assert_eq!(sms_val["type"], "tx_sms_relay");
             assert!(sms_val["powNonce"].is_u64());
+            // H-3: the mined nonce meets `DEFAULT_SMS_POW_BITS` over the exact signed transcript.
+            let sms_transcript = format!(
+                "cellfall.sms.v3:{}:{}:{}:{}:{}:{}",
+                sms_val["senderDestHex"].as_str().unwrap(),
+                sms_val["timestampS"].as_u64().unwrap(),
+                "+15035550199".len(),
+                "+15035550199",
+                "Safe in Portland".len(),
+                "Safe in Portland"
+            );
+            let sms_nonce = u32::try_from(sms_val["powNonce"].as_u64().unwrap()).unwrap();
+            assert!(
+                sms_pow_leading_zero_bits(&sms_transcript, sms_nonce)
+                    >= u32::from(DEFAULT_SMS_POW_BITS)
+            );
 
             let cs_ptr = cellfall_build_custody_sync_hex(alice);
             let cs_insp_ptr =
@@ -1637,6 +1667,114 @@ mod tests {
             cellfall_node_free(bob);
             cellfall_node_free(carol);
             cellfall_node_free(mallory);
+        }
+    }
+
+    #[test]
+    fn n10_sos_without_gps_fix_carries_unknown_coord_sentinel_on_both_axes() {
+        unsafe {
+            let alice = cellfall_node_new_random();
+            let bob = cellfall_node_new_random();
+            let empty = CString::new("").unwrap();
+            let note = CString::new("no fix").unwrap();
+            // Distinct battery values keep the three signed payloads distinct, so the M-04 payload-digest
+            // replay check (identical signed payloads are refused) does not mask the coordinate check.
+            for (battery, lat, lon) in [
+                (50u8, UNKNOWN_COORD_E6, UNKNOWN_COORD_E6),
+                (51u8, 45_523_064, UNKNOWN_COORD_E6),
+                (52u8, UNKNOWN_COORD_E6, -122_676_483),
+            ] {
+                let sos_ptr = cellfall_build_sos_hex(alice, 1, lat, lon, battery, note.as_ptr());
+                assert!(!sos_ptr.is_null());
+                assert!(!CStr::from_ptr(sos_ptr).to_bytes().is_empty());
+                let insp_ptr =
+                    cellfall_inspect_signed_frame_json(bob, sos_ptr, empty.as_ptr(), empty.as_ptr());
+                let insp: serde_json::Value =
+                    serde_json::from_str(&CStr::from_ptr(insp_ptr).to_string_lossy()).unwrap();
+                assert_eq!(insp["valid"], true, "{insp}");
+                assert_eq!(insp["latE6"], i64::from(UNKNOWN_COORD_E6));
+                assert_eq!(insp["lonE6"], i64::from(UNKNOWN_COORD_E6));
+                cellfall_string_free(insp_ptr);
+                cellfall_string_free(sos_ptr);
+            }
+            cellfall_node_free(alice);
+            cellfall_node_free(bob);
+        }
+    }
+
+    #[test]
+    fn h8_ws_registration_signature_verifies_and_null_or_garbled_nonce_returns_empty() {
+        unsafe {
+            let alice = cellfall_node_new_random();
+            let bob = cellfall_node_new_random();
+            let alice_id = &(*alice).identity;
+            let alice_dest = alice_id.destination_id();
+            let alice_ed = alice_id.ed25519_public_bytes();
+            let alice_x = alice_id.x25519_public_bytes();
+            let bob_id = &(*bob).identity;
+            let bob_dest = bob_id.destination_id();
+
+            let nonce: [u8; WS_REGISTRATION_NONCE_LEN] = rand::random();
+            let nonce_c = CString::new(to_hex(&nonce)).unwrap();
+            let sig_ptr = cellfall_sign_ws_registration_hex(alice, nonce_c.as_ptr());
+            assert!(!sig_ptr.is_null());
+            let sig_hex = CStr::from_ptr(sig_ptr).to_string_lossy().into_owned();
+            cellfall_string_free(sig_ptr);
+            assert_eq!(sig_hex.len(), 128);
+            assert!(sig_hex
+                .bytes()
+                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+            let mut sig = [0u8; 64];
+            sig.copy_from_slice(&from_hex(&sig_hex).unwrap());
+
+            // The export signs exactly what mesh-core signs, and the gateway-side verifier accepts it.
+            assert_eq!(sig, alice_id.sign_ws_registration(&nonce));
+            assert_eq!(
+                verify_ws_registration(&alice_dest, &alice_ed, &alice_x, &nonce, &sig),
+                Ok(())
+            );
+
+            // The proof is bound to this connection's nonce and to the signer's own DestinationId.
+            let mut other_nonce = nonce;
+            other_nonce[0] ^= 0x01;
+            assert!(
+                verify_ws_registration(&alice_dest, &alice_ed, &alice_x, &other_nonce, &sig)
+                    .is_err()
+            );
+            assert!(verify_ws_registration(&bob_dest, &alice_ed, &alice_x, &nonce, &sig).is_err());
+
+            // Null or malformed inputs return the empty string (never a null pointer).
+            let null_nonce_ptr = cellfall_sign_ws_registration_hex(alice, ptr::null());
+            assert!(!null_nonce_ptr.is_null());
+            assert!(CStr::from_ptr(null_nonce_ptr).to_bytes().is_empty());
+            cellfall_string_free(null_nonce_ptr);
+
+            let null_handle_ptr = cellfall_sign_ws_registration_hex(ptr::null(), nonce_c.as_ptr());
+            assert!(!null_handle_ptr.is_null());
+            assert!(CStr::from_ptr(null_handle_ptr).to_bytes().is_empty());
+            cellfall_string_free(null_handle_ptr);
+
+            let malformed_nonces: [String; 6] = [
+                String::new(),
+                "zz".repeat(16),
+                "g".repeat(32),
+                "00".repeat(15),
+                "00".repeat(17),
+                "0".repeat(31),
+            ];
+            for bad in &malformed_nonces {
+                let bad_c = CString::new(bad.as_str()).unwrap();
+                let bad_ptr = cellfall_sign_ws_registration_hex(alice, bad_c.as_ptr());
+                assert!(!bad_ptr.is_null());
+                assert!(
+                    CStr::from_ptr(bad_ptr).to_bytes().is_empty(),
+                    "malformed nonce {bad:?} must not be signed"
+                );
+                cellfall_string_free(bad_ptr);
+            }
+
+            cellfall_node_free(alice);
+            cellfall_node_free(bob);
         }
     }
 }

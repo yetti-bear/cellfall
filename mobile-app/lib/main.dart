@@ -52,7 +52,9 @@ class _CellFallAppState extends State<CellFallApp> {
   bool _seniorMode = false;
   bool _daylightTheme = false;
   bool _extraLargeText = false;
-  bool _sosConfirmGuard = false;
+  // M-14: the 2-step SOS confirmation is on by default in both General-Public and Senior-First modes and is
+  // independent of Senior Mode; only the user's own Settings switch turns it off.
+  bool _sosConfirmGuard = true;
   bool _showAdvancedRf = false;
 
   void _setSeniorMode(bool enabled) {
@@ -60,7 +62,6 @@ class _CellFallAppState extends State<CellFallApp> {
       _seniorMode = enabled;
       _daylightTheme = enabled;
       _extraLargeText = enabled;
-      _sosConfirmGuard = enabled;
     });
   }
 
@@ -172,6 +173,9 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
   int _tabIndex = 0;
   int _selectedContactIdx = 0;
   bool _showHelpConfirm = false;
+  int _pendingConfirmTriageCode = 1;
+  String _pendingConfirmHeadline = 'URGENT MEDICAL HELP NEEDED AT MY HOME';
+  String _pendingConfirmButtonLabel = 'Send Urgent Medical Alert';
   String? _latestConfirmationBanner;
   bool _physicalButtonDrillTested = false;
 
@@ -205,23 +209,23 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
     }
   }
 
-  void _restoreFromPhraseAfterVaultError() {
+  bool _restoreInFlight = false;
+
+  /// M-05: Restore goes through `MeshTransportController.restoreFromPhraseAndroidAware`, which seals the restored
+  /// seed in the AndroidKeyStore vault BEFORE writing any state and fails closed (nothing saved) if sealing fails.
+  Future<void> _restoreFromPhraseAfterVaultError() async {
     final phrase = _recoveryPhraseCtrl.text.trim();
-    if (phrase.isEmpty) return;
+    if (phrase.isEmpty || _restoreInFlight) return;
+    _restoreInFlight = true;
     try {
-      final restoredBridge = CellFallMeshBridge(
-        transferPhrase: phrase,
-        restoreFromPhraseOnly: true,
+      final restoredBridge =
+          await MeshTransportController.restoreFromPhraseAndroidAware(
+        phrase: phrase,
+        stateFile: widget.persistenceFile,
       );
-      if (widget.persistenceFile != null) {
-        MeshLocalStore.saveState(
-          stateFile: widget.persistenceFile!,
-          seedHex: restoredBridge.localNode.seedHex,
-          transferPhrase: restoredBridge.localNode.transferPhrase,
-          announceSeq: restoredBridge.localNode.announceSeq,
-          pendingOutbox: const <PendingDtnOutboxItem>[],
-          omitPlaintextSeed: Platform.isAndroid,
-        );
+      if (!mounted) {
+        restoredBridge.dispose();
+        return;
       }
       final restoredTransport = MeshTransportController(
         bridge: restoredBridge,
@@ -236,11 +240,20 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
             TextEditingController(text: restoredTransport.relayWsUrl);
         _corruptVaultError = null;
       });
+    } on CorruptNodeStateException catch (e) {
+      // M-05: Sealing the restored seed failed — nothing was written; stay on the vault-error screen.
+      if (!mounted) return;
+      setState(() {
+        _corruptVaultError = e.message;
+      });
     } catch (_) {
+      if (!mounted) return;
       setState(() {
         _corruptVaultError =
             'Invalid 24-word recovery phrase (or 12-word transfer phrase). Check spelling and try again.';
       });
+    } finally {
+      _restoreInFlight = false;
     }
   }
 
@@ -350,7 +363,7 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
               const SizedBox(height: 12),
               ElevatedButton(
                 key: const Key('btn-restore-corrupt-vault'),
-                onPressed: _restoreFromPhraseAfterVaultError,
+                onPressed: () => unawaited(_restoreFromPhraseAfterVaultError()),
                 child: const Text('Restore My Identity'),
               ),
             ],
@@ -466,8 +479,27 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
                   height: 62,
                   child: ElevatedButton.icon(
                     key: const Key('btn-need-help'),
-                    onPressed: () =>
-                        setState(() => _showHelpConfirm = !_showHelpConfirm),
+                    onPressed: () {
+                      if (!widget.sosConfirmGuard) {
+                        _broadcastTriage(
+                          triageCode: 1,
+                          headline: 'URGENT MEDICAL HELP NEEDED AT MY HOME',
+                        );
+                        return;
+                      }
+                      setState(() {
+                        if (_showHelpConfirm && _pendingConfirmTriageCode == 1) {
+                          _showHelpConfirm = false;
+                        } else {
+                          _pendingConfirmTriageCode = 1;
+                          _pendingConfirmHeadline =
+                              'URGENT MEDICAL HELP NEEDED AT MY HOME';
+                          _pendingConfirmButtonLabel =
+                              'Send Urgent Medical Alert';
+                          _showHelpConfirm = true;
+                        }
+                      });
+                    },
                     icon: const Icon(Icons.health_and_safety_outlined),
                     label: const Text('I Need Help'),
                   ),
@@ -493,7 +525,12 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
                 key: const Key('btn-pub-medical'),
                 onPressed: () {
                   if (widget.sosConfirmGuard) {
-                    setState(() => _showHelpConfirm = true);
+                    setState(() {
+                      _pendingConfirmTriageCode = 1;
+                      _pendingConfirmHeadline = 'URGENT MEDICAL SOS';
+                      _pendingConfirmButtonLabel = 'Send Urgent Medical Alert';
+                      _showHelpConfirm = true;
+                    });
                   } else {
                     _broadcastTriage(
                       triageCode: 1,
@@ -506,10 +543,21 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
               ),
               OutlinedButton.icon(
                 key: const Key('btn-pub-hazard'),
-                onPressed: () => _broadcastTriage(
-                  triageCode: 2,
-                  headline: 'HAZARD / ROAD BLOCKED nearby',
-                ),
+                onPressed: () {
+                  if (widget.sosConfirmGuard) {
+                    setState(() {
+                      _pendingConfirmTriageCode = 2;
+                      _pendingConfirmHeadline = 'HAZARD / ROAD BLOCKED nearby';
+                      _pendingConfirmButtonLabel = 'Send Hazard Alert';
+                      _showHelpConfirm = true;
+                    });
+                  } else {
+                    _broadcastTriage(
+                      triageCode: 2,
+                      headline: 'HAZARD / ROAD BLOCKED nearby',
+                    );
+                  }
+                },
                 icon: const Icon(Icons.warning_amber_rounded, size: 18),
                 label: const Text('Hazard'),
               ),
@@ -553,10 +601,10 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
                   ElevatedButton(
                     key: const Key('btn-confirm-medical'),
                     onPressed: () => _broadcastTriage(
-                      triageCode: 1,
-                      headline: 'URGENT MEDICAL HELP NEEDED AT MY HOME',
+                      triageCode: _pendingConfirmTriageCode,
+                      headline: _pendingConfirmHeadline,
                     ),
-                    child: const Text('Send Urgent Medical Alert'),
+                    child: Text(_pendingConfirmButtonLabel),
                   ),
                   TextButton(
                     key: const Key('btn-cancel-medical'),

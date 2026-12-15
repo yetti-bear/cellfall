@@ -75,25 +75,6 @@
           <span>Medical issue, medicine, water, or urgent assistance</span>
         </button>
       </div>
-
-      <!-- 2-Step Accidental-Tap Confirmation Panel (Active by default when 2-Step SOS Guard is enabled, M-14) -->
-      <div id="help-confirm-panel" class="confirm-box hidden" role="region" aria-labelledby="confirm-prompt-title">
-        <strong id="confirm-prompt-title">Please confirm your emergency alert (prevents accidental taps):</strong>
-        <div class="confirm-actions">
-          <button id="btn-confirm-medical" class="btn-danger-confirm" type="button">
-            Send Urgent Medical SOS
-          </button>
-          <button id="btn-confirm-hazard" type="button">
-            Send Hazard / Road Blocked Alert
-          </button>
-          <button id="btn-confirm-supplies" type="button">
-            Need Medicine, Water, or Check-In
-          </button>
-          <button id="btn-cancel-help" type="button">
-            Cancel (Pressed by Mistake)
-          </button>
-        </div>
-      </div>
     </section>
 
     <!-- CONTACTS & MESSAGING -->
@@ -212,7 +193,7 @@
         <div>
           <strong style="font-size:1rem;display:block;">Senior-First Mode</strong>
           <span style="font-size:0.85rem;color:var(--muted);font-weight:500;display:block;margin-top:3px;">
-            Simplified 2-button check-in, larger print, Daylight High-Contrast colors (reduces glare/haloing), 2-step accidental-tap SOS guard, and voice Read Aloud buttons.
+            Simplified 2-button check-in, larger print, Daylight High-Contrast colors (reduces glare/haloing), and voice Read Aloud buttons.
           </span>
         </div>
         <input id="chk-senior-mode" type="checkbox" />
@@ -236,10 +217,9 @@
           </select>
         </div>
 
-        <label class="inline-toggle" for="chk-sos-confirm">
-          <input id="chk-sos-confirm" type="checkbox" />
-          <span>Require 2-step confirmation before sending SOS alerts</span>
-        </label>
+        <p style="font-size:0.8rem;color:var(--muted);margin:0;">
+          Medical SOS and hazard alerts always ask for a second confirmation tap.
+        </p>
 
         <label class="inline-toggle" for="chk-read-aloud">
           <input id="chk-read-aloud" type="checkbox" />
@@ -265,6 +245,27 @@
           <span style="font-size:0.8rem;color:var(--muted);">Setting up a phone for an older family member?</span>
           <button id="btn-copy-senior-link" class="btn-utility" type="button">Copy Pre-Enabled Senior Link</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- M-14: 2-step SOS confirmation, a modal dialog in both General-Public and Senior-First modes -->
+  <div id="help-confirm-panel" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-prompt-title">
+    <div class="modal-card confirm-box">
+      <strong id="confirm-prompt-title">Please confirm your emergency alert (prevents accidental taps):</strong>
+      <div class="confirm-actions">
+        <button id="btn-confirm-medical" class="btn-danger-confirm" type="button">
+          Send Urgent Medical SOS
+        </button>
+        <button id="btn-confirm-hazard" type="button">
+          Send Hazard / Road Blocked Alert
+        </button>
+        <button id="btn-confirm-supplies" type="button">
+          Need Medicine, Water, or Check-In
+        </button>
+        <button id="btn-cancel-help" type="button">
+          Cancel (Pressed by Mistake)
+        </button>
       </div>
     </div>
   </div>

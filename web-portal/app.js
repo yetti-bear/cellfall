@@ -18,12 +18,15 @@
   const IDB_VERSION = 1;
   const PBKDF2_ITERATIONS = 210000;
   const MAX_PINNED_PEERS = 256;
+  // N-10: SOS latitude/longitude sentinel (`i32::MIN`) for "no GPS fix"; never send 0,0 (a real location).
+  const UNKNOWN_COORD_E6 = -2147483648;
+  // H-8: domain string the gateway's `welcome` frame must carry for the registration-signature scheme.
+  const WS_REG_DOMAIN = "cellfall.ws.reg.v1";
 
   const defaultSettings = {
     seniorMode: false,
     textSize: "standard",
     theme: "modern-dark",
-    sosConfirm: true,
     readAloud: false,
     displayName: "Household Node",
   };
@@ -33,6 +36,7 @@
     mem: null,
     idb: null,
     defaultPowBits: 16,
+    smsPowBits: 18, // H-3: replaced at WASM init by `wasm_default_sms_pow_bits()` (DEFAULT_SMS_POW_BITS)
     wireHeaderLen: 48,
     deliveryAckLen: 152,
     seed32: new Uint8Array(32),
@@ -63,6 +67,10 @@
     batteryVolts: null, // P2-04: null unless real hardware telemetry or explicit demoMode!
     activeRepeaters: 0,
     ws: null,
+    // H-8: per-connection registration state; both are tied to the socket object they were obtained on.
+    wsAuthNonceHex: "",
+    wsAuthSocket: null,
+    wsRegisteredSocket: null,
     wsReconnectMs: 1500,
     wsReconnectTimer: null,
     operatorOpen: false,
@@ -302,12 +310,8 @@
       applySeed32InMemory(seedBytes);
       state.transferPhrase = encode24WordPhraseFromSeed(state.seed32);
       document.getElementById("quick-seed-display").textContent = state.transferPhrase;
-      sendWs({
-        type: "register_portal_client",
-        destHex: state.destHex,
-        ed25519Hex: bytesToHex(state.edPub),
-        x25519Hex: bytesToHex(state.xPub),
-      });
+      // H-8: re-register the unlocked identity, signed over this connection's welcome nonce (no-op until held).
+      registerPortalClient();
       setVaultStatus(
         `✓ Unlocked PBKDF2 identity vault -> Dest ${state.destHex.slice(0, 12)}...`,
         "var(--green)"
@@ -427,7 +431,8 @@
   }
 
   async function flushPersistentOutbox() {
-    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    // H-8: the gateway closes any socket that relays traffic before a signed registration, so flush only then.
+    if (!wsReady()) return;
     const queued = await idbGetAll("outbox");
     queued.sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
     for (const entry of queued) {
@@ -437,7 +442,7 @@
         continue;
       }
       if (entry.payloadObj) {
-        state.ws.send(JSON.stringify(entry.payloadObj));
+        sendWs(entry.payloadObj);
       }
     }
   }
@@ -487,12 +492,10 @@
     if (enabled) {
       state.settings.textSize = "large";
       state.settings.theme = "daylight";
-      state.settings.sosConfirm = true;
       state.settings.readAloud = true;
     } else {
       state.settings.textSize = "standard";
       state.settings.theme = "modern-dark";
-      state.settings.sosConfirm = false;
       state.settings.readAloud = false;
     }
     if (persist) saveSettings();
@@ -548,10 +551,9 @@
     document.getElementById("chk-senior-mode").checked = Boolean(s.seniorMode);
     document.getElementById("setting-text-size").value = s.textSize;
     document.getElementById("setting-theme").value = s.theme;
-    document.getElementById("chk-sos-confirm").checked = Boolean(s.sosConfirm);
     document.getElementById("chk-read-aloud").checked = Boolean(s.readAloud);
 
-    document.getElementById("help-confirm-panel").classList.add("hidden");
+    // M-14: the SOS confirmation dialog is closed only through closeConfirmPanel(), never by a settings refresh.
     renderPeers();
     if (state.selectedPeerId) {
       selectPeer(state.selectedPeerId);
@@ -617,7 +619,7 @@
     try {
       navigator.geolocation.getCurrentPosition(
         (pos) => {
-          // Euclidean 0.01-deg (~1.1 km) coarsening matching `mesh_core::wire::coarsen_coord_e6` (`§4 #5`)
+          // Per-axis 0.01-deg (~1.1 km) coarsening matching `mesh_core::wire::coarsen_coord_e6` (`§4 #5`)
           const latRaw = Math.round(pos.coords.latitude * 1e6);
           const lonRaw = Math.round(pos.coords.longitude * 1e6);
           state.cachedGeo = {
@@ -672,6 +674,7 @@
     state.wasm = instance.exports;
     state.mem = state.wasm.memory;
     state.defaultPowBits = state.wasm.wasm_default_pow_bits();
+    state.smsPowBits = state.wasm.wasm_default_sms_pow_bits();
     state.wireHeaderLen = state.wasm.wasm_wire_header_len();
     state.deliveryAckLen =
       typeof state.wasm.wasm_delivery_ack_len === "function"
@@ -772,12 +775,8 @@
       state.xPub = readSlice(xPtr, 32);
       state.transferPhrase = encode24WordPhraseFromSeed(state.seed32);
       document.getElementById("quick-seed-display").textContent = state.transferPhrase;
-      sendWs({
-        type: "register_portal_client",
-        destHex: state.destHex,
-        ed25519Hex: bytesToHex(state.edPub),
-        x25519Hex: bytesToHex(state.xPub),
-      });
+      // H-8: re-register the restored identity, signed over this connection's welcome nonce (no-op until held).
+      registerPortalClient();
       announceA11y(`Restored ${BRAND_NAME} mesh identity in session memory.`);
     } else {
       alert(`Invalid 24-word recovery phrase (or 12-word transfer phrase) for ${BRAND_NAME}.`);
@@ -803,25 +802,59 @@
     return sigHex;
   }
 
+  /// H-8: signs `"cellfall.ws.reg.v1" || nonce_16b || dest_16b` in WASM; returns 128 hex chars or "" on error.
+  function signWsRegistrationHex(nonceBytes) {
+    if (!state.wasm || nonceBytes.length !== 16) return "";
+    const seedPtr = allocWrite(state.seed32);
+    const noncePtr = allocWrite(nonceBytes);
+    const sigPtr = state.wasm.wasm_alloc(64);
+    const rc = state.wasm.wasm_sign_ws_registration(seedPtr, noncePtr, sigPtr);
+    const sigHex = rc === 0 ? bytesToHex(readSlice(sigPtr, 64)) : "";
+    state.wasm.wasm_free(seedPtr, 32);
+    state.wasm.wasm_free(noncePtr, 16);
+    state.wasm.wasm_free(sigPtr, 64);
+    return sigHex;
+  }
+
+  /// H-8: registers the current identity on the current socket, only once that socket's `welcome` nonce is held,
+  /// and always with `authSigHex`. There is no unsigned registration path. Returns true if the frame was sent.
+  function registerPortalClient() {
+    const ws = state.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    if (state.wsAuthSocket !== ws || !/^[0-9a-f]{32}$/.test(state.wsAuthNonceHex)) return false;
+    if (!/^[0-9a-f]{32}$/.test(state.destHex)) return false;
+    const authSigHex = signWsRegistrationHex(hexToBytes(state.wsAuthNonceHex));
+    if (!/^[0-9a-f]{128}$/.test(authSigHex)) return false;
+    ws.send(
+      JSON.stringify({
+        type: "register_portal_client",
+        destHex: state.destHex,
+        ed25519Hex: bytesToHex(state.edPub),
+        x25519Hex: bytesToHex(state.xPub),
+        authSigHex,
+      })
+    );
+    state.wsRegisteredSocket = ws;
+    return true;
+  }
+
+  /// H-8: true only for an open socket on which a signed registration has been sent.
+  function wsReady() {
+    return Boolean(
+      state.ws && state.ws.readyState === WebSocket.OPEN && state.wsRegisteredSocket === state.ws
+    );
+  }
+
+  /// H-3 & L-26: mines the SMS Micro-PoW at `state.smsPowBits` (DEFAULT_SMS_POW_BITS, 18) with the checked export
+  /// only. Returns the nonce, or null on any error, so a request is never sent with an unmined nonce.
   function mineSmsPowInWasm(transcript) {
     const msgBytes = new TextEncoder().encode(transcript);
     const msgPtr = allocWrite(msgBytes);
     const noncePtr = state.wasm.wasm_alloc(4);
-    let nonce = 0;
-    if (
-      typeof state.wasm.wasm_mine_sms_pow_checked === "function" &&
-      state.wasm.wasm_mine_sms_pow_checked(
-        msgPtr,
-        msgBytes.length,
-        state.defaultPowBits,
-        noncePtr
-      ) === 0
-    ) {
+    let nonce = null;
+    if (state.wasm.wasm_mine_sms_pow_checked(msgPtr, msgBytes.length, state.smsPowBits, noncePtr) === 0) {
       const nb = readSlice(noncePtr, 4);
       nonce = (nb[0] | (nb[1] << 8) | (nb[2] << 16) | (nb[3] << 24)) >>> 0;
-    } else {
-      nonce =
-        state.wasm.wasm_mine_sms_pow(msgPtr, msgBytes.length, state.defaultPowBits) >>> 0;
     }
     state.wasm.wasm_free(msgPtr, Math.max(msgBytes.length, 1));
     state.wasm.wasm_free(noncePtr, 4);
@@ -1016,7 +1049,7 @@
     if (peer.isOutOfTownSms) {
       banner.className = state.smsProviderReady ? "plain-banner-ok" : "plain-banner-warn";
       banner.textContent = state.smsProviderReady
-        ? `✓ Starlink 2-Way SMS Relay (${peer.smsPhone}) — Ed25519 + ${state.defaultPowBits}-bit PoW authenticated (${state.smsQuotaRemaining}/3 remaining this hour).`
+        ? `✓ Starlink 2-Way SMS Relay (${peer.smsPhone}) — Ed25519 + ${state.smsPowBits}-bit PoW authenticated (${state.smsQuotaRemaining}/3 remaining this hour).`
         : `⚠ No Carrier SMS Uplink Configured on Gateway — Direct mesh messages work, out-of-area SMS unavailable.`;
     } else if (verified) {
       banner.className = "plain-banner-ok";
@@ -1153,12 +1186,25 @@
       const nowS = Math.floor(Date.now() / 1000);
       const phoneByteLen = new TextEncoder().encode(cleanPhone).length;
       const bodyByteLen = new TextEncoder().encode(smsBody).length;
-      // P2-L9 & P2-19: Canonical length-prefixed `cellfall.sms.v3` transcript + 16-bit Micro-PoW!
+      // P2-L9, P2-19 & H-3: Canonical length-prefixed `cellfall.sms.v3` transcript + 18-bit SMS Micro-PoW.
       const transcript = `cellfall.sms.v3:${state.destHex}:${nowS}:${phoneByteLen}:${cleanPhone}:${bodyByteLen}:${smsBody}`;
       const powNonce = mineSmsPowInWasm(transcript);
+      if (powNonce === null) {
+        state.messages.push({
+          peerHex: peer.destHex,
+          direction: "out",
+          isBroadcast: false,
+          isSos: false,
+          deliveryStep: 1,
+          text,
+          plainStatus: "⚠ NOT SENT — SMS proof-of-work could not be computed in WASM (L-26).",
+        });
+        renderMessages();
+        return;
+      }
       const sigHex = signEd25519Utf8(transcript);
 
-      const wsOpen = state.ws && state.ws.readyState === WebSocket.OPEN;
+      const wsOpen = wsReady();
       state.messages.push({
         peerHex: peer.destHex,
         direction: "out",
@@ -1167,8 +1213,8 @@
         deliveryStep: 1,
         text,
         plainStatus: wsOpen
-          ? "Submitting Ed25519 + 16-bit PoW Starlink SMS request to gateway..."
-          : "⚠ NOT SENT — Gateway WebSocket disconnected (reconnect to send carrier SMS).",
+          ? `Submitting Ed25519 + ${state.smsPowBits}-bit PoW Starlink SMS request to gateway...`
+          : "⚠ NOT SENT — Gateway WebSocket not connected and registered (reconnect to send carrier SMS).",
       });
       renderMessages();
       sendWs({
@@ -1264,7 +1310,7 @@
     };
     await enqueuePersistentOutbox(`dm_${pktId}`, wsPayload);
 
-    const wsOpen = state.ws && state.ws.readyState === WebSocket.OPEN;
+    const wsOpen = wsReady();
     state.messages.push({
       packetId: pktId,
       wireHex,
@@ -1294,8 +1340,9 @@
     const outPtr = state.wasm.wasm_alloc(300);
     const nowS = Math.floor(Date.now() / 1000) >>> 0;
     const nonceSalt = randomU32();
-    const latE6 = state.cachedGeo ? state.cachedGeo.latE6 : 0;
-    const lonE6 = state.cachedGeo ? state.cachedGeo.lonE6 : 0;
+    // N-10: no GPS fix -> UNKNOWN_COORD_E6 on both axes (WASM keeps the sentinel and skips coarsening).
+    const latE6 = state.cachedGeo ? state.cachedGeo.latE6 : UNKNOWN_COORD_E6;
+    const lonE6 = state.cachedGeo ? state.cachedGeo.lonE6 : UNKNOWN_COORD_E6;
 
     const frameLen = state.wasm.wasm_build_sos_triage_frame(
       seedPtr,
@@ -1331,7 +1378,7 @@
       const wsPayload = { type: "tx_sos_frame", triageLabel: plainHeadline, note, wireHex };
       await enqueuePersistentOutbox(`sos_${pktId}`, wsPayload);
 
-      const wsOpen = state.ws && state.ws.readyState === WebSocket.OPEN;
+      const wsOpen = wsReady();
       const statusText = wsOpen
         ? `Saved in outbox & submitting signed P0 broadcast (${geoTag}) to 915 MHz relay...`
         : `Saved in persistent IndexedDB outbox — waiting for 915 MHz relay connection (${geoTag}).`;
@@ -1348,6 +1395,9 @@
       renderMessages();
       announceA11y(statusText);
       sendWs(wsPayload);
+    } else {
+      logWire(`P0_SOS frame build failed in WASM (rc=${frameLen}); nothing queued.`);
+      announceA11y("Emergency broadcast could not be built. Please try again.");
     }
   }
 
@@ -1473,20 +1523,22 @@
       return;
     }
     state.ws = ws;
+    // H-8: a new connection starts unauthenticated; registration waits for this socket's own `welcome`.
+    state.wsAuthNonceHex = "";
+    state.wsAuthSocket = null;
+    state.wsRegisteredSocket = null;
 
     ws.addEventListener("open", () => {
       state.wsReconnectMs = 1500;
       applySettingsToDom();
-      sendWs({
-        type: "register_portal_client",
-        destHex: state.destHex,
-        ed25519Hex: bytesToHex(state.edPub),
-        x25519Hex: bytesToHex(state.xPub),
-      });
-      flushPersistentOutbox();
     });
 
     ws.addEventListener("close", () => {
+      if (state.wsAuthSocket === ws) {
+        state.wsAuthNonceHex = "";
+        state.wsAuthSocket = null;
+      }
+      if (state.wsRegisteredSocket === ws) state.wsRegisteredSocket = null;
       applySettingsToDom();
       scheduleWsReconnect();
     });
@@ -1502,6 +1554,24 @@
       try {
         data = JSON.parse(ev.data);
       } catch (_) {
+        return;
+      }
+
+      if (data.type === "welcome") {
+        // H-8: one nonce per connection, from this socket only; register immediately once it is held.
+        if (ws !== state.ws || state.wsAuthSocket === ws) return;
+        const nonceHex = typeof data.authNonceHex === "string" ? data.authNonceHex : "";
+        if (data.regDomain !== WS_REG_DOMAIN || !/^[0-9a-f]{32}$/.test(nonceHex) || /^0+$/.test(nonceHex)) {
+          logWire("Gateway welcome rejected (bad registration nonce or domain); client stays unregistered.");
+          return;
+        }
+        state.wsAuthNonceHex = nonceHex;
+        state.wsAuthSocket = ws;
+        if (registerPortalClient()) {
+          flushPersistentOutbox();
+        } else {
+          logWire("Signed gateway registration unavailable; client stays unregistered.");
+        }
         return;
       }
 
@@ -1721,10 +1791,12 @@
     });
   }
 
+  /// H-8: relays traffic only after a signed registration on the current socket (registration itself is sent
+  /// by registerPortalClient()). Returns true if the frame was handed to the socket.
   function sendWs(obj) {
-    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-      state.ws.send(JSON.stringify(obj));
-    }
+    if (!wsReady()) return false;
+    state.ws.send(JSON.stringify(obj));
+    return true;
   }
 
   function escapeHtml(str) {
@@ -1754,10 +1826,54 @@
     selectPeer(`sms_${normalized}`);
   }
 
+  // M-14: while the SOS confirmation dialog is open, every other top-level element is `inert` + `aria-hidden`
+  // (the live region stays exposed so the confirmation prompt is still announced).
+  const confirmInertEls = [];
+  function setBackgroundInert(dialogEl, on) {
+    if (on) {
+      for (const el of Array.from(document.body.children)) {
+        if (el === dialogEl || el.id === "a11y-live-region" || el.tagName === "SCRIPT" || el.inert) continue;
+        el.inert = true;
+        el.setAttribute("aria-hidden", "true");
+        confirmInertEls.push(el);
+      }
+    } else {
+      while (confirmInertEls.length > 0) {
+        const el = confirmInertEls.pop();
+        el.inert = false;
+        el.removeAttribute("aria-hidden");
+      }
+    }
+  }
+
+  // M-14 & P2-43: keeps Tab / Shift+Tab focus cycling inside an open modal container.
+  function trapTabWithin(container, e) {
+    const focusables = container.querySelectorAll(
+      'button:not([disabled]), select:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    );
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (!container.contains(document.activeElement)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    } else if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  /// M-14: opens the two-step SOS confirmation as a true modal dialog (both General-Public and Senior-First modes).
   function openConfirmPanel(triggerEl, focusButtonId) {
     const panel = document.getElementById("help-confirm-panel");
-    state.lastConfirmTrigger = triggerEl || document.activeElement;
-    panel.classList.remove("hidden");
+    if (panel.classList.contains("hidden")) {
+      state.lastConfirmTrigger = triggerEl || document.activeElement;
+      panel.classList.remove("hidden");
+      setBackgroundInert(panel, true);
+    }
     announceA11y("Please confirm your emergency alert or press Escape to cancel.");
     const target = document.getElementById(focusButtonId || "btn-confirm-medical");
     if (target) target.focus();
@@ -1767,7 +1883,9 @@
     const panel = document.getElementById("help-confirm-panel");
     const wasOpen = !panel.classList.contains("hidden");
     panel.classList.add("hidden");
-    if (restoreFocus && wasOpen && state.lastConfirmTrigger && typeof state.lastConfirmTrigger.focus === "function") {
+    if (!wasOpen) return;
+    setBackgroundInert(panel, false);
+    if (restoreFocus && state.lastConfirmTrigger && typeof state.lastConfirmTrigger.focus === "function") {
       state.lastConfirmTrigger.focus();
     }
   }
@@ -1799,32 +1917,28 @@
       if (e.target === modal) closeSettingsModal();
     });
 
-    // M-14 & P2-43: Keyboard Escape close + modal focus trap (`Tab` / `Shift+Tab`)
+    // M-14: clicking the SOS confirmation backdrop cancels it and returns focus to the opener.
+    const confirmPanel = document.getElementById("help-confirm-panel");
+    confirmPanel.addEventListener("click", (e) => {
+      if (e.target === confirmPanel) closeConfirmPanel(true);
+    });
+
+    // M-14 & P2-43: Keyboard Escape close + modal focus traps (`Tab` / `Shift+Tab`); the SOS dialog is topmost.
     document.addEventListener("keydown", (e) => {
+      const confirmOpen = !confirmPanel.classList.contains("hidden");
       if (e.key === "Escape") {
-        if (!modal.classList.contains("hidden")) {
-          e.preventDefault();
-          closeSettingsModal();
-          return;
-        }
-        const confirmPanel = document.getElementById("help-confirm-panel");
-        if (confirmPanel && !confirmPanel.classList.contains("hidden")) {
+        if (confirmOpen) {
           e.preventDefault();
           closeConfirmPanel(true);
+        } else if (!modal.classList.contains("hidden")) {
+          e.preventDefault();
+          closeSettingsModal();
         }
-      } else if (e.key === "Tab" && !modal.classList.contains("hidden")) {
-        const focusables = modal.querySelectorAll(
-          'button:not([disabled]), select:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
-        );
-        if (focusables.length === 0) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault();
-          first.focus();
+      } else if (e.key === "Tab") {
+        if (confirmOpen) {
+          trapTabWithin(confirmPanel, e);
+        } else if (!modal.classList.contains("hidden")) {
+          trapTabWithin(modal, e);
         }
       }
     });
@@ -1840,11 +1954,6 @@
     });
     document.getElementById("setting-theme").addEventListener("change", (e) => {
       state.settings.theme = e.target.value;
-      saveSettings();
-      applySettingsToDom();
-    });
-    document.getElementById("chk-sos-confirm").addEventListener("change", (e) => {
-      state.settings.sosConfirm = e.target.checked;
       saveSettings();
       applySettingsToDom();
     });
@@ -1906,20 +2015,12 @@
       closeConfirmPanel(false);
       sendSosTriage(0, "SAFE at current location", false);
     });
+    // M-14: Medical SOS and Hazard alerts always take the two-step modal confirmation, in every mode.
     document.getElementById("btn-pub-medical").addEventListener("click", (e) => {
-      if (state.settings.sosConfirm) {
-        openConfirmPanel(e.currentTarget, "btn-confirm-medical");
-      } else {
-        sendSosTriage(1, "URGENT MEDICAL SOS", true);
-      }
+      openConfirmPanel(e.currentTarget, "btn-confirm-medical");
     });
-    // M-14: Hazard broadcast respects 2-step confirmation guard identically to Medical SOS!
     document.getElementById("btn-pub-hazard").addEventListener("click", (e) => {
-      if (state.settings.sosConfirm) {
-        openConfirmPanel(e.currentTarget, "btn-confirm-hazard");
-      } else {
-        sendSosTriage(2, "HAZARD / ROAD BLOCKED nearby", true);
-      }
+      openConfirmPanel(e.currentTarget, "btn-confirm-hazard");
     });
     document.getElementById("btn-pub-shelter").addEventListener("click", () => {
       closeConfirmPanel(false);
@@ -1937,15 +2038,15 @@
       closeConfirmPanel(true);
     });
     document.getElementById("btn-confirm-medical").addEventListener("click", () => {
-      closeConfirmPanel(false);
+      closeConfirmPanel(true);
       sendSosTriage(1, "URGENT MEDICAL HELP NEEDED AT MY ADDRESS", true);
     });
     document.getElementById("btn-confirm-hazard").addEventListener("click", () => {
-      closeConfirmPanel(false);
+      closeConfirmPanel(true);
       sendSosTriage(2, "HAZARD / ROAD BLOCKED nearby", true);
     });
     document.getElementById("btn-confirm-supplies").addEventListener("click", () => {
-      closeConfirmPanel(false);
+      closeConfirmPanel(true);
       sendSosTriage(2, "Need medicine, water, or a neighbor check-in", true);
     });
 

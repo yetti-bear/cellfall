@@ -42,7 +42,12 @@ fn splitmix64(mut x: u64) -> u64 {
 }
 
 /// Symmetric deterministic spatial log-normal shadowing `X_sigma ~ N(0, sigma^2)` (`sigma = 6.0 dB`)
-/// keyed by `(sim_seed, min(a, b), max(a, b))` so static terrain reciprocity holds (`E-04`).
+/// keyed by `(sim_seed, min(a, b), max(a, b))` so static terrain reciprocity holds (`E-04`, `E12`).
+///
+/// `E12` bound rationale (`±18.0 dB` = `±3σ`, covering `99.73%` of `N(0, 6²)`): truncates only the
+/// `0.135%` extreme upper/lower static terrain tails so macro-shadowing never yields non-physical
+/// free-space super-gain (`< -18 dB` static obstacle loss at `1 km`), while per-packet fast multipath
+/// nulls remain completely unclamped in [`per_packet_fading_db`] (`Rician K = 4.5`).
 pub fn symmetric_shadowing_db(sim_seed: u64, idx_a: usize, idx_b: usize) -> f64 {
     if idx_a == idx_b {
         return 0.0;
@@ -67,9 +72,24 @@ pub const HALF_DUPLEX_TURNAROUND_US: u64 = 1_500;
 /// Imperfect CAD preamble-lock latency (`1.5 ms`): two transmitters starting within `< 1.5 ms` cannot carrier-sense each other (`EV-5`).
 pub const CAD_BLIND_WINDOW_US: u64 = 1_500;
 
+/// Numeric sanity cap (dB) on `per_packet_fading_db` (`E12`). It is never binding: the Box-Muller
+/// radius is bounded by `sqrt(-2 ln(1 / (2^53 + 1))) ~= 8.57`, so the largest reachable normalized
+/// Rician power is `(sqrt(4.5/5.5) + 8.57 * sqrt(1/11))^2 ~= 12.2` (`~ +10.9 dB`). It only guards
+/// downstream pruning against a non-finite value; it does not reshape the distribution.
+pub const FADING_UPPER_SANITY_CAP_DB: f64 = 11.0;
+
+/// Pruning margin (dB) for callers that skip a fading evaluation when even the largest possible
+/// constructive fade cannot change the outcome. Must stay `> FADING_UPPER_SANITY_CAP_DB` so cached and
+/// uncached physics remain identical.
+pub const FADING_PRUNE_MARGIN_DB: f64 = FADING_UPPER_SANITY_CAP_DB + 0.1;
+
 /// Deterministic per-packet Rician complex-envelope multipath fading (`K = 4.5` linear, unit mean power, `E12` / `EV-4`)
 /// keyed by `(sim_seed, tx_idx, rx_idx, packet_time_us)`:
 /// `P = (sqrt(K/(K+1)) + sigma * N1)^2 + (sigma * N2)^2` with `sigma = sqrt(1 / (2*(K+1)))`, converted via `10 * log10(P)`.
+///
+/// `E12` invariant: the lower tail is NOT clamped. Deep fades below `-10 dB` occur at the analytic
+/// Rician rate (`P[P < 0.1] ~= 1.25 %` for `K = 4.5`). `f64::MIN_POSITIVE` only guards `log10(0)`
+/// (an exact-zero envelope, probability ~0); it changes no finite sample.
 pub fn per_packet_fading_db(sim_seed: u64, tx_idx: usize, rx_idx: usize, time_us: u64) -> f64 {
     if time_us == 0 || tx_idx == rx_idx {
         return 0.0;
@@ -92,8 +112,8 @@ pub fn per_packet_fading_db(sim_seed: u64, tx_idx: usize, rx_idx: usize, time_us
     let scatter_sigma = (1.0 / (2.0 * (k_factor + 1.0))).sqrt();
     let i_comp = los_amp + scatter_sigma * n1;
     let q_comp = scatter_sigma * n2;
-    let power_linear = (i_comp * i_comp + q_comp * q_comp).max(0.10);
-    (10.0 * power_linear.log10()).clamp(-10.0, 5.5)
+    let power_linear = (i_comp * i_comp + q_comp * q_comp).max(f64::MIN_POSITIVE);
+    (10.0 * power_linear.log10()).min(FADING_UPPER_SANITY_CAP_DB)
 }
 
 /// Distance-dependent 2.4 GHz BLE packet-delivery probability (`1.0` <= 15m, decaying to `0.78` at 55m, `0.0` > 55m, `EV-7`).
@@ -162,6 +182,11 @@ pub fn compute_lora_link_at(
     let path_loss_db = pl_1km_db + 10.0 * exponent * dist_km.log10() + shadow_db - fast_fade_db;
     let rssi_dbm = tx_power_dbm + tx_ant_dbi + rx_ant_dbi - path_loss_db;
     let noise_floor_dbm = receiver_noise_floor_dbm(modulation);
+    // `E12` bound rationale (`-30..=+20 dB` `i8` register range): models the Semtech SX1262 `GetPacketStatus`
+    // `SnrPkt` status byte passed to `MeshRouter::handle_incoming`. Demodulation survival always checks
+    // unrounded `f64` `signal_rssi >= min_rssi` and `sinr_f >= min_snr` (`-10.5 dB` for `DTS_SF9_500K`,
+    // `19.5 dB` above `-30 dB`) BEFORE quantizing `snr_db`, and router SNR gates (`-5..=+1 dB`) and contention
+    // buckets (`<= +12 dB`) saturate well below `+20 dB`, so this `i8` clamp never admits an inaudible frame.
     let snr_db = (rssi_dbm - noise_floor_dbm).round().clamp(-30.0, 20.0) as i8;
     (rssi_dbm, snr_db)
 }
@@ -309,8 +334,8 @@ pub fn survives_capture_effect_cached(
     let min_rssi = noise_floor + min_snr;
 
     let base_sig = static_rssi_row[target.tx_idx];
-    // Since `per_packet_fading_db` <= +5.5 dB, prune pairs that can never cross `min_rssi`.
-    if base_sig + 5.6 < min_rssi {
+    // Since `per_packet_fading_db <= FADING_UPPER_SANITY_CAP_DB`, prune pairs that can never cross `min_rssi`.
+    if base_sig + FADING_PRUNE_MARGIN_DB < min_rssi {
         return None;
     }
     let signal_rssi =
@@ -335,9 +360,9 @@ pub fn survives_capture_effect_cached(
         }
         if other.start_us < target.end_us && target.start_us < other.end_us {
             let base_int = static_rssi_row[other.tx_idx];
-            if base_int + 5.6 > -142.0 {
-                let int_rssi = base_int
-                    + per_packet_fading_db(sim_seed, other.tx_idx, rx_idx, other.start_us);
+            if base_int + FADING_PRUNE_MARGIN_DB > -142.0 {
+                let int_rssi =
+                    base_int + per_packet_fading_db(sim_seed, other.tx_idx, rx_idx, other.start_us);
                 co_sf_mw += dbm_to_mw(int_rssi);
             }
         }
@@ -451,5 +476,177 @@ mod tests {
             }
         }
     }
-}
 
+    /// `E12`: the unclamped `K = 4.5` Rician draw must reproduce the analytic deep-fade tail
+    /// (`P[< -10 dB] = 1.253 %`, `P[< -15 dB] = 0.254 %`) and unit mean power, and must never exceed
+    /// the numeric sanity cap. A `-10 dB` floor (pre-`E12`) would make both tail counts zero.
+    #[test]
+    fn unclamped_rician_fading_reproduces_deep_fade_tail() {
+        let mut draws = 0usize;
+        let mut below_10db = 0usize;
+        let mut below_15db = 0usize;
+        let mut mean_linear = 0.0_f64;
+        let mut min_db = f64::INFINITY;
+        let mut max_db = f64::NEG_INFINITY;
+        for seed in [10101u64, 40404, 80808] {
+            for tx in 0..8usize {
+                for rx in 0..8usize {
+                    if tx == rx {
+                        continue;
+                    }
+                    for k in 1..=1500u64 {
+                        let fade_db = per_packet_fading_db(seed, tx, rx, k * 1000 + 37);
+                        assert!(fade_db.is_finite(), "non-finite fade at seed={seed}");
+                        draws += 1;
+                        if fade_db < -10.0 {
+                            below_10db += 1;
+                        }
+                        if fade_db < -15.0 {
+                            below_15db += 1;
+                        }
+                        mean_linear += 10.0_f64.powf(fade_db / 10.0);
+                        min_db = min_db.min(fade_db);
+                        max_db = max_db.max(fade_db);
+                    }
+                }
+            }
+        }
+        assert_eq!(draws, 252_000);
+        let frac_10 = below_10db as f64 / draws as f64;
+        let frac_15 = below_15db as f64 / draws as f64;
+        mean_linear /= draws as f64;
+        assert!(
+            (0.0100..=0.0155).contains(&frac_10),
+            "P[fade < -10 dB] = {frac_10:.5} outside the K=4.5 Rician band (analytic 0.01253)"
+        );
+        assert!(
+            (0.0015..=0.0040).contains(&frac_15),
+            "P[fade < -15 dB] = {frac_15:.5} outside the K=4.5 Rician band (analytic 0.00254)"
+        );
+        assert!(
+            min_db < -20.0,
+            "lower tail still truncated: min = {min_db:.2} dB"
+        );
+        assert!(
+            max_db <= FADING_UPPER_SANITY_CAP_DB,
+            "max fade {max_db:.2} dB above cap"
+        );
+        assert!(
+            (0.98..=1.02).contains(&mean_linear),
+            "mean normalized power {mean_linear:.4} must stay ~1.0"
+        );
+        // Degenerate inputs stay exactly neutral.
+        assert_eq!(per_packet_fading_db(10101, 3, 3, 1_000), 0.0);
+        assert_eq!(per_packet_fading_db(10101, 1, 2, 0), 0.0);
+    }
+
+    /// `E12`: with the deep-fade tail unclamped and the prune margin raised to
+    /// `FADING_PRUNE_MARGIN_DB`, the cached fast path must still match the uncached physics on
+    /// sensitivity-edge links (static RSSI within a few dB of `-122 dBm`) across many packet times,
+    /// and fading must actually flip the edge link between decoded and lost.
+    #[test]
+    fn cached_capture_effect_matches_uncached_on_sensitivity_edge_links() {
+        let mod_cfg = LoRaModulation::DTS_SF9_500K;
+        let mk = |x_m: f64, y_m: f64, elevation_m: f64, role: NodeRole| NodePosition {
+            x_m,
+            y_m,
+            elevation_m,
+            role,
+        };
+        let positions = vec![
+            mk(0.0, 0.0, 26.0, NodeRole::SolarRepeater),
+            mk(420.0, 180.0, 24.0, NodeRole::SolarRepeater),
+            mk(980.0, -310.0, 6.0, NodeRole::PortalRelay),
+            mk(1500.0, 600.0, 25.0, NodeRole::SolarRepeater),
+            mk(5200.0, 900.0, 26.0, NodeRole::SolarRepeater),
+            mk(7400.0, -1300.0, 9.0, NodeRole::PortalRelay),
+        ];
+        let dummy = WireFrame::new(
+            QoSClass::P1Verified,
+            FrameType::UnicastData,
+            6,
+            FrameFlags::NONE,
+            0,
+            DestinationId([1; 16]),
+            DestinationId([2; 16]),
+            7,
+            vec![0xAA; 24],
+        )
+        .unwrap();
+
+        for seed in [10101u64, 40404, 80808] {
+            let static_rows: Vec<Vec<f64>> = (0..positions.len())
+                .map(|rx_idx| {
+                    (0..positions.len())
+                        .map(|tx_idx| {
+                            compute_lora_link_at(
+                                seed,
+                                tx_idx,
+                                &positions[tx_idx],
+                                rx_idx,
+                                &positions[rx_idx],
+                                mod_cfg,
+                                0,
+                            )
+                            .0
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut edge_decoded = 0usize;
+            let mut edge_lost = 0usize;
+            for k in 0..600u64 {
+                let start_us = 100_000 + k * 7_919;
+                for target_tx in [0usize, 4] {
+                    let target = AirPacket {
+                        tx_idx: target_tx,
+                        start_us,
+                        end_us: start_us + 80_000,
+                        frame: dummy.clone(),
+                    };
+                    let interferer = AirPacket {
+                        tx_idx: 3,
+                        start_us: start_us + 40_000,
+                        end_us: start_us + 110_000,
+                        frame: dummy.clone(),
+                    };
+                    for overlapping in [Vec::new(), vec![&interferer]] {
+                        for (rx_idx, static_row) in static_rows.iter().enumerate() {
+                            let uncached = survives_capture_effect(
+                                seed,
+                                &target,
+                                &overlapping,
+                                &positions,
+                                rx_idx,
+                                mod_cfg,
+                            );
+                            let cached = survives_capture_effect_cached(
+                                seed,
+                                &target,
+                                &overlapping,
+                                static_row,
+                                rx_idx,
+                                mod_cfg,
+                            );
+                            assert_eq!(
+                                uncached, cached,
+                                "mismatch seed={seed} tx={target_tx} rx={rx_idx} t={start_us}"
+                            );
+                            if target_tx == 4 && rx_idx == 5 && overlapping.is_empty() {
+                                if cached.is_some() {
+                                    edge_decoded += 1;
+                                } else {
+                                    edge_lost += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                edge_decoded > 0 && edge_lost > 0,
+                "edge link must be flipped by fading (seed={seed}, decoded={edge_decoded}, lost={edge_lost})"
+            );
+        }
+    }
+}

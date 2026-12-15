@@ -589,6 +589,13 @@ input[type="text"] {
   padding: 20px;
 }
 
+/* M-14: SOS confirmation dialog keeps its amber warning styling inside the modal card. */
+.modal-card.confirm-box {
+  margin-top: 0;
+  background: var(--amber-bg);
+  border: 2.5px solid var(--amber-border);
+}
+
 .modal-header {
   display: flex;
   align-items: center;

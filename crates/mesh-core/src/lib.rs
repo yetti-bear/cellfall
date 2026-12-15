@@ -31,6 +31,10 @@ pub const WIFI_P2P_MESH_PORT: u16 = 19150;
 /// Default IPv4 host of a Pocket & Home Relay (`Heltec V3` `"Emergency-Text-Network"` AP).
 pub const RELAY_CAPTIVE_HOST: &str = "192.168.4.1";
 
+/// Single Captive-Portal `Content-Security-Policy` value served by both `mesh-gateway` and the
+/// `node-esp32s3-portal` Heltec HTTP handler (`L-01`, `P2-12`).
+pub const CAPTIVE_PORTAL_CSP_VALUE: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
 
 /// Transport link tier determining MTU, fragmentation ceiling, and QoS admission rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

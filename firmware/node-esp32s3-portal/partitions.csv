@@ -1,0 +1,10 @@
+# CellFall™ ESP32-S3 Heltec V3 / V3.2 Flash Partition Table (NEW-FW-1, NEW-FW-4)
+# Keeps cf_epoch_a (sector 1020), cf_epoch_b (sector 1021), and write-once cf_identity (sector 1022)
+# strictly outside the factory application partition on 4 MB and 8 MB ESP32-S3FN8 flash chips.
+# Name,       Type, SubType, Offset,   Size,     Flags
+nvs,          data, nvs,     0x9000,   0x6000,
+phy_init,     data, phy,     0xf000,   0x1000,
+factory,      app,  factory, 0x10000,  0x3E0000,
+cf_epoch_a,   data, undefined, 0x3FC000, 0x1000,
+cf_epoch_b,   data, undefined, 0x3FD000, 0x1000,
+cf_identity,  data, undefined, 0x3FE000, 0x1000,

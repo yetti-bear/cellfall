@@ -37,12 +37,6 @@ typedef _SealDmDart = ffi.Pointer<Utf8> Function(
   int,
 );
 
-typedef _OpenDmNative = ffi.Pointer<Utf8> Function(
-  ffi.Pointer<ffi.Void>,
-  ffi.Pointer<Utf8>,
-  ffi.Pointer<Utf8>,
-);
-
 typedef _OpenSignedDmNative = ffi.Pointer<Utf8> Function(
   ffi.Pointer<ffi.Void>,
   ffi.Pointer<Utf8>,
@@ -82,12 +76,6 @@ typedef _BuildCustodySyncNative = ffi.Pointer<Utf8> Function(
   ffi.Pointer<ffi.Void>,
 );
 
-typedef _InspectFrameNative = ffi.Pointer<Utf8> Function(
-  ffi.Pointer<ffi.Void>,
-  ffi.Pointer<Utf8>,
-  ffi.Pointer<Utf8>,
-);
-
 typedef _InspectSignedFrameNative = ffi.Pointer<Utf8> Function(
   ffi.Pointer<ffi.Void>,
   ffi.Pointer<Utf8>,
@@ -112,6 +100,12 @@ typedef _SignSmsRelayNative = ffi.Pointer<Utf8> Function(
   ffi.Pointer<Utf8>,
 );
 
+/// `char *cellfall_sign_ws_registration_hex(const FfiNodeHandle *handle, const char *nonce_hex)` (`H-8`).
+typedef _SignWsRegistrationNative = ffi.Pointer<Utf8> Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<Utf8>,
+);
+
 typedef _VerifyBulletinNative = ffi.Pointer<Utf8> Function(
   ffi.Pointer<Utf8>,
   ffi.Pointer<Utf8>,
@@ -132,6 +126,9 @@ const int kDefaultWifiP2pPort = 19150;
 const String kDefaultRelayHost = '192.168.4.1';
 /// Maximum UTF-8 plaintext bytes per KCI-signed single LoRa frame (`48B hdr + 116B signed AEAD + 4B PoW + 52B = 220B`).
 const int kMaxSignedLoraPlaintextBytes = 52;
+/// Domain separator of the gateway WebSocket registration signature; must equal the `welcome` frame's
+/// `regDomain` and `mesh_core::crypto::WS_REGISTRATION_DOMAIN` (`H-8`).
+const String kWsRegistrationDomain = 'cellfall.ws.reg.v1';
 
 class NodeIdentityInfo {
   final String brandName;
@@ -174,20 +171,20 @@ class CellFallMeshBridge {
   ffi.DynamicLibrary? _lib;
   ffi.Pointer<ffi.Void>? _handle;
 
+  ffi.DynamicLibrary get rawLibraryForTest => _lib!;
+
   _NodeFreeDart? _nodeFree;
   _NodeInfoNative? _nodeInfo;
   _StrFreeDart? _strFree;
-  _SealDmDart? _sealDm;
   _SealDmDart? _sealSignedDm;
-  _OpenDmNative? _openDm;
   _OpenSignedDmNative? _openSignedDm;
   _BuildAnnounceDart? _buildAnnounce;
   _BuildSosDart? _buildSos;
   _BuildCustodySyncNative? _buildCustodySync;
-  _InspectFrameNative? _inspectFrame;
   _InspectSignedFrameNative? _inspectSignedFrame;
   _VerifyPeerBindingDart? _verifyPeerBinding;
   _SignSmsRelayNative? _signSmsRelay;
+  _SignWsRegistrationNative? _signWsRegistration;
   _VerifyBulletinNative? _verifyBulletin;
   _VerifyDeliveryAckNative? _verifyDeliveryAck;
 
@@ -201,11 +198,18 @@ class CellFallMeshBridge {
     bool restoreFromPhraseOnly = false,
     bool allowCandidateFallback = true,
   }) {
+    final envPath = Platform.environment['CELLFALL_FFI_LIB']?.trim();
     final candidates = <String>[
       if (explicitLibraryPath != null) explicitLibraryPath,
+      if ((explicitLibraryPath == null || allowCandidateFallback) &&
+          envPath != null &&
+          envPath.isNotEmpty)
+        envPath,
       if (explicitLibraryPath == null || allowCandidateFallback) ...<String>[
         '../target/release/libmesh_ffi.so',
         '../target/debug/libmesh_ffi.so',
+        'target/release/libmesh_ffi.so',
+        'target/debug/libmesh_ffi.so',
         'libmesh_ffi.so',
       ],
     ];
@@ -227,7 +231,7 @@ class CellFallMeshBridge {
 
     if (_lib == null) {
       throw StateError(
-        'Native libmesh_ffi.so unavailable — refusing insecure plaintext or static-key fallback.',
+        'Native libmesh_ffi.so unavailable — set CELLFALL_FFI_LIB or build mesh-ffi; refusing insecure fallback.',
       );
     }
 
@@ -244,12 +248,9 @@ class CellFallMeshBridge {
         .lookupFunction<_NodeInfoNative, _NodeInfoNative>('cellfall_node_info_json');
     _strFree =
         _lib!.lookupFunction<_StrFreeNative, _StrFreeDart>('cellfall_string_free');
-    _sealDm =
-        _lib!.lookupFunction<_SealDmNative, _SealDmDart>('cellfall_seal_dm_hex');
+    // H-10 & N-11: legacy unsigned DM seal/open/inspect exports no longer ship in `libmesh_ffi`.
     _sealSignedDm = _lib!.lookupFunction<_SealDmNative, _SealDmDart>(
         'cellfall_seal_signed_dm_hex');
-    _openDm =
-        _lib!.lookupFunction<_OpenDmNative, _OpenDmNative>('cellfall_open_dm_utf8');
     _openSignedDm = _lib!.lookupFunction<_OpenSignedDmNative,
         _OpenSignedDmNative>('cellfall_open_signed_dm_utf8');
     _buildAnnounce = _lib!.lookupFunction<_BuildAnnounceNative, _BuildAnnounceDart>(
@@ -258,14 +259,14 @@ class CellFallMeshBridge {
         _lib!.lookupFunction<_BuildSosNative, _BuildSosDart>('cellfall_build_sos_hex');
     _buildCustodySync = _lib!.lookupFunction<_BuildCustodySyncNative,
         _BuildCustodySyncNative>('cellfall_build_custody_sync_hex');
-    _inspectFrame = _lib!.lookupFunction<_InspectFrameNative, _InspectFrameNative>(
-        'cellfall_inspect_frame_json');
     _inspectSignedFrame = _lib!.lookupFunction<_InspectSignedFrameNative,
         _InspectSignedFrameNative>('cellfall_inspect_signed_frame_json');
     _verifyPeerBinding = _lib!.lookupFunction<_VerifyPeerBindingNative,
         _VerifyPeerBindingDart>('cellfall_verify_peer_binding');
     _signSmsRelay = _lib!.lookupFunction<_SignSmsRelayNative, _SignSmsRelayNative>(
         'cellfall_sign_sms_relay_json');
+    _signWsRegistration = _lib!.lookupFunction<_SignWsRegistrationNative,
+        _SignWsRegistrationNative>('cellfall_sign_ws_registration_hex');
     _verifyBulletin = _lib!.lookupFunction<_VerifyBulletinNative,
         _VerifyBulletinNative>('cellfall_verify_bulletin_json');
     _verifyDeliveryAck = _lib!.lookupFunction<_VerifyDeliveryAckNative,
@@ -276,13 +277,29 @@ class CellFallMeshBridge {
         transferPhrase.trim().isNotEmpty) {
       final pPtr = transferPhrase.trim().toNativeUtf8();
       final restored = nodeFromPhrase(pPtr);
-      calloc.free(pPtr);
       if (restored.address == 0) {
+        calloc.free(pPtr);
         throw ArgumentError(
           'Invalid 24-word recovery phrase or 12-word transfer phrase passed to CellFallMeshBridge',
         );
       }
-      _handle = restored;
+      if (announceSeqFloor > 1) {
+        _handle = restored;
+        final tmpInfo = _readNodeInfo();
+        _nodeFree!(restored);
+        final seedPtr = tmpInfo.seedHex.toNativeUtf8();
+        final elevated =
+            nodeFromSeedAndPhrase(seedPtr, pPtr, announceSeqFloor);
+        calloc.free(seedPtr);
+        calloc.free(pPtr);
+        if (elevated.address == 0) {
+          throw StateError('Failed to apply announceSeqFloor on restored phrase');
+        }
+        _handle = elevated;
+      } else {
+        calloc.free(pPtr);
+        _handle = restored;
+      }
     } else if (seedHex != null && seedHex.trim().isNotEmpty) {
       final seedPtr = seedHex.trim().toNativeUtf8();
       final phrasePtr = (transferPhrase != null && transferPhrase.trim().isNotEmpty)
@@ -411,28 +428,6 @@ class CellFallMeshBridge {
     return ok == 1;
   }
 
-  String sealDirectMessage({
-    required String recipientDestHex,
-    required String recipientX25519Hex,
-    required String plaintext,
-    int qosLevel = 1,
-  }) {
-    _ensureActive();
-    final dstPtr = recipientDestHex.toNativeUtf8();
-    final rxPtr = recipientX25519Hex.toNativeUtf8();
-    final ptPtr = plaintext.toNativeUtf8();
-    final outPtr = _sealDm!(_handle!, dstPtr, rxPtr, ptPtr, qosLevel);
-    final hex = outPtr.toDartString();
-    _strFree!(outPtr);
-    calloc.free(dstPtr);
-    calloc.free(rxPtr);
-    calloc.free(ptPtr);
-    if (hex.isEmpty) {
-      throw ArgumentError('Native mesh-ffi rejected sealDirectMessage parameters');
-    }
-    return hex;
-  }
-
   String sealSignedDirectMessage({
     required String recipientDestHex,
     required String recipientX25519Hex,
@@ -466,7 +461,6 @@ class CellFallMeshBridge {
     if (senderEd25519Hex.trim().isEmpty) {
       throw StateError('H-10: senderEd25519Hex is required for KCI-signed DM verification');
     }
-    final _ = _openDm;
     final sedPtr = senderEd25519Hex.toNativeUtf8();
     final sxPtr = senderX25519Hex.toNativeUtf8();
     final wfPtr = wireFrameHex.toNativeUtf8();
@@ -529,7 +523,8 @@ class CellFallMeshBridge {
     return hex;
   }
 
-  /// Builds an Ed25519-signed + 16-bit Micro-PoW `tx_sms_relay` WebSocket payload (`cellfall.sms.v3`, `P2-19`, `P2-L9`).
+  /// Builds an Ed25519-signed `tx_sms_relay` WebSocket payload (`cellfall.sms.v3`) whose SMS-relay Micro-PoW
+  /// the native layer mines at `mesh_core::crypto::DEFAULT_SMS_POW_BITS` (18 bits, `H-3`, `P2-19`, `P2-L9`).
   String buildSignedSmsRelayJson({
     required String toPhone,
     required String body,
@@ -543,6 +538,22 @@ class CellFallMeshBridge {
     calloc.free(phonePtr);
     calloc.free(bodyPtr);
     return jsonStr;
+  }
+
+  static final RegExp _wsRegistrationSigPattern = RegExp(r'^[0-9a-f]{128}$');
+
+  /// Signs the gateway WebSocket registration challenge `"cellfall.ws.reg.v1" || nonce_16b || dest_16b`
+  /// with this node's Ed25519 identity key (`H-8`). `authNonceHex` is the 32-hex-char nonce from the
+  /// current connection's `welcome` frame. Returns the 128-lowercase-hex `authSigHex`, or `null` when the
+  /// native layer refuses the nonce (not hex, or not exactly 16 bytes); on `null` no registration may be sent.
+  String? signWsRegistrationHex({required String authNonceHex}) {
+    _ensureActive();
+    final noncePtr = authNonceHex.trim().toNativeUtf8();
+    final outPtr = _signWsRegistration!(_handle!, noncePtr);
+    final sigHex = outPtr.toDartString();
+    _strFree!(outPtr);
+    calloc.free(noncePtr);
+    return _wsRegistrationSigPattern.hasMatch(sigHex) ? sigHex : null;
   }
 
   /// Verifies a `SignedBulletin v2` against a pinned gateway Ed25519 public key and returns ONLY
@@ -605,32 +616,6 @@ class CellFallMeshBridge {
     _strFree!(outPtr);
     calloc.free(wfPtr);
     calloc.free(sedPtr);
-    calloc.free(sxPtr);
-    return jsonDecode(rawJson) as Map<String, dynamic>;
-  }
-
-  /// Decodes, verifies PoW/signature BEFORE dedup/self-echo (`H-7`), and decrypts inbound `WireFrame`s.
-  /// When `knownSenderEd25519Hex` is supplied (or `requireKciSigned` is true), enforces KCI-signed DMs (`H-10`).
-  Map<String, dynamic> inspectFrame({
-    required String wireFrameHex,
-    String knownSenderEd25519Hex = '',
-    String knownSenderX25519Hex = '',
-    bool requireKciSigned = false,
-  }) {
-    if (requireKciSigned || knownSenderEd25519Hex.isNotEmpty) {
-      return inspectSignedFrame(
-        wireFrameHex: wireFrameHex,
-        knownSenderEd25519Hex: knownSenderEd25519Hex,
-        knownSenderX25519Hex: knownSenderX25519Hex,
-      );
-    }
-    _ensureActive();
-    final wfPtr = wireFrameHex.toNativeUtf8();
-    final sxPtr = knownSenderX25519Hex.toNativeUtf8();
-    final outPtr = _inspectFrame!(_handle!, wfPtr, sxPtr);
-    final rawJson = outPtr.toDartString();
-    _strFree!(outPtr);
-    calloc.free(wfPtr);
     calloc.free(sxPtr);
     return jsonDecode(rawJson) as Map<String, dynamic>;
   }

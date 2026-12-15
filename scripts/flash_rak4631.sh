@@ -9,15 +9,17 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MOUNT_OR_FLAG="${1:-auto}"
 FW_DIR="${ROOT_DIR}/firmware/node-nrf52-solar"
-OUT_DIR="${ROOT_DIR}/target/uf2"
+# Lx-5: UF2/flat-binary output goes to the cargo target dir (`$CARGO_TARGET_DIR/uf2`), never into the source tree.
+OUT_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}/uf2"
 BIN_OUT="${OUT_DIR}/cellfall_rak4631_solar.bin"
 UF2_OUT="${OUT_DIR}/cellfall_rak4631_solar.uf2"
 
 echo "=== [1/3] Running CellFall™ RAK4631 (nRF52840 + SX1262 + Schmitt Solar + QSPI DTN) BSP Unit Tests ==="
-cargo test --manifest-path "${FW_DIR}/Cargo.toml"
+cargo test --locked --manifest-path "${FW_DIR}/Cargo.toml"
 
 echo "=== [2/3] Cross-Compiling Bare-Metal ARM Cortex-M4F ELF via build.rs (thumbv7em-none-eabihf, App Base 0x00026000) ==="
 cargo build \
+  --locked \
   --manifest-path "${FW_DIR}/Cargo.toml" \
   --bin rak4631_solar \
   --target thumbv7em-none-eabihf \
@@ -70,7 +72,7 @@ if e_type != 2 or e_machine != 40:
 # 2. Extract all loadable PT_LOAD segments by physical flash LMA (p_paddr) — equivalent to `objcopy -O binary`
 PT_LOAD = 1
 APP_BASE = 0x00026000
-APP_FLASH_CEILING = 0x000E4000  # Preserves 0x000E4000..0x000ED000 for NVMC DTN Ring + TRNG salt!
+APP_FLASH_CEILING = 0x000E2000  # N-7 / NEW-FW-9: preserves 0x000E2000..0x000ED000 for Boot Epoch Page B + NVMC DTN ring + salt page + Boot Epoch Page A
 
 segments = []
 saw_sram_relocated_data = False
@@ -82,7 +84,7 @@ for i in range(e_phnum):
     if p_type == PT_LOAD and p_filesz > 0:
         if not (APP_BASE <= p_paddr < APP_FLASH_CEILING):
             raise SystemExit(
-                f"FATAL (D-01): PT_LOAD segment LMA 0x{p_paddr:08x} outside RAK4631 app flash [0x26000..0xE4000)!"
+                f"FATAL (D-01): PT_LOAD segment LMA 0x{p_paddr:08x} outside RAK4631 app flash [0x26000..0xE3000)!"
             )
         if 0x20006000 <= p_vaddr < 0x20040000:
             saw_sram_relocated_data = True

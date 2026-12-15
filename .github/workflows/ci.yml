@@ -26,6 +26,12 @@ jobs:
             echo "ERROR: Prohibited simulator cross-router oracle state peek detected in crates/mesh-sim/!"
             exit 1
           fi
+          # Secondary type-boundary check (E11): only crates/mesh-sim/src/node_store.rs may name the
+          # router store or reach router internals; scenario code acts as one node at a time.
+          if grep -rnE --include='*.rs' --exclude='node_store.rs' '\brouters\b|\bMeshRouter\b|\.identity\(\)|\.routes\b|\blookup_route\b|\.dtn\b|\.airtime\b|\bverified_neighbors\b|\bis_verified_(1hop_neighbor|source)\b|\bpending_fallbacks\b' crates/mesh-sim/ | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
+            echo "ERROR: Router store or router internals referenced outside crates/mesh-sim/src/node_store.rs!"
+            exit 1
+          fi
       - name: Install Xtensa ESP32-S3 Rust Toolchain & espflash
         run: |
           cargo install espup espflash --locked
@@ -34,27 +40,27 @@ jobs:
         run: ./web-portal/build_portal.sh
       - name: Run Core, Gateway, FFI, WASM, & Firmware Unit Tests
         run: |
-          cargo test -p mesh-core -p mesh-gateway -p mesh-ffi -p mesh-wasm
-          cargo test --manifest-path firmware/hal-sx1262/Cargo.toml
-          cargo test --manifest-path firmware/node-nrf52-solar/Cargo.toml
-          cargo test --manifest-path firmware/node-esp32s3-portal/Cargo.toml
+          cargo test --locked -p mesh-core -p mesh-gateway -p mesh-ffi -p mesh-wasm
+          cargo test --locked --manifest-path firmware/hal-sx1262/Cargo.toml
+          cargo test --locked --manifest-path firmware/node-nrf52-solar/Cargo.toml
+          cargo test --locked --manifest-path firmware/node-esp32s3-portal/Cargo.toml
       - name: Verify Heltec V3 (Xtensa ESP32-S3 0xE9 Image) & RAK4631 (Plain Cargo ELF + UF2) Firmware Packaging
         run: |
           source "${HOME}/export-esp.sh"
-          (cd firmware/node-nrf52-solar && cargo build --release --target thumbv7em-none-eabihf)
+          (cd firmware/node-nrf52-solar && cargo build --locked --release --target thumbv7em-none-eabihf)
           python3 -c 'import struct; d=open("firmware/node-nrf52-solar/target/thumbv7em-none-eabihf/release/rak4631_solar","rb").read(); e=struct.unpack_from("<I",d,24)[0]; assert e >= 0x26000, f"Invalid ELF entry {hex(e)}"'
           ./scripts/flash_heltec_v3.sh --check-only
           ./scripts/flash_rak4631.sh --check-only
-          cargo check --manifest-path firmware/hal-sx1262/Cargo.toml --target thumbv7em-none-eabihf
+          cargo check --locked --manifest-path firmware/hal-sx1262/Cargo.toml --target thumbv7em-none-eabihf
       - name: Run 1,000-Node RF Outage SLO Benchmark & Multi-Seed Robustness Tests
         run: |
-          cargo test --release -p mesh-sim
-          cargo run --release -p mesh-sim -- --scenario all --assert-slos
+          cargo test --locked --release -p mesh-sim
+          cargo run --locked --release -p mesh-sim -- --scenario all --assert-slos
       - name: Install Flutter SDK
         uses: subosito/flutter-action@v2
         with:
           channel: stable
-      - name: Verify Native FFI, Flutter Analyze, & 7-Test Transport Suite
+      - name: Verify Native FFI, Flutter Analyze, & Transport Suite
         run: |
-          cargo build --release -p mesh-ffi
+          cargo build --locked --release -p mesh-ffi
           cd mobile-app && flutter pub get && flutter analyze && flutter test

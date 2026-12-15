@@ -1,3 +1,4 @@
+mod node_store;
 mod rf_channel;
 mod scenarios;
 
@@ -6,12 +7,30 @@ use scenarios::{
     ScenarioReport,
 };
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
+/// `N-13`: every argument must be recognised; anything else exits with status `2` and this line.
+const USAGE: &str = "usage: mesh-sim [--scenario <metro-1000|dtn-blackout-sleep|spam-flood-attack|island-wormhole|all>] [--assert-slos] [--help]";
+
+/// Scenario names accepted by `--scenario` (`N-13`).
+const SCENARIOS: [&str; 5] = [
+    "metro-1000",
+    "dtn-blackout-sleep",
+    "spam-flood-attack",
+    "island-wormhole",
+    "all",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliCommand {
+    Help,
+    Run { target: String, assert_slos: bool },
+}
+
+/// `N-13`: parses `args` (without the program name). Unknown flags, a `--scenario` without a value and
+/// unknown scenario names are errors, which `main` reports with `USAGE` and exit status `2`.
+fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
     let mut target = "all".to_string();
     let mut assert_slos = false;
-
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--scenario" if i + 1 < args.len() => {
@@ -21,10 +40,38 @@ fn main() {
             "--assert-slos" => {
                 assert_slos = true;
             }
-            _ => {}
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            // Also reached by a trailing `--scenario` with no value.
+            other => return Err(format!("unknown or incomplete argument '{other}'")),
         }
         i += 1;
     }
+    if !SCENARIOS.contains(&target.as_str()) {
+        return Err(format!("unknown scenario '{target}'"));
+    }
+    Ok(CliCommand::Run {
+        target,
+        assert_slos,
+    })
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (target, assert_slos) = match parse_cli(&args) {
+        Ok(CliCommand::Help) => {
+            println!("{USAGE}");
+            return;
+        }
+        Ok(CliCommand::Run {
+            target,
+            assert_slos,
+        }) => (target, assert_slos),
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    };
 
     let mut reports: Vec<ScenarioReport> = Vec::new();
     match target.as_str() {
@@ -32,15 +79,11 @@ fn main() {
         "dtn-blackout-sleep" => reports.push(run_dtn_blackout_sleep()),
         "spam-flood-attack" => reports.push(run_spam_flood_attack()),
         "island-wormhole" => reports.push(run_island_wormhole()),
-        "all" => {
+        _ => {
             reports.push(run_metro_1000());
             reports.push(run_dtn_blackout_sleep());
             reports.push(run_spam_flood_attack());
             reports.push(run_island_wormhole());
-        }
-        other => {
-            eprintln!("Unknown scenario: {other}");
-            std::process::exit(2);
         }
     }
 
@@ -90,5 +133,48 @@ fn main() {
     if assert_slos && !all_passed {
         eprintln!("ERROR: One or more simulation SLOs failed!");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn n13_unknown_or_incomplete_arguments_are_rejected() {
+        for bad in [
+            &["--bogus"][..],
+            &["--assert-slo"][..],
+            &["--scenario"][..],
+            &["--assert-slos", "--scenario"][..],
+            &["--scenario", "metro-1000", "extra"][..],
+            &["--scenario", "metro-2000"][..],
+        ] {
+            assert!(parse_cli(&args(bad)).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn n13_known_arguments_parse() {
+        assert_eq!(
+            parse_cli(&[]),
+            Ok(CliCommand::Run {
+                target: "all".into(),
+                assert_slos: false
+            })
+        );
+        assert_eq!(
+            parse_cli(&args(&["--scenario", "spam-flood-attack", "--assert-slos"])),
+            Ok(CliCommand::Run {
+                target: "spam-flood-attack".into(),
+                assert_slos: true
+            })
+        );
+        assert_eq!(parse_cli(&args(&["--help"])), Ok(CliCommand::Help));
+        assert_eq!(parse_cli(&args(&["-h", "--bogus"])), Ok(CliCommand::Help));
     }
 }

@@ -2,14 +2,39 @@ use std::alloc::{alloc, dealloc, Layout};
 use std::slice;
 
 use mesh_core::crypto::{
-    compute_destination_id, open_message, open_signed_message, seal_message, seal_signed_message,
+    compute_destination_id, open_signed_message, seal_signed_message, verify_ws_registration,
     IdentityKeypair, PhoneAttestationCert, SignedBulletin, DEFAULT_PUBLIC_POW_BITS,
+    DEFAULT_SMS_POW_BITS, SMS_POW_DOMAIN, WS_REGISTRATION_NONCE_LEN,
 };
+// N-11: the legacy unsigned DM seal/open are compiled for unit tests only, never into the shipped cdylib.
+#[cfg(test)]
+use mesh_core::crypto::{open_message, seal_message};
 use mesh_core::dtn::{CustodySyncRequest, DeliveryAckReceipt};
 use mesh_core::wire::{
     coarsen_coord_e6, DestinationId, FrameFlags, FrameHeader, FrameType, QoSClass, TriageCheckIn,
-    TriageCode, WireFrame, HEADER_LEN,
+    TriageCode, WireFrame, DEFAULT_CLIENT_HOP_LIMIT, DEFAULT_SOS_HOP_LIMIT, HEADER_LEN,
 };
+
+/// Sentinel `lat_e6` / `lon_e6` (`i32::MIN`) for an SOS check-in sent without a GPS fix, so `(0, 0)` never reads
+/// as a real fix at Null Island (`N-10`). Shared with the FFI and firmware through `mesh_core::wire` (`L-16`).
+pub use mesh_core::wire::UNKNOWN_COORD_E6;
+
+/// Largest accepted `|lat_e6|` (`90.000000 deg`) and `|lon_e6|` (`180.000000 deg`) for a real fix. Bounding the
+/// input keeps `coarsen_coord_e6` clear of `i32` overflow under `overflow-checks = true` (`N-10`).
+const MAX_ABS_LAT_E6: u32 = 90_000_000;
+const MAX_ABS_LON_E6: u32 = 180_000_000;
+
+/// Coarsens a real fix to the `0.01 deg` grid, or maps a fix with either axis equal to `UNKNOWN_COORD_E6` to
+/// `(UNKNOWN_COORD_E6, UNKNOWN_COORD_E6)` without coarsening it. `None` for an out-of-range coordinate (`N-10`).
+fn sos_coords_e6(lat_e6: i32, lon_e6: i32) -> Option<(i32, i32)> {
+    if lat_e6 == UNKNOWN_COORD_E6 || lon_e6 == UNKNOWN_COORD_E6 {
+        return Some((UNKNOWN_COORD_E6, UNKNOWN_COORD_E6));
+    }
+    if lat_e6.unsigned_abs() > MAX_ABS_LAT_E6 || lon_e6.unsigned_abs() > MAX_ABS_LON_E6 {
+        return None;
+    }
+    Some((coarsen_coord_e6(lat_e6), coarsen_coord_e6(lon_e6)))
+}
 
 #[no_mangle]
 pub extern "C" fn wasm_alloc(size: usize) -> *mut u8 {
@@ -35,6 +60,13 @@ pub unsafe extern "C" fn wasm_free(ptr: *mut u8, size: usize) {
 #[no_mangle]
 pub extern "C" fn wasm_default_pow_bits() -> u8 {
     DEFAULT_PUBLIC_POW_BITS
+}
+
+/// Exports the SMS-relay Micro-PoW difficulty (`mesh_core::crypto::DEFAULT_SMS_POW_BITS`, `18` bits) that
+/// `app.js` mines at, so the portal never drifts below the gateway's floor (`H-3`).
+#[no_mangle]
+pub extern "C" fn wasm_default_sms_pow_bits() -> u8 {
+    DEFAULT_SMS_POW_BITS
 }
 
 /// Exports the `Wire v2` header length (`48` bytes).
@@ -234,8 +266,80 @@ pub unsafe extern "C" fn wasm_sign_ed25519(
     0
 }
 
+/// Signs the gateway WebSocket registration challenge (`H-8`): Ed25519 over
+/// `"cellfall.ws.reg.v1" || nonce_16b || dest_16b` (`50 B`, `mesh_core::crypto::ws_registration_signing_body`)
+/// via `IdentityKeypair::sign_ws_registration`, where `dest` is the `DestinationId` of the identity derived from
+/// `seed32` and `nonce16` is the `authNonceHex` of the current connection's gateway `welcome` frame.
+///
+/// Returns `0` and writes the 64-byte signature to `out_sig64_ptr`; `-1` for a null pointer; `-2` for an
+/// all-zero nonce (an unset challenge, never issued by the gateway CSPRNG). Nothing is written on error.
+#[no_mangle]
+pub unsafe extern "C" fn wasm_sign_ws_registration(
+    seed32_ptr: *const u8,
+    nonce16_ptr: *const u8,
+    out_sig64_ptr: *mut u8,
+) -> i32 {
+    if seed32_ptr.is_null() || nonce16_ptr.is_null() || out_sig64_ptr.is_null() {
+        return -1;
+    }
+    let mut nonce = [0u8; WS_REGISTRATION_NONCE_LEN];
+    nonce.copy_from_slice(slice::from_raw_parts(
+        nonce16_ptr,
+        WS_REGISTRATION_NONCE_LEN,
+    ));
+    if nonce == [0u8; WS_REGISTRATION_NONCE_LEN] {
+        return -2;
+    }
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(slice::from_raw_parts(seed32_ptr, 32));
+    let id = IdentityKeypair::from_seed(seed);
+    let sig = id.sign_ws_registration(&nonce);
+    slice::from_raw_parts_mut(out_sig64_ptr, 64).copy_from_slice(&sig);
+    0
+}
+
+/// Verifies a WebSocket registration proof with `mesh_core::crypto::verify_ws_registration` (`H-8`):
+/// `0` when `compute_destination_id(ed, x) == dest` and `sig64` is a strict Ed25519 signature over
+/// `"cellfall.ws.reg.v1" || nonce_16b || dest_16b`; `-1` for a null pointer; `-2` for any other failure.
+/// Exported for the `verify_wasm.mjs` release-artifact gate (`E9`); `app.js` never calls it.
+#[no_mangle]
+pub unsafe extern "C" fn wasm_verify_ws_registration(
+    dest16_ptr: *const u8,
+    ed32_ptr: *const u8,
+    x32_ptr: *const u8,
+    nonce16_ptr: *const u8,
+    sig64_ptr: *const u8,
+) -> i32 {
+    if dest16_ptr.is_null()
+        || ed32_ptr.is_null()
+        || x32_ptr.is_null()
+        || nonce16_ptr.is_null()
+        || sig64_ptr.is_null()
+    {
+        return -1;
+    }
+    let mut dest = [0u8; 16];
+    dest.copy_from_slice(slice::from_raw_parts(dest16_ptr, 16));
+    let mut ed = [0u8; 32];
+    ed.copy_from_slice(slice::from_raw_parts(ed32_ptr, 32));
+    let mut x = [0u8; 32];
+    x.copy_from_slice(slice::from_raw_parts(x32_ptr, 32));
+    let mut nonce = [0u8; WS_REGISTRATION_NONCE_LEN];
+    nonce.copy_from_slice(slice::from_raw_parts(
+        nonce16_ptr,
+        WS_REGISTRATION_NONCE_LEN,
+    ));
+    let mut sig = [0u8; 64];
+    sig.copy_from_slice(slice::from_raw_parts(sig64_ptr, 64));
+    if verify_ws_registration(&DestinationId(dest), &ed, &x, &nonce, &sig).is_ok() {
+        0
+    } else {
+        -2
+    }
+}
+
 fn check_sms_pow_digest(transcript: &[u8], nonce: u32, difficulty_bits: u8) -> bool {
-    let mut hasher = blake3::Hasher::new_derive_key("cellfall.sms.pow.v1");
+    let mut hasher = blake3::Hasher::new_derive_key(SMS_POW_DOMAIN);
     hasher.update(transcript);
     hasher.update(&nonce.to_le_bytes());
     let digest = hasher.finalize();
@@ -251,7 +355,11 @@ fn check_sms_pow_digest(transcript: &[u8], nonce: u32, difficulty_bits: u8) -> b
     zeros >= difficulty_bits as u32
 }
 
-/// Mines a BLAKE3 Micro-PoW nonce for `cellfall.sms.v3` with unambiguous negative error return on invalid/empty args (`L-26`).
+/// Mines a BLAKE3 Micro-PoW nonce over a `cellfall.sms.v3` transcript in the `"cellfall.sms.pow.v1"` derive-key
+/// domain (`L-26`, `H-3`). Returns `0` and writes the nonce (`u32` little-endian) to `out_nonce_u32_ptr`;
+/// `-1` for a null/empty argument or a `difficulty_bits` outside `DEFAULT_SMS_POW_BITS..=28` (the gateway refuses
+/// SMS requests below `18` bits, so a weaker nonce is never mined); `-2` if no nonce satisfies the target.
+/// This is the only SMS PoW miner export; the legacy `wasm_mine_sms_pow` (`0` on error) was removed (`L-26`).
 #[no_mangle]
 pub unsafe extern "C" fn wasm_mine_sms_pow_checked(
     transcript_ptr: *const u8,
@@ -261,7 +369,7 @@ pub unsafe extern "C" fn wasm_mine_sms_pow_checked(
 ) -> i32 {
     if transcript_len == 0
         || transcript_ptr.is_null()
-        || difficulty_bits == 0
+        || difficulty_bits < DEFAULT_SMS_POW_BITS
         || difficulty_bits > 28
         || out_nonce_u32_ptr.is_null()
     {
@@ -278,7 +386,8 @@ pub unsafe extern "C" fn wasm_mine_sms_pow_checked(
     -2
 }
 
-/// Verifies a mined `cellfall.sms.v3` BLAKE3 Micro-PoW nonce (`0` valid, `< 0` invalid, `EV-9`, `L-26`).
+/// Verifies a mined `cellfall.sms.v3` BLAKE3 Micro-PoW nonce at exactly `difficulty_bits` leading zero bits
+/// (`0` valid, `-1` null/empty argument or `difficulty_bits == 0`, `-2` digest misses the target; `EV-9`, `L-26`).
 #[no_mangle]
 pub unsafe extern "C" fn wasm_verify_sms_pow(
     transcript_ptr: *const u8,
@@ -297,30 +406,10 @@ pub unsafe extern "C" fn wasm_verify_sms_pow(
     }
 }
 
-/// Legacy u32 wrapper preserved for ABI compatibility; callers should prefer `wasm_mine_sms_pow_checked` (`L-26`).
-#[no_mangle]
-pub unsafe extern "C" fn wasm_mine_sms_pow(
-    transcript_ptr: *const u8,
-    transcript_len: usize,
-    difficulty_bits: u8,
-) -> u32 {
-    let mut nonce_bytes = [0u8; 4];
-    if wasm_mine_sms_pow_checked(
-        transcript_ptr,
-        transcript_len,
-        difficulty_bits,
-        nonce_bytes.as_mut_ptr(),
-    ) == 0
-    {
-        u32::from_le_bytes(nonce_bytes)
-    } else {
-        0
-    }
-}
-
-/// Seals a non-empty plaintext DM with Hedged Dual-X25519 ChaCha20-Poly1305 AEAD (`P2-L8`), derives an unpredictable
-/// BLAKE3 `packet_id` from `nonce_salt` (`P2-18`), attaches header-bound Micro-PoW (`P2-38`), and writes
-/// the resulting `packet_id` (`u32` little-endian) to `out_packet_id_ptr` when non-null.
+/// Test-only (`N-11`): legacy UNSIGNED DM seal (Hedged Dual-X25519 ChaCha20-Poly1305 AEAD without the inner
+/// Ed25519 KCI signature). Compiled only under `cfg(test)` so the shipped cdylib exports no unsigned DM path; kept
+/// for the `H-10` unit test proving `wasm_open_signed_unicast_frame` rejects frames that lack the inner signature.
+#[cfg(test)]
 #[no_mangle]
 pub unsafe extern "C" fn wasm_seal_unicast_frame(
     sender_seed32_ptr: *const u8,
@@ -368,7 +457,7 @@ pub unsafe extern "C" fn wasm_seal_unicast_frame(
     let Ok(seed_frame) = WireFrame::new(
         qos,
         FrameType::UnicastData,
-        12,
+        DEFAULT_CLIENT_HOP_LIMIT,
         flags,
         0,
         destination,
@@ -457,7 +546,7 @@ pub unsafe extern "C" fn wasm_seal_signed_unicast_frame(
     let Ok(seed_frame) = WireFrame::new(
         qos,
         FrameType::UnicastData,
-        12,
+        DEFAULT_CLIENT_HOP_LIMIT,
         FrameFlags(FrameFlags::REQ_ACK),
         0,
         destination,
@@ -504,7 +593,10 @@ pub unsafe extern "C" fn wasm_seal_signed_unicast_frame(
     encoded.len() as i32
 }
 
-/// Decodes an incoming `WireFrame v2` and decrypts/authenticates its Dual-X25519 AEAD payload.
+/// Test-only (`N-11`): legacy UNSIGNED DM open (Dual-X25519 AEAD without the inner Ed25519 KCI signature or the
+/// header-source key binding). Compiled only under `cfg(test)`; the portal receives DMs exclusively through
+/// `wasm_open_signed_unicast_frame` (`H-10`).
+#[cfg(test)]
 #[no_mangle]
 pub unsafe extern "C" fn wasm_open_unicast_frame(
     recipient_seed32_ptr: *const u8,
@@ -815,9 +907,15 @@ pub unsafe extern "C" fn wasm_build_custody_sync(
     encoded.len() as i32
 }
 
-/// Builds an Ed25519-signed, Euclidean-coarsened (`0.01 deg` ~1.1 km) `P0Sos` `SosBroadcast` frame
-/// with random `nonce_salt` and 16-bit header-bound Micro-PoW (`P2-18`, `P2-34`, `M-10`, `§4 #5`).
-/// Rejects control/bidi chars in `note` (`M-02`).
+/// Builds an Ed25519-signed, per-axis coarsened (`0.01 deg` ~1.1 km) `P0Sos` `SosBroadcast` frame
+/// with random `nonce_salt` and 16-bit header-bound Micro-PoW (`P2-18`, `P2-34`, `M-10`, `§4 #5`),
+/// stamped with `mesh_core::wire::DEFAULT_SOS_HOP_LIMIT` (`N-15`). Strips control/bidi chars from `note` (`M-02`).
+/// Pass `UNKNOWN_COORD_E6` (`i32::MIN`) for `lat_e6` and `lon_e6` when there is no GPS fix; it is carried
+/// uncoarsened on both axes (`N-10`).
+///
+/// Returns the frame length; `-1` null pointer; `-2` unknown `triage_code`, non-UTF-8 `note`, or a coordinate
+/// outside `|lat_e6| <= 90_000_000` / `|lon_e6| <= 180_000_000` that is not the sentinel; `-3`/`-4` frame build
+/// or encode failure; `-5` `out_cap` too small.
 #[no_mangle]
 pub unsafe extern "C" fn wasm_build_sos_triage_frame(
     sender_seed32_ptr: *const u8,
@@ -842,6 +940,9 @@ pub unsafe extern "C" fn wasm_build_sos_triage_frame(
     seed.copy_from_slice(slice::from_raw_parts(sender_seed32_ptr, 32));
     let sender = IdentityKeypair::from_seed(seed);
     let Some(code) = TriageCode::from_u8(triage_code) else {
+        return -2;
+    };
+    let Some((sos_lat_e6, sos_lon_e6)) = sos_coords_e6(lat_e6, lon_e6) else {
         return -2;
     };
     let raw_note = if !note_ptr.is_null() && note_len > 0 {
@@ -869,8 +970,8 @@ pub unsafe extern "C" fn wasm_build_sos_triage_frame(
     let checkin = TriageCheckIn::new_signed(
         &sender,
         code,
-        coarsen_coord_e6(lat_e6),
-        coarsen_coord_e6(lon_e6),
+        sos_lat_e6,
+        sos_lon_e6,
         timestamp_s,
         battery_pct,
         &sanitized_note,
@@ -880,7 +981,7 @@ pub unsafe extern "C" fn wasm_build_sos_triage_frame(
     let Ok(mut frame) = WireFrame::new(
         QoSClass::P0Sos,
         FrameType::SosBroadcast,
-        5,
+        DEFAULT_SOS_HOP_LIMIT,
         FrameFlags::NONE,
         0,
         DestinationId::BROADCAST,
@@ -1064,10 +1165,25 @@ mod tests {
                 ) < 0
             );
 
-            // L-26: len == 0 unambiguously returns negative error codes
+            // L-26 / H-3: len == 0 and a sub-production difficulty both return -1 (never an ambiguous 0 nonce)
             let mut nonce_le = [0u8; 4];
+            assert_eq!(wasm_default_sms_pow_bits(), DEFAULT_SMS_POW_BITS);
             assert_eq!(
-                wasm_mine_sms_pow_checked(pt.as_ptr(), 0, 16, nonce_le.as_mut_ptr()),
+                wasm_mine_sms_pow_checked(
+                    pt.as_ptr(),
+                    0,
+                    DEFAULT_SMS_POW_BITS,
+                    nonce_le.as_mut_ptr()
+                ),
+                -1
+            );
+            assert_eq!(
+                wasm_mine_sms_pow_checked(
+                    pt.as_ptr(),
+                    pt.len(),
+                    DEFAULT_SMS_POW_BITS - 1,
+                    nonce_le.as_mut_ptr()
+                ),
                 -1
             );
             let mut sig64 = [0u8; 64];
@@ -1076,5 +1192,343 @@ mod tests {
                 -1
             );
         }
+    }
+
+    /// Builds a `UnicastData` frame whose header claims `header_source`, whose AEAD layer is keyed by
+    /// `aead_sender`'s static X25519 key, and whose inner signature is made by `signer` over the
+    /// `seal_signed_message` transcript with `claimed_ed` in the sender-key slot (`E9`, `H-10`). With
+    /// `aead_sender == signer` and `claimed_ed` = the signer's key it matches `seal_signed_message`; the positive
+    /// control in the test below confirms that, so each negative isolates the check that rejects it.
+    #[allow(clippy::too_many_arguments)]
+    fn build_test_unicast_frame(
+        aead_sender: &IdentityKeypair,
+        signer: &IdentityKeypair,
+        claimed_ed: &[u8; 32],
+        header_source: DestinationId,
+        recipient_dest: DestinationId,
+        recipient_x: &[u8; 32],
+        timestamp_s: u32,
+        plaintext: &[u8],
+    ) -> Vec<u8> {
+        let header = WireFrame::new(
+            QoSClass::P1Verified,
+            FrameType::UnicastData,
+            DEFAULT_CLIENT_HOP_LIMIT,
+            FrameFlags(FrameFlags::REQ_ACK),
+            0,
+            recipient_dest,
+            header_source,
+            0x0BAD_F00D,
+            Vec::new(),
+        )
+        .expect("seed frame")
+        .header;
+        let aad = header.aead_aad();
+        let ts_bytes = timestamp_s.to_be_bytes();
+        let mut transcript = Vec::new();
+        transcript.extend_from_slice(b"cellfall.kci.inner.v2:");
+        transcript.extend_from_slice(&(aad.len() as u16).to_be_bytes());
+        transcript.extend_from_slice(&aad);
+        transcript.extend_from_slice(claimed_ed);
+        transcript.extend_from_slice(recipient_x);
+        transcript.extend_from_slice(&ts_bytes);
+        transcript.extend_from_slice(plaintext);
+        let mut inner = Vec::new();
+        inner.extend_from_slice(&ts_bytes);
+        inner.extend_from_slice(&signer.sign(&transcript));
+        inner.extend_from_slice(plaintext);
+        let payload =
+            seal_message(aead_sender, recipient_x, [0x5Au8; 32], &aad, &inner).expect("AEAD seal");
+        WireFrame {
+            header: FrameHeader {
+                payload_len: payload.len() as u16,
+                ..header
+            },
+            payload,
+        }
+        .encode()
+        .expect("encode")
+    }
+
+    #[test]
+    fn e9_h10_wrong_signer_kci_forgeries_fail_signed_open() {
+        let alice = IdentityKeypair::from_seed([0x21u8; 32]);
+        let bob_seed = [0x42u8; 32];
+        let bob = IdentityKeypair::from_seed(bob_seed);
+        let mallory = IdentityKeypair::from_seed([0x99u8; 32]);
+        let (alice_ed, alice_x) = (alice.ed25519_public_bytes(), alice.x25519_public_bytes());
+        let (mallory_ed, mallory_x) = (
+            mallory.ed25519_public_bytes(),
+            mallory.x25519_public_bytes(),
+        );
+        let (alice_dest, bob_dest) = (alice.destination_id(), bob.destination_id());
+        let bob_x = bob.x25519_public_bytes();
+        let pt = b"E9 wrong-signer negative";
+        let ts = 1_765_750_000u32;
+        let open = |frame: &[u8], ed: &[u8; 32], x: &[u8; 32]| -> i32 {
+            let mut out = [0u8; 256];
+            // SAFETY: every pointer refers to a live buffer of the length passed beside it.
+            unsafe {
+                wasm_open_signed_unicast_frame(
+                    bob_seed.as_ptr(),
+                    ed.as_ptr(),
+                    x.as_ptr(),
+                    ts + 10,
+                    frame.as_ptr(),
+                    frame.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            }
+        };
+
+        // Positive control: Alice-keyed AEAD + Alice's own inner signature opens.
+        let genuine = build_test_unicast_frame(
+            &alice, &alice, &alice_ed, alice_dest, bob_dest, &bob_x, ts, pt,
+        );
+        assert_eq!(
+            open(genuine.as_slice(), &alice_ed, &alice_x),
+            pt.len() as i32
+        );
+
+        // KCI condition: the AEAD layer is valid under Alice's static X25519 key and header.source is Alice's
+        // DestinationId, but the inner signature is Mallory's (over her own key slot, then over Alice's).
+        // Only the inner Ed25519 check can reject these, and it must (-4).
+        for claimed_ed in [&mallory_ed, &alice_ed] {
+            let forged = build_test_unicast_frame(
+                &alice, &mallory, claimed_ed, alice_dest, bob_dest, &bob_x, ts, pt,
+            );
+            assert_eq!(open(forged.as_slice(), &alice_ed, &alice_x), -4);
+            // Mallory's Ed25519 key paired with Alice's X25519 key never binds to Alice's DestinationId.
+            assert_eq!(open(forged.as_slice(), &mallory_ed, &alice_x), -3);
+        }
+
+        // Mallory seals and signs with her own keys but stamps Alice's DestinationId into header.source.
+        let spoofed = build_test_unicast_frame(
+            &mallory,
+            &mallory,
+            &mallory_ed,
+            alice_dest,
+            bob_dest,
+            &bob_x,
+            ts,
+            pt,
+        );
+        assert_eq!(open(spoofed.as_slice(), &alice_ed, &alice_x), -4);
+        assert_eq!(open(spoofed.as_slice(), &mallory_ed, &mallory_x), -3);
+        assert_eq!(open(spoofed.as_slice(), &mallory_ed, &alice_x), -3);
+    }
+
+    #[test]
+    fn n11_h10_unsigned_dm_from_test_only_export_never_passes_signed_open() {
+        let alice_seed = [0x21u8; 32];
+        let bob_seed = [0x42u8; 32];
+        let alice = IdentityKeypair::from_seed(alice_seed);
+        let bob = IdentityKeypair::from_seed(bob_seed);
+        let (alice_ed, alice_x) = (alice.ed25519_public_bytes(), alice.x25519_public_bytes());
+        let (bob_dest, bob_x) = (bob.destination_id().0, bob.x25519_public_bytes());
+        let ephem = [0x77u8; 32];
+        let pt = b"unsigned legacy DM";
+        let mut frame = [0u8; 512];
+        let mut out = [0u8; 256];
+        unsafe {
+            let f_len = wasm_seal_unicast_frame(
+                alice_seed.as_ptr(),
+                bob_dest.as_ptr(),
+                bob_x.as_ptr(),
+                ephem.as_ptr(),
+                1,
+                DEFAULT_PUBLIC_POW_BITS,
+                0x1122_3344,
+                pt.as_ptr(),
+                pt.len(),
+                frame.as_mut_ptr(),
+                frame.len(),
+                std::ptr::null_mut(),
+            );
+            assert!(f_len > HEADER_LEN as i32);
+            // The legacy pair still round-trips, so the rejection below is due to the missing inner signature.
+            assert_eq!(
+                wasm_open_unicast_frame(
+                    bob_seed.as_ptr(),
+                    alice_x.as_ptr(),
+                    frame.as_ptr(),
+                    f_len as usize,
+                    out.as_mut_ptr(),
+                    out.len(),
+                ),
+                pt.len() as i32
+            );
+            assert!(
+                wasm_open_signed_unicast_frame(
+                    bob_seed.as_ptr(),
+                    alice_ed.as_ptr(),
+                    alice_x.as_ptr(),
+                    1_765_750_010,
+                    frame.as_ptr(),
+                    f_len as usize,
+                    out.as_mut_ptr(),
+                    out.len(),
+                ) < 0,
+                "H-10: a frame without the inner Ed25519 signature must never open as signed"
+            );
+        }
+    }
+
+    #[test]
+    fn h8_ws_registration_signature_binds_identity_and_connection_nonce() {
+        let alice_seed = [0x21u8; 32];
+        let mallory_seed = [0x99u8; 32];
+        let alice = IdentityKeypair::from_seed(alice_seed);
+        let dest = alice.destination_id().0;
+        let (ed, x) = (alice.ed25519_public_bytes(), alice.x25519_public_bytes());
+        let nonce = [0x5Cu8; WS_REGISTRATION_NONCE_LEN];
+        let mut sig = [0u8; 64];
+        let mut mallory_sig = [0u8; 64];
+        unsafe {
+            assert_eq!(
+                wasm_sign_ws_registration(alice_seed.as_ptr(), nonce.as_ptr(), sig.as_mut_ptr()),
+                0
+            );
+            assert_eq!(sig, alice.sign_ws_registration(&nonce));
+            assert_eq!(
+                wasm_verify_ws_registration(
+                    dest.as_ptr(),
+                    ed.as_ptr(),
+                    x.as_ptr(),
+                    nonce.as_ptr(),
+                    sig.as_ptr()
+                ),
+                0
+            );
+
+            // A signature over another connection's nonce must not verify.
+            let mut other_nonce = nonce;
+            other_nonce[0] ^= 0x01;
+            assert_eq!(
+                wasm_verify_ws_registration(
+                    dest.as_ptr(),
+                    ed.as_ptr(),
+                    x.as_ptr(),
+                    other_nonce.as_ptr(),
+                    sig.as_ptr()
+                ),
+                -2
+            );
+
+            // A different identity's signature presented under Alice's DestinationId must not verify.
+            assert_eq!(
+                wasm_sign_ws_registration(
+                    mallory_seed.as_ptr(),
+                    nonce.as_ptr(),
+                    mallory_sig.as_mut_ptr()
+                ),
+                0
+            );
+            assert_eq!(
+                wasm_verify_ws_registration(
+                    dest.as_ptr(),
+                    ed.as_ptr(),
+                    x.as_ptr(),
+                    nonce.as_ptr(),
+                    mallory_sig.as_ptr()
+                ),
+                -2
+            );
+
+            let zero_nonce = [0u8; WS_REGISTRATION_NONCE_LEN];
+            assert_eq!(
+                wasm_sign_ws_registration(
+                    alice_seed.as_ptr(),
+                    zero_nonce.as_ptr(),
+                    sig.as_mut_ptr()
+                ),
+                -2
+            );
+            assert_eq!(
+                wasm_sign_ws_registration(std::ptr::null(), nonce.as_ptr(), sig.as_mut_ptr()),
+                -1
+            );
+        }
+    }
+
+    #[test]
+    fn n10_n15_sos_keeps_unknown_coord_sentinel_and_builders_use_shared_hop_limits() {
+        let seed = [0x21u8; 32];
+        let id = IdentityKeypair::from_seed(seed);
+        let note = b"no gps fix";
+        let build = |lat_e6: i32, lon_e6: i32, out: &mut [u8]| -> i32 {
+            // SAFETY: every pointer refers to a live buffer of the length passed beside it.
+            unsafe {
+                wasm_build_sos_triage_frame(
+                    seed.as_ptr(),
+                    1,
+                    lat_e6,
+                    lon_e6,
+                    1_765_750_000,
+                    0x1234_5678,
+                    80,
+                    note.as_ptr(),
+                    note.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            }
+        };
+        let mut buf = [0u8; 300];
+
+        // No fix (or one unknown axis) -> both axes carry the i32::MIN sentinel, never (0, 0).
+        for (lat_e6, lon_e6) in [
+            (UNKNOWN_COORD_E6, UNKNOWN_COORD_E6),
+            (45_523_064, UNKNOWN_COORD_E6),
+        ] {
+            let len = build(lat_e6, lon_e6, &mut buf[..]);
+            assert!(len > HEADER_LEN as i32);
+            let frame = WireFrame::decode(&buf[..len as usize]).expect("decode SOS");
+            assert_eq!(frame.header.hop_limit, DEFAULT_SOS_HOP_LIMIT);
+            assert!(frame.verify_pow(DEFAULT_PUBLIC_POW_BITS).is_some());
+            let checkin =
+                TriageCheckIn::decode(frame.payload_without_pow()).expect("decode check-in");
+            assert_eq!(
+                (checkin.lat_e6, checkin.lon_e6),
+                (UNKNOWN_COORD_E6, UNKNOWN_COORD_E6)
+            );
+            assert!(checkin.verify_signature(id.destination_id()));
+        }
+
+        // A real fix is still coarsened to the 0.01 deg grid; out-of-range input is refused, not wrapped.
+        let len = build(45_523_064, -122_676_483, &mut buf[..]);
+        assert!(len > HEADER_LEN as i32);
+        let frame = WireFrame::decode(&buf[..len as usize]).expect("decode SOS");
+        let checkin = TriageCheckIn::decode(frame.payload_without_pow()).expect("decode check-in");
+        assert_eq!((checkin.lat_e6, checkin.lon_e6), (45_520_000, -122_680_000));
+        assert_eq!(build(UNKNOWN_COORD_E6 + 1, 0, &mut buf[..]), -2);
+        assert_eq!(build(0, 180_000_001, &mut buf[..]), -2);
+
+        // The signed unicast builder stamps DEFAULT_CLIENT_HOP_LIMIT.
+        let bob = IdentityKeypair::from_seed([0x42u8; 32]);
+        let (bob_dest, bob_x) = (bob.destination_id().0, bob.x25519_public_bytes());
+        let ephem = [0x77u8; 32];
+        let mut dm = [0u8; 512];
+        let dm_len = unsafe {
+            wasm_seal_signed_unicast_frame(
+                seed.as_ptr(),
+                bob_dest.as_ptr(),
+                bob_x.as_ptr(),
+                ephem.as_ptr(),
+                1,
+                0,
+                0x0102_0304,
+                1_765_750_000,
+                note.as_ptr(),
+                note.len(),
+                dm.as_mut_ptr(),
+                dm.len(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(dm_len > HEADER_LEN as i32);
+        let dm_frame = WireFrame::decode(&dm[..dm_len as usize]).expect("decode DM");
+        assert_eq!(dm_frame.header.hop_limit, DEFAULT_CLIENT_HOP_LIMIT);
     }
 }

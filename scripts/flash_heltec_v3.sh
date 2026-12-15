@@ -18,11 +18,19 @@ if [[ -f "${HOME}/export-esp.sh" ]]; then
   source "${HOME}/export-esp.sh"
 fi
 
-echo "=== [1/4] Building CellFall™ <200 KB Gzipped WASM Captive-Portal Assets ==="
+# Lx-5: one out-of-tree portal bundle location, shared by `web-portal/build_portal.sh` (writer) and the
+# `embed-portal-dist` build (`firmware/node-esp32s3-portal/build.rs` -> `include_bytes!`, reader).
+PORTAL_DIST_DIR="${PORTAL_DIST_DIR:-${CARGO_TARGET_DIR:-${ROOT_DIR}/target}/portal-dist}"
+mkdir -p "${PORTAL_DIST_DIR}"
+PORTAL_DIST_DIR="$(cd "${PORTAL_DIST_DIR}" && pwd)"
+export PORTAL_DIST_DIR
+
+echo "=== [1/4] Building CellFall™ <200 KB Gzipped WASM Captive-Portal Assets (-> ${PORTAL_DIST_DIR}) ==="
 "${ROOT_DIR}/web-portal/build_portal.sh"
 
 echo "=== [2/4] Verifying Heltec V3 (ESP32-S3 + SX1262 + SSD1306 OLED + SLIP CRC-16) Unit Tests & Embedded ROM ==="
 cargo test \
+  --locked \
   --manifest-path "${FW_MANIFEST}" \
   --features embed-portal-dist
 
@@ -38,7 +46,10 @@ if ! command -v espflash >/dev/null 2>&1; then
   exit 1
 fi
 
+PARTITION_TABLE="${ROOT_DIR}/firmware/node-esp32s3-portal/partitions.csv"
+
 cargo +esp build \
+  --locked \
   -Zbuild-std=core,alloc \
   --manifest-path "${FW_MANIFEST}" \
   --bin heltec_v3 \
@@ -52,17 +63,29 @@ if [[ ! -f "${BUILT_ELF}" ]]; then
   exit 1
 fi
 
+verify_xtensa_elf() {
+  python3 - "$1" <<'PY'
+import struct, sys
+elf_path = sys.argv[1]
+with open(elf_path, "rb") as f:
+    ehdr = f.read(52)
+assert len(ehdr) >= 52 and ehdr[:4] == b"\x7fELF", f"invalid ELF magic in {elf_path}"
+e_type, e_machine, _e_ver, e_entry = struct.unpack("<HHII", ehdr[16:28])
+assert e_type == 2 and e_machine == 94, f"expected ET_EXEC (2) EM_XTENSA (94) in {elf_path}, got type={e_type} machine={e_machine}"
+assert e_entry != 0, f"expected non-zero Xtensa entry point in {elf_path}"
+PY
+}
+
+verify_xtensa_elf "${BUILT_ELF}"
+
 IMAGE_BIN="${FW_TARGET_DIR}/xtensa-esp32s3-none-elf/release/heltec_v3_flash_image.bin"
-espflash save-image --chip esp32s3 --merge "${BUILT_ELF}" "${IMAGE_BIN}"
+espflash save-image --chip esp32s3 --partition-table "${PARTITION_TABLE}" --merge "${BUILT_ELF}" "${IMAGE_BIN}"
 python3 - "${IMAGE_BIN}" "${BUILT_ELF}" <<'PY'
 import os, struct, sys
 img_path, elf_path = sys.argv[1], sys.argv[2]
 with open(elf_path, "rb") as f:
     ehdr = f.read(52)
-assert ehdr[:4] == b"\x7fELF", "invalid ELF magic"
 e_type, e_machine, _e_ver, e_entry = struct.unpack("<HHII", ehdr[16:28])
-assert e_type == 2 and e_machine == 94, f"expected ET_EXEC (2) EM_XTENSA (94), got type={e_type} machine={e_machine}"
-assert e_entry != 0, "expected non-zero Xtensa entry point"
 size = os.path.getsize(img_path)
 with open(img_path, "rb") as f:
     first_byte = f.read(1)
@@ -72,7 +95,7 @@ print(f"VERIFIED ESP32-S3 FLASH IMAGE: {img_path} ({size:,} bytes, magic=0xE9, e
 PY
 
 if [[ "${PORT_OR_FLAG}" == "--check-only" ]]; then
-  echo "PASS: CellFall™ Heltec V3/V3.2 Xtensa ELF, 0xE9 flash image, EDNS0 captive DNS, SLIP CRC-16 bridge, & <200 KB ROM verified (--check-only)."
+  echo "PASS: CellFall™ Heltec V3/V3.2 Xtensa ELF, 0xE9 flash image + partitions.csv, SLIP CRC-16 bridge, & <200 KB ROM verified (--check-only)."
   exit 0
 fi
 
@@ -97,6 +120,7 @@ if [[ ! -f "${TARGET_ELF}" ]]; then
   echo "ERROR: Flashable ESP32-S3 ELF binary not found at: ${TARGET_ELF}"
   exit 1
 fi
+verify_xtensa_elf "${TARGET_ELF}"
 
 SERIAL_ARGS=()
 if [[ "${PORT_OR_FLAG}" != "auto" ]]; then
@@ -104,4 +128,4 @@ if [[ "${PORT_OR_FLAG}" != "auto" ]]; then
 fi
 
 echo "Connect Heltec V3 915 MHz antenna to SMA jack BEFORE plugging in USB-C! Flashing via espflash..."
-espflash flash --monitor ${SERIAL_ARGS[@]+"${SERIAL_ARGS[@]}"} "${TARGET_ELF}"
+espflash flash --partition-table "${PARTITION_TABLE}" --monitor ${SERIAL_ARGS[@]+"${SERIAL_ARGS[@]}"} "${TARGET_ELF}"

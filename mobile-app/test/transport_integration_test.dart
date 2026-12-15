@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:cellfall_mobile/mesh_ffi_bridge.dart';
 import 'package:cellfall_mobile/mesh_transport.dart';
@@ -18,6 +20,22 @@ Future<void> _waitUntil(
     await Future<void>.delayed(const Duration(milliseconds: 25));
   }
 }
+
+/// H-8: a fresh 16-byte gateway `welcome` nonce as 32 lowercase hex characters.
+String _randomNonceHex() {
+  final rng = Random.secure();
+  final sb = StringBuffer();
+  for (int i = 0; i < 16; i++) {
+    sb.write(rng.nextInt(256).toRadixString(16).padLeft(2, '0'));
+  }
+  return sb.toString();
+}
+
+Map<String, dynamic> _welcomeFrame(String nonceHex) => <String, dynamic>{
+      'type': 'welcome',
+      'authNonceHex': nonceHex,
+      'regDomain': kWsRegistrationDomain,
+    };
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -51,8 +69,29 @@ void main() {
       expect(alicePort, greaterThan(0));
       expect(bobPort, greaterThan(0));
 
+      // NEW-MOB-5 & C-5: Flooding 140 explicit UDP candidates stays bounded at 128 endpoints with 0 authenticated
+      // peers, and `broadcastTriage` BEFORE mutual Announce handshake honestly reports `"Queued SOS:"`!
+      for (int i = 0; i < 140; i++) {
+        alice.addExplicitUdpPeer(InternetAddress.loopbackIPv4, 40000 + i);
+      }
+      expect(alice.totalUdpEndpointCount, equals(MeshTransportController.maxUdpPeers));
+      expect(alice.authenticatedUdpPeerCount, equals(0));
+      expect(alice.activePhysicalLinkCount, equals(0));
+
       alice.addExplicitUdpPeer(InternetAddress.loopbackIPv4, bobPort);
       bob.addExplicitUdpPeer(InternetAddress.loopbackIPv4, alicePort);
+      expect(alice.authenticatedUdpPeerCount, equals(0));
+      expect(alice.activePhysicalLinkCount, equals(0));
+
+      final preHandshakeSos = await alice.broadcastTriage(
+        triageCode: 1,
+        headline: 'Pre-handshake explicit candidate test',
+      );
+      expect(
+        preHandshakeSos,
+        startsWith('Queued SOS:'),
+        reason: 'C-5: Unverified addExplicitUdpPeer candidate must never trigger Transmitted SOS!',
+      );
 
       // 1. Mutual Ed25519 + SEAD-chained Announce discovery over live UDP sockets
       await alice.broadcastSignedAnnounce();
@@ -61,6 +100,8 @@ void main() {
       await _waitUntil(() =>
           bob.contacts.any((c) => c.alias == 'Alice Pixel-9') &&
           alice.contacts.any((c) => c.alias == 'Bob Galaxy-S25'));
+      expect(alice.authenticatedUdpPeerCount, equals(1));
+      expect(alice.activePhysicalLinkCount, equals(1));
 
       final aliceOnBob = bob.contacts.firstWhere(
           (c) => c.destHex == aliceBridge.localNode.destinationId);
@@ -181,14 +222,46 @@ void main() {
     final receivedTypes = <String>[];
     Map<String, dynamic>? capturedSmsPayload;
     String? decryptedByRelayPeer;
+    // H-8: per-connection welcome nonces, the registrations received over them, and anything the client sent
+    // on a connection before that connection's welcome.
+    final registrationNonces = <String>[];
+    final registrationSigs = <String>[];
+    final typesBeforeWelcome = <String>[];
+    int badRegistrations = 0;
 
     server.transform(WebSocketTransformer()).listen((WebSocket ws) {
+      final connNonceHex = _randomNonceHex();
+      bool welcomed = false;
+      // The gateway speaks first; the delay proves the client sends nothing before the welcome.
+      Timer(const Duration(milliseconds: 150), () {
+        welcomed = true;
+        try {
+          ws.add(jsonEncode(_welcomeFrame(connNonceHex)));
+        } catch (_) {}
+      });
       ws.listen((dynamic raw) {
         final msg = jsonDecode(raw as String) as Map<String, dynamic>;
         final type = msg['type'] as String;
         receivedTypes.add(type);
+        if (!welcomed) {
+          typesBeforeWelcome.add(type);
+        }
 
         if (type == 'register_portal_client') {
+          final sig = msg['authSigHex'] as String? ?? '';
+          final expectedSig =
+              phoneBridge.signWsRegistrationHex(authNonceHex: connNonceHex);
+          if (!welcomed ||
+              expectedSig == null ||
+              sig != expectedSig ||
+              msg['destHex'] != phoneBridge.localNode.destinationId) {
+            // Like the gateway: an unsigned or wrongly signed registration closes the connection.
+            badRegistrations += 1;
+            unawaited(ws.close());
+            return;
+          }
+          registrationNonces.add(connNonceHex);
+          registrationSigs.add(sig);
           ws.add(jsonEncode(<String, dynamic>{
             'type': 'mesh_state',
             'demoMode': false,
@@ -293,7 +366,23 @@ void main() {
       expect(phone.activeRepeaters, equals(22));
       expect(phone.relayBatteryVolts, equals('3.36'));
 
-      // Verify Ed25519 + 16-bit PoW Starlink 2-Way SMS Relay WS dispatch (C-01, P2-19, H-2)
+      // H-8 & E10: exactly one registration, signed over this connection's welcome nonce with phoneBridge's Ed25519 key, nothing sent before it.
+      expect(registrationNonces.length, equals(1));
+      expect(badRegistrations, equals(0));
+      expect(typesBeforeWelcome, isEmpty);
+      expect(
+        registrationSigs.first,
+        equals(phoneBridge.signWsRegistrationHex(
+            authNonceHex: registrationNonces.first)),
+      );
+      expect(
+        registrationSigs.first,
+        isNot(equals(remoteRelayPeerBridge.signWsRegistrationHex(
+            authNonceHex: registrationNonces.first))),
+      );
+      expect(phone.activePhysicalLinkCount, equals(1));
+
+      // Verify Ed25519 + 18-bit PoW Starlink 2-Way SMS Relay WS dispatch (C-01, P2-19, H-2, H-3)
       final smsContact =
           phone.contacts.firstWhere((c) => c.isOutOfTownSms);
       await phone.sendDirectMessage(
@@ -307,6 +396,18 @@ void main() {
       expect(capturedSmsPayload?['signatureHex']?.length, equals(128));
       expect(capturedSmsPayload?['powNonce'], isNotNull);
       await _waitUntil(() => phone.smsQuotaLeft == 2);
+
+      // H-8: Reconnecting clears the old nonce; the new connection gets its own welcome and a fresh signature.
+      await phone.disconnectRelayWebSocket();
+      final reconnected = await phone.connectRelayWebSocket(
+        url: 'ws://127.0.0.1:${server.port}/ws',
+      );
+      expect(reconnected, isTrue);
+      await _waitUntil(() => registrationNonces.length == 2);
+      expect(registrationNonces[1], isNot(equals(registrationNonces[0])));
+      expect(registrationSigs[1], isNot(equals(registrationSigs[0])));
+      expect(badRegistrations, equals(0));
+      expect(typesBeforeWelcome, isEmpty);
     } finally {
       await phone.disconnectRelayWebSocket();
       await server.close(force: true);
@@ -319,11 +420,12 @@ void main() {
   });
 
   test(
-      'Android BLE GATT & Wi-Fi Direct MethodChannel transmits signed Wire v2 Announce, rejects unsigned DM (H-10), and decrypts KCI-signed BLE frame',
+      'Android BLE GATT & Wi-Fi Direct MethodChannel enforces C-5 verified link freshness (excluding unverified BLE centrals, bare Wi-Fi Direct groups, demo relays, and missing rfLinkAttached), rejects KCI/unpinned DM (H-10, E10), and decrypts KCI-signed BLE frame',
       () async {
     const channel = MethodChannel('com.yettibear.cellfall/transport');
     final calls = <MethodCall>[];
     final transmittedBleHex = <String>[];
+    final verifiedBleAddrs = <String>{};
 
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (MethodCall call) async {
@@ -338,6 +440,7 @@ void main() {
             'bluetoothEnabled': true,
             'bleRunning': false,
             'blePeersConnected': 0,
+            'bleVerifiedPeersConnected': verifiedBleAddrs.length,
             'wifiDirectRunning': false,
           };
         case 'requestPermissions':
@@ -346,13 +449,24 @@ void main() {
           return true;
         case 'startWifiDirect':
           return true;
+        case 'markBlePeerVerified':
+          final addr = (call.arguments as Map)['peerAddress'] as String? ?? '';
+          if (addr.isNotEmpty) {
+            verifiedBleAddrs.add(addr);
+            return true;
+          }
+          return false;
         case 'txBleFrame':
-          final hex = (call.arguments as Map)['wireHex'] as String;
+          final args = call.arguments as Map;
+          final hex = args['wireHex'] as String;
+          final requireVerified = (args['requireVerifiedPeers'] as bool?) ?? false;
           transmittedBleHex.add(hex);
-          return 1;
+          return requireVerified ? verifiedBleAddrs.length : 1;
         case 'connectWifiDirectPeer':
           return true;
         case 'stopBleMesh':
+          verifiedBleAddrs.clear();
+          return true;
         case 'stopWifiDirect':
         case 'bindCaptiveWifi':
           return true;
@@ -363,6 +477,7 @@ void main() {
 
     final localBridge = CellFallMeshBridge();
     final neighborBleBridge = CellFallMeshBridge();
+    final rogueBleBridge = CellFallMeshBridge();
     final ctrl = MeshTransportController(
       bridge: localBridge,
       localAlias: 'Field Tester',
@@ -391,23 +506,81 @@ void main() {
       expect(inspected['frameType'], equals('announce'));
       expect(inspected['alias'], equals('Field Tester'));
 
+      // C-5 regressions:
+      // 1) Unverified subscribed BLE central (`blePeersConnected = 1` before any verified frame),
+      // 2) Bare Wi-Fi Direct group (`wifiDirectGroupFormed = true` with 0 verified UDP peers),
+      // 3) Relay `mesh_state` with `activeRepeaters: 4` WITHOUT `rfLinkAttached: true`, and
+      // 4) Relay `mesh_state` in `demoMode: true` even when `rfLinkAttached: true`
+      // MUST ALL report `activePhysicalLinkCount == 0` and `"Queued SOS:"` (never `"✓ Transmitted SOS"`)!
+      ctrl.blePeersConnected = 1;
+      ctrl.wifiDirectGroupFormed = true;
+      ctrl.injectRelayWsJsonForTest(jsonEncode(<String, dynamic>{
+        'type': 'mesh_state',
+        'demoMode': false,
+        'activeRepeaters': 4,
+      }));
+      expect(ctrl.relayRfLinkAttached, isFalse);
+      expect(ctrl.activePhysicalLinkCount, equals(0));
+
+      ctrl.injectRelayWsJsonForTest(jsonEncode(<String, dynamic>{
+        'type': 'mesh_state',
+        'demoMode': true,
+        'rfLinkAttached': true,
+        'activeRepeaters': 4,
+      }));
+      expect(ctrl.activePhysicalLinkCount, equals(0));
+      final unverifiedSos = await ctrl.broadcastTriage(
+        triageCode: 1,
+        headline: 'Unverified central + bare P2P + demo relay',
+      );
+      expect(unverifiedSos, startsWith('Queued SOS:'));
+
+      // Fresh cryptographically verified BLE Announce from `AA:BB:CC:DD:EE:01` marks the BLE peer verified (`C-5`)!
       final neighborAnnHex =
           neighborBleBridge.buildAnnounceHex(alias: 'Heltec Relay');
-      ctrl.handleInboundWireHex(neighborAnnHex, transportLabel: 'BLE');
       expect(
-        ctrl.contacts.any((c) => c.alias == 'Heltec Relay'),
-        isTrue,
+        ctrl.handleInboundWireHex(
+          neighborAnnHex,
+          transportLabel: 'BLE',
+          blePeerAddress: 'AA:BB:CC:DD:EE:01',
+        ),
+        equals(InboundWireResult.freshVerified),
       );
+      await _waitUntil(() => verifiedBleAddrs.contains('AA:BB:CC:DD:EE:01'));
+      expect(ctrl.contacts.any((c) => c.alias == 'Heltec Relay'), isTrue);
+      expect(ctrl.activePhysicalLinkCount, equals(1));
 
-      // H-10 regression: unsigned `sealDirectMessage` MUST be rejected over BLE!
-      final unsignedBleDmHex = neighborBleBridge.sealDirectMessage(
+      final verifiedBleSos = await ctrl.broadcastTriage(
+        triageCode: 1,
+        headline: 'Verified BLE link SOS',
+      );
+      expect(verifiedBleSos, startsWith('✓ Transmitted SOS:'));
+
+      // E10 & H-10 / N-11 regression: `rogueBleBridge` seals a DM ECDH-encrypted TO `localBridge.x25519PubHex`
+      // (so outer ChaCha20-Poly1305 AEAD decrypts!), both without pinned identity and with Heltec Relay's
+      // spoofed sender keys -> MUST be rejected at C-4 / inner-Ed25519 verification and never displayed!
+      final rogueEncryptedToLocalHex = rogueBleBridge.sealSignedDirectMessage(
         recipientDestHex: localBridge.localNode.destinationId,
         recipientX25519Hex: localBridge.localNode.x25519PubHex,
-        plaintext: 'Unsigned KCI spoof attempt!',
+        plaintext: 'Unauthenticated BLE DM attempt!',
         qosLevel: 1,
       );
       expect(
-        ctrl.handleInboundWireHex(unsignedBleDmHex, transportLabel: 'BLE'),
+        ctrl.handleInboundWireHex(rogueEncryptedToLocalHex, transportLabel: 'BLE'),
+        equals(InboundWireResult.rejected),
+      );
+      expect(
+        ctrl.handleInboundWireHex(
+          rogueEncryptedToLocalHex,
+          explicitSenderEd25519Hex: neighborBleBridge.localNode.ed25519PubHex,
+          explicitSenderX25519Hex: neighborBleBridge.localNode.x25519PubHex,
+          transportLabel: 'BLE',
+        ),
+        equals(InboundWireResult.rejected),
+      );
+      expect(
+        ctrl.messages
+            .any((m) => m.contains('Unauthenticated BLE DM attempt!')),
         isFalse,
       );
 
@@ -418,8 +591,12 @@ void main() {
         qosLevel: 1,
       );
       expect(
-        ctrl.handleInboundWireHex(neighborDmHex, transportLabel: 'BLE'),
-        isTrue,
+        ctrl.handleInboundWireHex(
+          neighborDmHex,
+          transportLabel: 'BLE',
+          blePeerAddress: 'AA:BB:CC:DD:EE:01',
+        ),
+        equals(InboundWireResult.freshVerified),
       );
       expect(
         ctrl.messages.any((m) => m.contains(
@@ -430,8 +607,270 @@ void main() {
       ctrl.dispose();
       localBridge.dispose();
       neighborBleBridge.dispose();
+      rogueBleBridge.dispose();
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(channel, null);
+    }
+  });
+
+  test(
+      'M-05: a destination pinned as an out-of-town SMS contact is never sealed to as a mesh DM; H-2: SMS is reported sent only on accepted == true',
+      () async {
+    final phoneBridge = CellFallMeshBridge();
+    final bobBridge = CellFallMeshBridge();
+    final phone = MeshTransportController(
+      bridge: phoneBridge,
+      localAlias: 'Citizen Phone',
+    );
+
+    try {
+      final bobDest = bobBridge.localNode.destinationId;
+      // Pinned as SMS-only even though Bob's keys are genuinely bound to this destination.
+      final smsPinned = MeshContact(
+        alias: 'Out-of-Town Bob SMS',
+        destHex: bobDest,
+        ed25519Hex: bobBridge.localNode.ed25519PubHex,
+        x25519Hex: bobBridge.localNode.x25519PubHex,
+        publicSubtitle: 'Starlink 2-Way GSM-7 SMS Relay',
+        seniorSubtitle: 'Satellite SMS',
+        verified: true,
+        isOutOfTownSms: true,
+        smsPhone: '+15035550142',
+      );
+      phone.contacts.add(smsPinned);
+      expect(phone.pendingDtnWireHex, isEmpty);
+
+      // The SMS contact takes the SMS path only (offline here, so an explicit notice); nothing is sealed or queued.
+      final viaPinned = await phone.sendDirectMessage(
+        peer: smsPinned,
+        rawText: 'Checking in',
+        seniorMode: false,
+      );
+      expect(viaPinned, contains('Cannot send Starlink SMS'));
+      expect(phone.pendingDtnWireHex, isEmpty);
+
+      // A mesh-flagged record for the same destination still resolves to the pinned SMS record.
+      final meshCopy = MeshContact(
+        alias: 'Bob (mesh copy)',
+        destHex: bobDest.toUpperCase(),
+        ed25519Hex: bobBridge.localNode.ed25519PubHex,
+        x25519Hex: bobBridge.localNode.x25519PubHex,
+        publicSubtitle: 'Live Mesh Peer',
+        seniorSubtitle: 'Nearby',
+        verified: true,
+      );
+      final viaMeshCopy = await phone.sendDirectMessage(
+        peer: meshCopy,
+        rawText: 'Checking in again',
+        seniorMode: false,
+      );
+      expect(viaMeshCopy, contains('Cannot send Starlink SMS'));
+      expect(viaMeshCopy, contains('Out-of-Town Bob SMS'));
+      expect(phone.pendingDtnWireHex, isEmpty);
+
+      // An SMS-style record with unbound keys presented as a mesh contact is refused by C-4 and never sealed.
+      final unbound = MeshContact(
+        alias: 'Unbound Family',
+        destHex: 'bb22cc33dd44ee55ff66778899001122',
+        x25519Hex: '66' * 32,
+        publicSubtitle: 'Live Mesh Peer',
+        seniorSubtitle: 'Nearby',
+        verified: true,
+      );
+      final viaUnbound = await phone.sendDirectMessage(
+        peer: unbound,
+        rawText: 'Should never be sealed',
+        seniorMode: false,
+      );
+      expect(viaUnbound, contains('failed DestinationId verification'));
+      expect(phone.pendingDtnWireHex, isEmpty);
+
+      // H-2: Only `accepted == true` counts as sent; a bare quota or a non-boolean `accepted` is "not sent".
+      int notSentCount() => phone.messages
+          .where((m) => m.startsWith('[Starlink SMS Not Sent]'))
+          .length;
+      final notSentBefore = notSentCount();
+      phone.injectRelayWsJsonForTest(jsonEncode(<String, dynamic>{
+        'type': 'sms_relay_result',
+        'quotaRemaining': 2,
+      }));
+      expect(notSentCount(), equals(notSentBefore + 1));
+      expect(phone.smsQuotaLeft, equals(2));
+      phone.injectRelayWsJsonForTest(jsonEncode(<String, dynamic>{
+        'type': 'sms_relay_result',
+        'accepted': 'true',
+        'quotaRemaining': 1,
+      }));
+      expect(notSentCount(), equals(notSentBefore + 2));
+      phone.injectRelayWsJsonForTest(jsonEncode(<String, dynamic>{
+        'type': 'sms_relay_result',
+        'accepted': true,
+        'quotaRemaining': 0,
+        'message': 'Relayed via Starlink',
+      }));
+      expect(notSentCount(), equals(notSentBefore + 2));
+      expect(phone.smsQuotaLeft, equals(0));
+    } finally {
+      phone.dispose();
+      phoneBridge.dispose();
+      bobBridge.dispose();
+    }
+  });
+
+  test(
+      'H-8: relay client sends nothing before a well-formed gateway welcome, then registers once with a signature over that nonce before any relay traffic',
+      () async {
+    final phoneBridge = CellFallMeshBridge();
+    final peerBridge = CellFallMeshBridge();
+    final phone = MeshTransportController(
+      bridge: phoneBridge,
+      localAlias: 'Citizen Phone',
+    );
+    final peerContact = MeshContact(
+      alias: 'Hawthorne Neighbor',
+      destHex: peerBridge.localNode.destinationId,
+      ed25519Hex: peerBridge.localNode.ed25519PubHex,
+      x25519Hex: peerBridge.localNode.x25519PubHex,
+      publicSubtitle: 'Verified Relay',
+      seniorSubtitle: 'Neighbor',
+      verified: true,
+    );
+    const smsContact = MeshContact(
+      alias: 'Out-of-Town Family SMS',
+      destHex: 'bb22cc33dd44ee55ff66778899001122',
+      x25519Hex:
+          '6666666666666666666666666666666666666666666666666666666666666666',
+      publicSubtitle: 'Starlink 2-Way GSM-7 SMS Relay',
+      seniorSubtitle: 'Satellite SMS',
+      verified: true,
+      isOutOfTownSms: true,
+      smsPhone: '+15035550142',
+    );
+    phone.contacts.add(peerContact);
+    phone.contacts.add(smsContact);
+
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final received = <Map<String, dynamic>>[];
+    final serverSide = Completer<WebSocket>();
+    server.transform(WebSocketTransformer()).listen((WebSocket ws) {
+      if (!serverSide.isCompleted) {
+        serverSide.complete(ws);
+      }
+      ws.listen((dynamic raw) {
+        received.add(jsonDecode(raw as String) as Map<String, dynamic>);
+      });
+    });
+    int registrations() =>
+        received.where((m) => m['type'] == 'register_portal_client').length;
+
+    try {
+      final ok = await phone.connectRelayWebSocket(
+        url: 'ws://127.0.0.1:${server.port}/ws',
+      );
+      expect(ok, isTrue);
+      final gw = await serverSide.future.timeout(const Duration(seconds: 4));
+
+      // Before any welcome: a mesh DM stays in the DTN outbox and an SMS is refused; nothing reaches the gateway.
+      await phone.sendDirectMessage(
+        peer: peerContact,
+        rawText: 'Queued until registered',
+        seniorMode: false,
+      );
+      expect(phone.pendingDtnWireHex.length, equals(1));
+      final smsBeforeWelcome = await phone.sendDirectMessage(
+        peer: smsContact,
+        rawText: 'Not before registration',
+        seniorMode: false,
+      );
+      expect(smsBeforeWelcome, contains('Cannot send Starlink SMS'));
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(received, isEmpty);
+
+      // Malformed welcomes are ignored: no registration and no relay traffic.
+      final validNonceHex = _randomNonceHex();
+      for (final bad in <Map<String, dynamic>>[
+        <String, dynamic>{
+          'type': 'welcome',
+          'authNonceHex': 'ab' * 15,
+          'regDomain': kWsRegistrationDomain,
+        },
+        <String, dynamic>{
+          'type': 'welcome',
+          'authNonceHex': 'ab' * 17,
+          'regDomain': kWsRegistrationDomain,
+        },
+        <String, dynamic>{
+          'type': 'welcome',
+          'authNonceHex': 'zz' * 16,
+          'regDomain': kWsRegistrationDomain,
+        },
+        <String, dynamic>{
+          'type': 'welcome',
+          'authNonceHex': 'AB' * 16,
+          'regDomain': kWsRegistrationDomain,
+        },
+        <String, dynamic>{
+          'type': 'welcome',
+          'authNonceHex': '00' * 16,
+          'regDomain': kWsRegistrationDomain,
+        },
+        <String, dynamic>{
+          'type': 'welcome',
+          'authNonceHex': validNonceHex,
+          'regDomain': 'cellfall.ws.reg.v0',
+        },
+        <String, dynamic>{
+          'type': 'welcome',
+          'authNonceHex': validNonceHex,
+        },
+        <String, dynamic>{
+          'type': 'welcome',
+          'regDomain': kWsRegistrationDomain,
+        },
+        <String, dynamic>{
+          'type': 'welcome',
+          'authNonceHex': 12345,
+          'regDomain': kWsRegistrationDomain,
+        },
+      ]) {
+        gw.add(jsonEncode(bad));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(received, isEmpty);
+      expect(phone.relayConnected, isTrue);
+
+      // A well-formed welcome: the FIRST message is the signed registration, then the queued DM is flushed.
+      gw.add(jsonEncode(_welcomeFrame(validNonceHex)));
+      await _waitUntil(
+          () => received.any((m) => m['type'] == 'tx_wire_frame'));
+      final reg = received.first;
+      expect(reg['type'], equals('register_portal_client'));
+      expect(reg['authSigHex'], matches(RegExp(r'^[0-9a-f]{128}$')));
+      expect(
+        reg['authSigHex'],
+        equals(phoneBridge.signWsRegistrationHex(authNonceHex: validNonceHex)),
+      );
+      expect(
+        reg['authSigHex'],
+        isNot(equals(
+            phoneBridge.signWsRegistrationHex(authNonceHex: _randomNonceHex()))),
+      );
+      expect(reg['destHex'], equals(phoneBridge.localNode.destinationId));
+      expect(reg['ed25519Hex'], equals(phoneBridge.localNode.ed25519PubHex));
+      expect(reg['x25519Hex'], equals(phoneBridge.localNode.x25519PubHex));
+      expect(registrations(), equals(1));
+
+      // A repeated welcome on the same connection does not trigger a second registration.
+      gw.add(jsonEncode(_welcomeFrame(_randomNonceHex())));
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(registrations(), equals(1));
+    } finally {
+      await phone.disconnectRelayWebSocket();
+      await server.close(force: true);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      phone.dispose();
+      phoneBridge.dispose();
+      peerBridge.dispose();
     }
   });
 }

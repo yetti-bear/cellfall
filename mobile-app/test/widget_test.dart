@@ -28,6 +28,8 @@ void main() {
     final stateFile = File('${tmpDir.path}/node_state.json');
     final androidStateFile = File('${tmpDir.path}/android_node_state.json');
     final corruptFile = File('${tmpDir.path}/corrupt_state.json');
+    final restoreStateFile =
+        File('${tmpDir.path}/restored_android_node_state.json');
 
     try {
       final alice = MeshLocalStore.loadOrCreateBridge(stateFile: stateFile);
@@ -82,15 +84,38 @@ void main() {
         isFalse,
       );
 
-      // H-10 / P2-42: Seal inner-signed KCI-resistant E2EE frame (<= 52B UTF-8 fits <= 220B LoRa MTU)
+      // H-10 & N-11: Verify at runtime that `libmesh_ffi.so` physically omits legacy unsigned C ABI exports!
+      expect(
+        () => alice.rawLibraryForTest.lookup('cellfall_inspect_frame_json'),
+        throwsArgumentError,
+      );
+      expect(
+        () => alice.rawLibraryForTest.lookup('cellfall_seal_dm_hex'),
+        throwsArgumentError,
+      );
+
+      // H-10 / P2-42 / E10: Seal inner-signed KCI-resistant E2EE frame (<= 52B UTF-8 fits <= 220B LoRa MTU)
       final wireHex = alice.sealSignedDirectMessage(
         recipientDestHex: bob.localNode.destinationId,
         recipientX25519Hex: bob.localNode.x25519PubHex,
         plaintext: 'Cascadia blackout Wire v2 KCI-signed check-in!',
         qosLevel: 1,
       );
+      expect(wireHex.length ~/ 2, equals(214));
       expect(wireHex.length ~/ 2, lessThanOrEqualTo(220));
-      expect(wireHex.startsWith('2c000100'), isFalse);
+      // Verify canonical 48-byte Wire v2 header fields (version=2 in bits 7..6, qos=P1=1 in bits 5..4, type=UnicastData=1 in bits 3..0):
+      final headerByte0 = int.parse(wireHex.substring(0, 2), radix: 16);
+      expect(headerByte0 >> 6, equals(2));
+      expect((headerByte0 >> 4) & 0x03, equals(1));
+      expect(headerByte0 & 0x0F, equals(1));
+      expect(
+        wireHex.substring(32, 64),
+        equals(bob.localNode.destinationId.toLowerCase()),
+      );
+      expect(
+        wireHex.substring(64, 96),
+        equals(alice.localNode.destinationId.toLowerCase()),
+      );
 
       final decrypted = bob.openDirectMessage(
         senderX25519Hex: alice.localNode.x25519PubHex,
@@ -102,7 +127,9 @@ void main() {
         equals('Cascadia blackout Wire v2 KCI-signed check-in!'),
       );
 
-      // KCI & unsigned rejection proofs:
+      // E10 & H-10 true KCI rejection proofs:
+      // 1) Genuine Alice->Bob ciphertext passes outer X25519-ChaCha20Poly1305 AEAD at Bob, and fails strictly at
+      //    inner Ed25519 `verify_strict` when checked against `imposter`'s Ed25519 public key:
       expect(
         () => bob.openDirectMessage(
           senderX25519Hex: alice.localNode.x25519PubHex,
@@ -111,19 +138,65 @@ void main() {
         ),
         throwsStateError,
       );
-      final unsignedHex = alice.sealDirectMessage(
+      // 2) `imposter` seals a valid frame addressed & ECDH-encrypted TO BOB (`bob.x25519PubHex`), so outer AEAD
+      //    decryption succeeds at Bob, and `openDirectMessage` rejects strictly because the inner Ed25519 signature
+      //    was not produced by Alice:
+      final imposterSignedHex = imposter.sealSignedDirectMessage(
         recipientDestHex: bob.localNode.destinationId,
         recipientX25519Hex: bob.localNode.x25519PubHex,
-        plaintext: 'Unsigned legacy DM',
+        plaintext: 'Not from Alice',
+      );
+      expect(
+        imposter.verifyPeerBinding(
+          destHex: imposterSignedHex.substring(64, 96),
+          ed25519Hex: imposter.localNode.ed25519PubHex,
+          x25519Hex: imposter.localNode.x25519PubHex,
+        ),
+        isTrue,
       );
       expect(
         () => bob.openDirectMessage(
           senderX25519Hex: alice.localNode.x25519PubHex,
           senderEd25519Hex: alice.localNode.ed25519PubHex,
-          wireFrameHex: unsignedHex,
+          wireFrameHex: imposterSignedHex,
         ),
         throwsStateError,
       );
+
+      // NEW-MOB-6: Verify `stateFile` was created with strict `0600` owner-only POSIX mode and saveState surfaces I/O errors!
+      if (!Platform.isWindows) {
+        final statRes = Process.runSync('stat', <String>['-c', '%a', stateFile.path]);
+        expect(statRes.exitCode, equals(0));
+        expect((statRes.stdout as String).trim(), equals('600'));
+      }
+      expect(
+        () => MeshLocalStore.saveState(
+          stateFile: File('${stateFile.path}/impossible_child.json'),
+          seedHex: originalSeed,
+          transferPhrase: originalPhrase,
+          announceSeq: 2,
+          pendingOutbox: const <PendingDtnOutboxItem>[],
+        ),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      // H-8: Relay registration signature over `"cellfall.ws.reg.v1" || nonce_16b || dest_16b` — 64-byte
+      // Ed25519 signature as 128 lowercase hex for a well-formed 16-byte nonce; null (never an unsigned
+      // registration) for a malformed nonce; bound to the signer's identity and to the nonce.
+      final wsNonceHex = '0f' * 16;
+      final bobWsSig = bob.signWsRegistrationHex(authNonceHex: wsNonceHex);
+      expect(bobWsSig, isNotNull);
+      expect(RegExp(r'^[0-9a-f]{128}$').hasMatch(bobWsSig!), isTrue);
+      expect(bob.signWsRegistrationHex(authNonceHex: wsNonceHex),
+          equals(bobWsSig));
+      expect(bob.signWsRegistrationHex(authNonceHex: 'f0' * 16),
+          isNot(equals(bobWsSig)));
+      expect(alice.signWsRegistrationHex(authNonceHex: wsNonceHex),
+          isNot(equals(bobWsSig)));
+      expect(bob.signWsRegistrationHex(authNonceHex: '0f' * 15), isNull);
+      expect(bob.signWsRegistrationHex(authNonceHex: '0f' * 17), isNull);
+      expect(bob.signWsRegistrationHex(authNonceHex: 'zz' * 16), isNull);
+      expect(bob.signWsRegistrationHex(authNonceHex: ''), isNull);
 
       alice.dispose();
 
@@ -141,14 +214,15 @@ void main() {
         throwsA(isA<CorruptNodeStateException>()),
       );
 
-      // M-05 & EV-10 (non-tautological): Exercise `loadOrCreateAndroidAwareBridge` against a mock AndroidKeyStore
-      // MethodChannel! First boot seals seed in Keystore (no plaintext seed on disk); subsequent Keystore errors
-      // (both `CORRUPT_SEED_VAULT` and arbitrary `KEYSTORE_ERROR`, even if stateFile was deleted!) MUST throw
-      // `CorruptNodeStateException` and MUST NEVER call `sealIdentitySeed` to overwrite the citizen's identity!
+      // M-05, NEW-MOB-1 & EV-10 (non-tautological): Exercise `loadOrCreateAndroidAwareBridge` against a mock
+      // AndroidKeyStore MethodChannel! First boot MUST NOT write `androidStateFile` until `sealIdentitySeed` returns true!
       const vaultChannel = MethodChannel('com.yettibear.cellfall/test_vault');
       int sealCallCount = 0;
       String? sealedSeedHex;
       String vaultMode = 'first_boot';
+      String sealMode = 'ok';
+      bool? firstBootFileExistedAtSeal;
+      bool? restoreFileExistedAtSeal;
 
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(vaultChannel, (MethodCall call) async {
@@ -173,6 +247,17 @@ void main() {
         }
         if (call.method == 'sealIdentitySeed') {
           sealCallCount += 1;
+          firstBootFileExistedAtSeal = androidStateFile.existsSync();
+          restoreFileExistedAtSeal = restoreStateFile.existsSync();
+          if (sealMode == 'refuse') {
+            return false;
+          }
+          if (sealMode == 'throw') {
+            throw PlatformException(
+              code: 'KEYSTORE_ERROR',
+              message: 'seal failed',
+            );
+          }
           sealedSeedHex = (call.arguments as Map)['seedHex'] as String?;
           return true;
         }
@@ -180,6 +265,25 @@ void main() {
       });
 
       try {
+        // NEW-MOB-1: If first-boot Keystore seal fails, `androidStateFile` must NOT exist on disk!
+        sealMode = 'refuse';
+        await expectLater(
+          () => MeshTransportController.loadOrCreateAndroidAwareBridge(
+            stateFile: androidStateFile,
+            channelOverride: vaultChannel,
+            isAndroidOverride: true,
+          ),
+          throwsA(isA<CorruptNodeStateException>()),
+        );
+        expect(firstBootFileExistedAtSeal, isFalse);
+        expect(
+          androidStateFile.existsSync(),
+          isFalse,
+          reason: 'NEW-MOB-1: First-boot Keystore seal refusal must write nothing to disk!',
+        );
+        sealCallCount = 0;
+        sealMode = 'ok';
+
         final enrolled =
             await MeshTransportController.loadOrCreateAndroidAwareBridge(
           stateFile: androidStateFile,
@@ -187,6 +291,11 @@ void main() {
           isAndroidOverride: true,
         );
         expect(sealCallCount, equals(1));
+        expect(
+          firstBootFileExistedAtSeal,
+          isFalse,
+          reason: 'NEW-MOB-1: androidStateFile must not exist before sealIdentitySeed returns true!',
+        );
         final enrolledDest = enrolled.localNode.destinationId;
         final diskJson = jsonDecode(androidStateFile.readAsStringSync())
             as Map<String, dynamic>;
@@ -233,6 +342,105 @@ void main() {
         );
         expect(reopened.localNode.destinationId, equals(enrolledDest));
         reopened.dispose();
+
+        // M-05: 24-word restore on Android seals the restored seed in the Keystore vault BEFORE any state is
+        // written, and fails closed (CorruptNodeStateException, nothing saved, vault untouched) when the seal
+        // is refused or errors.
+        final sealedBeforeRestore = sealedSeedHex;
+        for (final failure in <String>['refuse', 'throw']) {
+          sealMode = failure;
+          final callsBefore = sealCallCount;
+          await expectLater(
+            () => MeshTransportController.restoreFromPhraseAndroidAware(
+              phrase: originalPhrase,
+              stateFile: restoreStateFile,
+              channelOverride: vaultChannel,
+              isAndroidOverride: true,
+            ),
+            throwsA(isA<CorruptNodeStateException>()),
+          );
+          expect(sealCallCount, equals(callsBefore + 1));
+          expect(restoreFileExistedAtSeal, isFalse);
+          expect(
+            restoreStateFile.existsSync(),
+            isFalse,
+            reason: 'M-05: nothing may be saved when sealing the restored seed fails ($failure)',
+          );
+          expect(sealedSeedHex, equals(sealedBeforeRestore));
+        }
+
+        // An invalid phrase is rejected before any seal attempt or write.
+        final callsBeforeInvalid = sealCallCount;
+        await expectLater(
+          () => MeshTransportController.restoreFromPhraseAndroidAware(
+            phrase: 'not a valid recovery phrase',
+            stateFile: restoreStateFile,
+            channelOverride: vaultChannel,
+            isAndroidOverride: true,
+          ),
+          throwsA(isA<ArgumentError>()),
+        );
+        expect(sealCallCount, equals(callsBeforeInvalid));
+        expect(restoreStateFile.existsSync(), isFalse);
+
+        // NEW-MOB-4: Pre-populate `restoreStateFile` with `announceSeq: 7` and a C-4 verified pinned contact;
+        // `restoreFromPhraseAndroidAware` MUST elevate `announceSeq >= 8` and preserve the verified contact!
+        MeshLocalStore.saveState(
+          stateFile: restoreStateFile,
+          seedHex: originalSeed,
+          transferPhrase: originalPhrase,
+          announceSeq: 7,
+          pendingOutbox: <PendingDtnOutboxItem>[
+            PendingDtnOutboxItem(
+              packetId: 4242,
+              recipientDestHex: bob.localNode.destinationId,
+              isBroadcast: false,
+              wireHex: wireHex,
+              createdAtS: 1700000000,
+              lastAttemptS: 0,
+            ),
+          ],
+          pinnedContacts: <MeshContact>[
+            MeshContact(
+              alias: 'Pinned Bob',
+              destHex: bob.localNode.destinationId,
+              ed25519Hex: bob.localNode.ed25519PubHex,
+              x25519Hex: bob.localNode.x25519PubHex,
+              publicSubtitle: 'Pinned',
+              seniorSubtitle: 'Pinned',
+              verified: true,
+            ),
+          ],
+          omitPlaintextSeed: true,
+        );
+
+        sealMode = 'ok';
+        final callsBeforeRestore = sealCallCount;
+        final restoredFromPhrase =
+            await MeshTransportController.restoreFromPhraseAndroidAware(
+          phrase: originalPhrase,
+          stateFile: restoreStateFile,
+          channelOverride: vaultChannel,
+          isAndroidOverride: true,
+        );
+        expect(sealCallCount, equals(callsBeforeRestore + 1));
+        expect(sealedSeedHex, equals(originalSeed));
+        expect(
+            restoredFromPhrase.localNode.destinationId, equals(originalDest));
+        expect(
+          restoredFromPhrase.currentAnnounceSeq(),
+          greaterThanOrEqualTo(8),
+          reason: 'NEW-MOB-4: Restored bridge must advance announceSeq strictly past prior persisted sequence!',
+        );
+        final restoredDisk = jsonDecode(restoreStateFile.readAsStringSync())
+            as Map<String, dynamic>;
+        expect(restoredDisk['keystoreSealed'], isTrue);
+        expect(restoredDisk.containsKey('seedHex'), isFalse);
+        expect(restoredDisk.containsKey('transferPhrase'), isFalse);
+        expect((restoredDisk['announceSeq'] as num).toInt(), greaterThanOrEqualTo(8));
+        expect((restoredDisk['pinnedContacts'] as List).length, equals(1));
+        expect((restoredDisk['pendingDtnEntries'] as List).length, equals(1));
+        restoredFromPhrase.dispose();
       } finally {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .setMockMethodCallHandler(vaultChannel, null);
@@ -378,6 +586,20 @@ void main() {
         reason: 'H-7: Corrupted duplicate packet must return valid:false and never add UDP peer!',
       );
 
+      // N-2: A byte-identical re-send of Bob's already-seen VALID Announce from a different endpoint is a verified
+      // duplicate: it must not register that endpoint as a UDP peer.
+      attackerSock2.send(bobAnnBytes, InternetAddress.loopbackIPv4, portA);
+      await Future<void>.delayed(const Duration(milliseconds: 70));
+      expect(
+        aliceTransport.authenticatedUdpPeerCount,
+        equals(1),
+        reason: 'N-2: A re-sent valid frame (duplicate) must never register its UDP endpoint!',
+      );
+      expect(
+        aliceTransport.handleInboundWireHex(bobAnnHex, transportLabel: 'UDP'),
+        equals(InboundWireResult.duplicate),
+      );
+
       // Subsequent overwrite attempt via relay `mesh_state` is also blocked!
       aliceTransport.injectRelayWsJsonForTest(jsonEncode(<String, dynamic>{
         'type': 'mesh_state',
@@ -405,16 +627,30 @@ void main() {
         aliceBridge.buildAnnounceHex(alias: 'Alice Peer'),
       );
 
-      // H-10: Unsigned `sealDirectMessage` injected at Bob MUST be rejected!
-      final unsignedAttackHex = aliceBridge.sealDirectMessage(
+      // E10 & H-10 / N-11: Mallory seals a valid frame addressed & ECDH-encrypted TO BOB'S OWN X25519 PUBLIC KEY
+      // (`bobBridge.localNode.x25519PubHex`, so outer ChaCha20-Poly1305 AEAD would decrypt at Bob!), WITHOUT Bob
+      // having pinned Mallory AND even if Mallory supplies Alice's Ed25519/X25519 metadata!
+      // `handleInboundWireHex` MUST reject both at C-4 binding / inner-Ed25519 verification and emit zero messages!
+      final malloryEncryptedToBobHex = malloryBridge.sealSignedDirectMessage(
         recipientDestHex: bobBridge.localNode.destinationId,
         recipientX25519Hex: bobBridge.localNode.x25519PubHex,
-        plaintext: 'Unsigned KCI downgrade attempt',
+        plaintext: 'Unauthenticated DM injection attempt',
       );
-      expect(bobTransport.handleInboundWireHex(unsignedAttackHex), isFalse);
+      expect(
+        bobTransport.handleInboundWireHex(malloryEncryptedToBobHex),
+        equals(InboundWireResult.rejected),
+      );
+      expect(
+        bobTransport.handleInboundWireHex(
+          malloryEncryptedToBobHex,
+          explicitSenderEd25519Hex: aliceBridge.localNode.ed25519PubHex,
+          explicitSenderX25519Hex: aliceBridge.localNode.x25519PubHex,
+        ),
+        equals(InboundWireResult.rejected),
+      );
       expect(
         bobTransport.messages
-            .any((m) => m.contains('Unsigned KCI downgrade attempt')),
+            .any((m) => m.contains('Unauthenticated DM injection attempt')),
         isFalse,
       );
 
@@ -518,6 +754,38 @@ void main() {
         find.byKey(const Key('main-scroll-view')), const Offset(0, -400));
     await tester.pump();
     expect(find.byKey(const Key('non-911-disclaimer')), findsOneWidget);
+  });
+
+  testWidgets(
+      'M-14: General-Public mode asks for 2-step SOS confirmation by default on BOTH Medical SOS and Hazard buttons',
+      (WidgetTester tester) async {
+    await tester.pumpWidget(const CellFallApp());
+
+    await tester.tap(find.text('Messages & SOS'));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('btn-pub-medical')));
+    await tester.pump();
+    expect(find.textContaining('prevents accidental taps'), findsOneWidget);
+    expect(find.byKey(const Key('btn-confirm-medical')), findsOneWidget);
+    expect(find.textContaining('URGENT MEDICAL SOS'), findsNothing);
+
+    await tester.tap(find.byKey(const Key('btn-cancel-medical')));
+    await tester.pump();
+    expect(find.textContaining('prevents accidental taps'), findsNothing);
+
+    // M-14: Hazard button MUST ALSO require 2-step confirmation before transmitting!
+    await tester.tap(find.byKey(const Key('btn-pub-hazard')));
+    await tester.pump();
+    expect(find.textContaining('prevents accidental taps'), findsOneWidget);
+    expect(find.text('Send Hazard Alert'), findsOneWidget);
+    expect(find.textContaining('HAZARD / ROAD BLOCKED nearby'), findsNothing);
+
+    await tester.tap(find.byKey(const Key('btn-confirm-medical')));
+    await tester.pump();
+    expect(
+      find.textContaining('Queued SOS: "HAZARD / ROAD BLOCKED nearby"'),
+      findsAtLeastNWidgets(1),
+    );
   });
 
   testWidgets(

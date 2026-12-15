@@ -256,6 +256,9 @@ impl AirtimeController {
     }
 
     /// Gate data/SOS/voice transmissions according to TransportClass, RegulatoryRegion, QoSClass, and per-origin fairness.
+    ///
+    /// `SubGhzNarrow` QoS utilization ceilings (`P-15`): `P0Sos < 45%`, `P1Verified < 32%`, `P2Public < 18%`,
+    /// `P3Bulk < 10%`; the regional duty-cycle cap is enforced first.
     pub fn try_admit_tx(
         &mut self,
         transport: TransportClass,

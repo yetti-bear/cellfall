@@ -1,0 +1,509 @@
+{
+  "bundle": "cellfall-pass5-final",
+  "base_commit": "09cf447",
+  "base_commit_verified": true,
+  "base_commit_note": "Verified live against git HEAD 09cf447 in private repository yetti-bear/cellfall prior to Pass-5 Final GO commit.",
+  "generated_utc": "2026-12-15T14:25:50Z",
+  "hash_algorithm": "sha256",
+  "file_count": 99,
+  "manifest_excludes": [
+    "BUNDLE_MANIFEST.json"
+  ],
+  "files": {
+    ".github/workflows/ci.yml": {
+      "sha256": "6a0996fe62a290114da31b603c5e9e2194ab680c31d361c554538c19e51a1115",
+      "size": 3817,
+      "mode": "0o644"
+    },
+    ".github/workflows/launchhub-governance-guard.yml": {
+      "sha256": "9bec6546b63a252f9485920ba3ced6229fee1c815e3b03290b41cd762fb6e1c9",
+      "size": 1500,
+      "mode": "0o644"
+    },
+    ".github/workflows/launchhub-release.yml": {
+      "sha256": "c602fba079c1bca14b0248f71b30e8c638d94162a3527ec0b4252d7e7c71241f",
+      "size": 1003,
+      "mode": "0o644"
+    },
+    ".gitignore": {
+      "sha256": "73d05dab52231cbe91f98f0a2aca7151b85b132eaa7f3cd1b3633fe437a757d9",
+      "size": 176,
+      "mode": "0o644"
+    },
+    "Cargo.lock": {
+      "sha256": "ce3c005582f418a6e01d71e157ebf9d865016cd9b3e1b1b2c10a42ed56e57cae",
+      "size": 34299,
+      "mode": "0o644"
+    },
+    "Cargo.toml": {
+      "sha256": "c818e0eb58d6d702899226ae53ee0b762e31870867fd3939a1a4ebe4c2c06173",
+      "size": 1229,
+      "mode": "0o644"
+    },
+    "GEMINI.md": {
+      "sha256": "bc3ed5ae7d9291fa98248c0bdf6ba164c6341287863cfc203ef89668aa9a23dd",
+      "size": 2901,
+      "mode": "0o644"
+    },
+    "README.md": {
+      "sha256": "92a1fba73e7357ca70e3ac8b543f099b0aa2c0f7bb4464494f4e3d638cb1c3c5",
+      "size": 7111,
+      "mode": "0o644"
+    },
+    "SECURITY.md": {
+      "sha256": "e3a64f71b64d249189bc59b3223afee7eedcc1437bec98d11be76ffbe6fb474b",
+      "size": 1787,
+      "mode": "0o644"
+    },
+    "crates/mesh-core/Cargo.toml": {
+      "sha256": "015e794eeb1ebb27695f24ac07f1fe62cff388d3b627631ecc8cac194f93008c",
+      "size": 527,
+      "mode": "0o644"
+    },
+    "crates/mesh-core/src/airtime.rs": {
+      "sha256": "befee07d284550aa393cee577b86a9664b5842b06bce1dd7fe97a01adc878372",
+      "size": 12679,
+      "mode": "0o644"
+    },
+    "crates/mesh-core/src/crypto.rs": {
+      "sha256": "af7fd67fcd1744f88ab6ee36d4f6d4b73f1a540f6cd1976b319ee95838053bfc",
+      "size": 65428,
+      "mode": "0o644"
+    },
+    "crates/mesh-core/src/dtn.rs": {
+      "sha256": "b93e77444c5b2c58e0f97a17b23272e966122437a30f60c568fabf55b27c02f7",
+      "size": 29411,
+      "mode": "0o644"
+    },
+    "crates/mesh-core/src/lib.rs": {
+      "sha256": "1425d7e85ce5ee6c1fae52ce32adcd38d3daab2869910a14feada676c1a753b8",
+      "size": 3450,
+      "mode": "0o644"
+    },
+    "crates/mesh-core/src/router.rs": {
+      "sha256": "e7c1f15be3f31d29ab66e977803bcc3f7e41fcbf4804dfe569c9a1695b04f162",
+      "size": 150120,
+      "mode": "0o644"
+    },
+    "crates/mesh-core/src/wire.rs": {
+      "sha256": "ca7e0e23453dd788ca59d75d8dfaf292c3687f161001cf4f8f746b1ee7e86569",
+      "size": 44920,
+      "mode": "0o644"
+    },
+    "crates/mesh-core/src/wordlist2048.rs": {
+      "sha256": "dc405b31b78589d98d4fdf9d4428f35cc11877ac5f6ed36d1db092444feb4746",
+      "size": 20751,
+      "mode": "0o644"
+    },
+    "crates/mesh-core/tests/core_integration.rs": {
+      "sha256": "a27e1db5646c5220a1b7c7f08fcf3430420818ba5014cabdab6d278a0ded6897",
+      "size": 19408,
+      "mode": "0o644"
+    },
+    "crates/mesh-core/tests/redteam_regressions.rs": {
+      "sha256": "feffc5318fb4bb5f7bdbb6c46c566d8ee1f1e2d2e0ddd5372e550e70c89733f4",
+      "size": 92193,
+      "mode": "0o644"
+    },
+    "crates/mesh-ffi/Cargo.toml": {
+      "sha256": "90baad88605f3d2565015dee90760822e0727c555b222684cca35892727da746",
+      "size": 389,
+      "mode": "0o644"
+    },
+    "crates/mesh-ffi/src/lib.rs": {
+      "sha256": "2b55b9b37c92ae7ec83c287b576304108c8f541afefd07da6337008f494a0199",
+      "size": 73269,
+      "mode": "0o644"
+    },
+    "crates/mesh-gateway/Cargo.toml": {
+      "sha256": "55d0e877808c45de045056a394ea6bba9111c43cb0779ce2c149006a7ef4e240",
+      "size": 770,
+      "mode": "0o644"
+    },
+    "crates/mesh-gateway/src/hazard_feeds.rs": {
+      "sha256": "1f7cfc8c2492aed1c9a59902ea7978bf5ec7377b177d3cf594721237283715d7",
+      "size": 1497,
+      "mode": "0o644"
+    },
+    "crates/mesh-gateway/src/main.rs": {
+      "sha256": "25cd9fafb6c7517c44c360e9e5e7c5314249a502988494897fa96df009ae5864",
+      "size": 180977,
+      "mode": "0o644"
+    },
+    "crates/mesh-gateway/src/meshtastic_bridge.rs": {
+      "sha256": "77b9d7d24acb1c7f0558541d71d7a0ddb92bad5dcb257c93a43f8beb2df736bc",
+      "size": 3989,
+      "mode": "0o644"
+    },
+    "crates/mesh-gateway/src/sms_relay.rs": {
+      "sha256": "26a614ca62145ded8fc4ba804deb12378fe3cf8a7caf7ea8936ae09dcecbe4b3",
+      "size": 47935,
+      "mode": "0o644"
+    },
+    "crates/mesh-gateway/src/wormhole.rs": {
+      "sha256": "3fe09ee6db0260c636cce08686d151550c5b291654267478ba5653d94afaff73",
+      "size": 43950,
+      "mode": "0o644"
+    },
+    "crates/mesh-sim/Cargo.toml": {
+      "sha256": "4f2b862ebaa0c296ff32070ba8bdc5ab6dfd665df46865e7fefb58fced724749",
+      "size": 368,
+      "mode": "0o644"
+    },
+    "crates/mesh-sim/src/main.rs": {
+      "sha256": "4f69ca2718a9f566b8437840040b434d959b1df174e95f1a0996715531783a74",
+      "size": 5657,
+      "mode": "0o644"
+    },
+    "crates/mesh-sim/src/node_store.rs": {
+      "sha256": "0231dfc7670c3a0a68e9af785201d2023ffee4b12627ba25819b6ee651c01fe3",
+      "size": 13594,
+      "mode": "0o644"
+    },
+    "crates/mesh-sim/src/rf_channel.rs": {
+      "sha256": "74d5aedf6d5527b7ce17cb0ee66d3a9b3f7cacee666d628e5d4c2dacf5d91e6b",
+      "size": 24714,
+      "mode": "0o644"
+    },
+    "crates/mesh-sim/src/scenarios.rs": {
+      "sha256": "5c912899ed37e5ecfc38da3fde5555ee7f048df12f37dcc0555da4293bbcc2ec",
+      "size": 111018,
+      "mode": "0o644"
+    },
+    "crates/mesh-wasm/Cargo.toml": {
+      "sha256": "e926ae52eba763b2f23ec09ecf985a2b257ee66dd032bc647292cf6d33bfed6d",
+      "size": 356,
+      "mode": "0o644"
+    },
+    "crates/mesh-wasm/src/lib.rs": {
+      "sha256": "1199d4e50386293cf32d9371f66aa8e6ce9eae4c3de6947320ff70b99a23006c",
+      "size": 54802,
+      "mode": "0o644"
+    },
+    "docs/CLAUDE_REDTEAM_AUDIT_BRIEF.md": {
+      "sha256": "a1389bda23b6e3cda5dff98402617b6a9810f3b3931c4e710c38f43ab398d4b1",
+      "size": 53135,
+      "mode": "0o644"
+    },
+    "docs/HARDWARE_BOM_AND_SOLAR.md": {
+      "sha256": "c29ae945c7b3d16deb7db610c29d6e8f817df54a4ff00aaddc7a4c9633453498",
+      "size": 23136,
+      "mode": "0o644"
+    },
+    "docs/PRIVACY_POLICY.md": {
+      "sha256": "a6b97d38c03661f9c062fb2bd1383750d52560a2bc6e5d65082a18f8c18ef762",
+      "size": 3742,
+      "mode": "0o644"
+    },
+    "docs/PROTOCOL_SPEC.md": {
+      "sha256": "73cd6792c820ffc8108c6b5c653721fe235f569a4e92a5e8e2b75b18f97a90d1",
+      "size": 41205,
+      "mode": "0o644"
+    },
+    "firmware/hal-sx1262/Cargo.toml": {
+      "sha256": "eb0bf8c7733ff62d3a54d09d3f325ecb1bfb044360ea923335a1aeb2724e2708",
+      "size": 406,
+      "mode": "0o644"
+    },
+    "firmware/hal-sx1262/src/lib.rs": {
+      "sha256": "82ca15a51b227c56471578be3dce60feab039dc70bd271649cd6146c553a8452",
+      "size": 35774,
+      "mode": "0o644"
+    },
+    "firmware/node-esp32s3-portal/Cargo.lock": {
+      "sha256": "5731a0588afefe3673cbd646d616726f8feaf4cf02608e20a778fba00365920d",
+      "size": 46336,
+      "mode": "0o644"
+    },
+    "firmware/node-esp32s3-portal/Cargo.toml": {
+      "sha256": "b3884539595fb5c3cd570aa99a7a18521fda803aceae275d3d1809ec5a5aebc7",
+      "size": 2005,
+      "mode": "0o644"
+    },
+    "firmware/node-esp32s3-portal/build.rs": {
+      "sha256": "3862239c4049adf59448ba31a9cc7a2ad48eee25530404f32969773acf68c84a",
+      "size": 2424,
+      "mode": "0o644"
+    },
+    "firmware/node-esp32s3-portal/partitions.csv": {
+      "sha256": "e6586ab92477e9af59c0d731bd241e421bb78d9ad5523a2f5b4f5b8256d7179b",
+      "size": 624,
+      "mode": "0o644"
+    },
+    "firmware/node-esp32s3-portal/src/bin/heltec_v3.rs": {
+      "sha256": "3ce9b14f967ded662c485ed190d0f55730a5a96f4b9dcd39686658a73dc81500",
+      "size": 27555,
+      "mode": "0o644"
+    },
+    "firmware/node-esp32s3-portal/src/board_heltec_v3.rs": {
+      "sha256": "80cd0096cb73cedc9a48aff9dfcdd161a5cf275017f668225ccebc32ae3939d0",
+      "size": 43795,
+      "mode": "0o644"
+    },
+    "firmware/node-esp32s3-portal/src/lib.rs": {
+      "sha256": "fe2e3323d826a677e3e2fb1353252d558cac7cd9620d58686fd92f502e33839b",
+      "size": 54095,
+      "mode": "0o644"
+    },
+    "firmware/node-esp32s3-portal/tests/fuzz_property_suite.rs": {
+      "sha256": "8e552517c1b23065459adc3d86792c4ad0b8efdee224c55b4385ac7e4985cd45",
+      "size": 69514,
+      "mode": "0o644"
+    },
+    "firmware/node-nrf52-solar/Cargo.lock": {
+      "sha256": "8cdb5dc0012c71d1d10b736b866311370500625a5e873f938da21d7ccab249aa",
+      "size": 13030,
+      "mode": "0o644"
+    },
+    "firmware/node-nrf52-solar/Cargo.toml": {
+      "sha256": "8c686652157251f2e9c127c5bf5d638c8e81d92e6d15fdb0d2710f497af661af",
+      "size": 907,
+      "mode": "0o644"
+    },
+    "firmware/node-nrf52-solar/build.rs": {
+      "sha256": "8322f63b7fe33a4b04cf2c55e0e6d07ad6a83a6e86a7c135fc1d4720c26b2372",
+      "size": 930,
+      "mode": "0o644"
+    },
+    "firmware/node-nrf52-solar/memory.x": {
+      "sha256": "4a92c79f870d56a15a0d70362059e8b4b6093d91df1e4ac3162657742fbb29af",
+      "size": 2003,
+      "mode": "0o644"
+    },
+    "firmware/node-nrf52-solar/src/bin/rak4631_solar.rs": {
+      "sha256": "c4b3225ffb9058a283f16d517f4d1a435b7cc15bb2f059beaf320d41d57e493c",
+      "size": 58438,
+      "mode": "0o644"
+    },
+    "firmware/node-nrf52-solar/src/board_rak4631.rs": {
+      "sha256": "afae34ec75b993f001bd6dda15370b02d8ef5c56b191cabac498514292e8b32d",
+      "size": 76347,
+      "mode": "0o644"
+    },
+    "firmware/node-nrf52-solar/src/lib.rs": {
+      "sha256": "3a18311888b00ef94d817a854f3fed3de563a0ca3eae11965514eca562b7a07b",
+      "size": 46697,
+      "mode": "0o644"
+    },
+    "launchhub.yaml": {
+      "sha256": "aa5aa46c22d9d8a9c93f1d1aa67549dfd841db7d53d79b8fd016dc79b2bc0afc",
+      "size": 3456,
+      "mode": "0o644"
+    },
+    "mobile-app/.gitignore": {
+      "sha256": "441eaa1de5b3db9fae056e7503567e9f8dd94173e1389c60f76956abf729015a",
+      "size": 746,
+      "mode": "0o644"
+    },
+    "mobile-app/.metadata": {
+      "sha256": "2aae9bb2d75a7a73b787603d561802e3b067eaa2b30849aa929d7124f41b97dc",
+      "size": 968,
+      "mode": "0o644"
+    },
+    "mobile-app/analysis_options.yaml": {
+      "sha256": "721e551fd94a601237f704b03075efcc09eb25280ec81e4a2c9e99cc3de8e83a",
+      "size": 233,
+      "mode": "0o644"
+    },
+    "mobile-app/android/.gitignore": {
+      "sha256": "20c432987623747d76bcaf1d62572f6773342db90f681456948aa4afd2f7a578",
+      "size": 276,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/build.gradle.kts": {
+      "sha256": "9e171c8f82cfba437a2f6a9d6e925d3ac2be6a32bc2bcffd299e61016ef9dcfe",
+      "size": 2232,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/debug/AndroidManifest.xml": {
+      "sha256": "30b0832ed8b92dfbd6ae2abfa939ccf26333d37600056b1572bd4a397a18a74b",
+      "size": 378,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/main/AndroidManifest.xml": {
+      "sha256": "e2e42cd8561fcb797cb698b382de92c2feb67df1f66f1ec494c66c9460f2b4ea",
+      "size": 4171,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/main/kotlin/com/yettibear/cellfall/CellFallTransportPlugin.kt": {
+      "sha256": "1e8d2cae1e77ce5da6908365a399acb990584aab67db9d8dceae4f338dd26d77",
+      "size": 80364,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/main/kotlin/com/yettibear/cellfall/MainActivity.kt": {
+      "sha256": "b6e2b443ea0124bdbcfb2a2a2e0da234578e6599b0d9b3e6c54fdaf508f01075",
+      "size": 1935,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/main/kotlin/com/yettibear/cellfall/MeshForegroundService.kt": {
+      "sha256": "f1b1acdee3d2730ef8e057b5cf6673b3285c94c86ad0f1e740138901d60b447e",
+      "size": 6272,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/main/res/drawable-v21/launch_background.xml": {
+      "sha256": "7ca6d5cec2169c5a98661a119db23a6f3399c8fef2256ff04f3a642831282478",
+      "size": 438,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/main/res/drawable/launch_background.xml": {
+      "sha256": "94433756fe10005ddd6fc55cc5c0b1e9f3c10b66a08ceac795ece6713d34e28a",
+      "size": 434,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/main/res/mipmap-hdpi/ic_launcher.png": {
+      "sha256": "6a7c8f0d703e3682108f9662f813302236240d3f8f638bb391e32bfb96055fef",
+      "size": 544,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/main/res/mipmap-mdpi/ic_launcher.png": {
+      "sha256": "c7c0c0189145e4e32a401c61c9bdc615754b0264e7afae24e834bb81049eaf81",
+      "size": 442,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/main/res/mipmap-xhdpi/ic_launcher.png": {
+      "sha256": "e14aa40904929bf313fded22cf7e7ffcbf1d1aac4263b5ef1be8bfce650397aa",
+      "size": 721,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png": {
+      "sha256": "4d470bf22d5c17d84edc5f82516d1ba8a1c09559cd761cefb792f86d9f52b540",
+      "size": 1031,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png": {
+      "sha256": "3c34e1f298d0c9ea3455d46db6b7759c8211a49e9ec6e44b635fc5c87dfb4180",
+      "size": 1443,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/main/res/values-night/styles.xml": {
+      "sha256": "8c5bad5152f217e837519f9c15211d19f39bd45f5f67faf6dd81cb4b299e518f",
+      "size": 995,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/main/res/values/styles.xml": {
+      "sha256": "937d7c82f539c72eb94fd3a3773f29b3d3fef1997213c92cb632298cedf4bda9",
+      "size": 996,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/main/res/xml/data_extraction_rules.xml": {
+      "sha256": "b3fc18d342cbfc22974314904a824f2416d212a890348580b238f302b557c0e0",
+      "size": 663,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/main/res/xml/network_security_config.xml": {
+      "sha256": "2f5ec64bc874aa3103e7eadcc4cb2be3bf6ea75c0d86b7775d187d9691566e0c",
+      "size": 834,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/profile/AndroidManifest.xml": {
+      "sha256": "30b0832ed8b92dfbd6ae2abfa939ccf26333d37600056b1572bd4a397a18a74b",
+      "size": 378,
+      "mode": "0o644"
+    },
+    "mobile-app/android/build.gradle.kts": {
+      "sha256": "6a26dba2cb8dfba1e74f540b0d17a89d96c1301d3c3bfda14348bed257fddcba",
+      "size": 537,
+      "mode": "0o644"
+    },
+    "mobile-app/android/gradle.properties": {
+      "sha256": "0f82b18017fba6bb5ce3aa4b2d1a00c9382fc8aae7b1d9326e44b18abd66d80b",
+      "size": 300,
+      "mode": "0o644"
+    },
+    "mobile-app/android/gradle/wrapper/gradle-wrapper.properties": {
+      "sha256": "b6af85f4d33860b32baaa0b95368061157e4374b190b81cb658f8757b2db88df",
+      "size": 202,
+      "mode": "0o644"
+    },
+    "mobile-app/android/settings.gradle.kts": {
+      "sha256": "fd28aa10f4f4f4d8adb544e83b8c7c80b27fb4425044f951f6a5434d01d0b8bb",
+      "size": 771,
+      "mode": "0o644"
+    },
+    "mobile-app/lib/main.dart": {
+      "sha256": "8873bc2280189886793025c78d3174f7b686eb6711be2a18e85e6bba9ce88a61",
+      "size": 35721,
+      "mode": "0o644"
+    },
+    "mobile-app/lib/mesh_ffi_bridge.dart": {
+      "sha256": "72bdf487105aa63221fd26080fd31a00d15b81323f3058f53b5515c9bc4b8420",
+      "size": 21849,
+      "mode": "0o644"
+    },
+    "mobile-app/lib/mesh_transport.dart": {
+      "sha256": "82fdeed32dabbdcaa2ba66555dc2e0788aa62e05e35d39574d235d75bc14f751",
+      "size": 83441,
+      "mode": "0o644"
+    },
+    "mobile-app/pubspec.lock": {
+      "sha256": "e3bbc2791193ea802ddc11267e692bb68aaff7551b82ffe6ccd2206438324b3c",
+      "size": 6287,
+      "mode": "0o644"
+    },
+    "mobile-app/pubspec.yaml": {
+      "sha256": "c2d3b3cff10b78b64b58e3ef3a15df72fe81c5456ee2b089ffbdc38886f180cd",
+      "size": 367,
+      "mode": "0o644"
+    },
+    "mobile-app/scripts/build_android_jni.sh": {
+      "sha256": "99862834ef755b616b0c5b8fc2a1d16e0607da4b6f583e400b9ff9b43b89bf35",
+      "size": 848,
+      "mode": "0o755"
+    },
+    "mobile-app/test/transport_integration_test.dart": {
+      "sha256": "6f4692e43b945d6cfc8f0bd441ff0492e366d3a87f069d61142628f9d24aa072",
+      "size": 33929,
+      "mode": "0o644"
+    },
+    "mobile-app/test/widget_test.dart": {
+      "sha256": "ac0f7aee9fdd1b3802eba5aa30a106e3f8f088e41e8a011f80498462de8f38ae",
+      "size": 34368,
+      "mode": "0o644"
+    },
+    "scripts/check_trademark.sh": {
+      "sha256": "4e5831d74aec0416e6aac085e79d42f73598fecd955c766dd82aa33cd37ab77d",
+      "size": 3231,
+      "mode": "0o755"
+    },
+    "scripts/flash_heltec_v3.sh": {
+      "sha256": "75b99a5b06e0da463548428066402e6ce8428b094e3e41a237aba642843dcd09",
+      "size": 5473,
+      "mode": "0o755"
+    },
+    "scripts/flash_rak4631.sh": {
+      "sha256": "07a7774afaa232de89673b225b4f3cdce39cb398e5ff966d28b57184a4af7cb4",
+      "size": 6949,
+      "mode": "0o755"
+    },
+    "scripts/install_hooks.sh": {
+      "sha256": "a34c4aea190ec47d30e3bbb704e9aca939e4058573864484ac78ba7cc6102015",
+      "size": 452,
+      "mode": "0o755"
+    },
+    "web-portal/app.js": {
+      "sha256": "55fce60e2f365c767fb7354e0ca0961446a918d53e6d177fdb0d256023ecbaba",
+      "size": 81632,
+      "mode": "0o644"
+    },
+    "web-portal/build_portal.sh": {
+      "sha256": "3978f9ef1639508d59bd69f7cc084430bd8f4d1eb36ca64c5455d8d75705516e",
+      "size": 2655,
+      "mode": "0o755"
+    },
+    "web-portal/index.html": {
+      "sha256": "75d2fe888aaddfdbb40b3016298965ef7280996f8dc8cc27f00eb0bb782fd0bc",
+      "size": 17889,
+      "mode": "0o644"
+    },
+    "web-portal/styles.css": {
+      "sha256": "5ba5799c4386d3782912156201e03eef0385e04fb15b759cddc92d19a2ebc1bb",
+      "size": 11350,
+      "mode": "0o644"
+    },
+    "web-portal/verify_wasm.mjs": {
+      "sha256": "ab0d54c215497766dcf8fe9b078167d2d4ceef5a1ea0012e9cd8253534e6a387",
+      "size": 17876,
+      "mode": "0o644"
+    }
+  }
+}

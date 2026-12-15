@@ -6,11 +6,12 @@ use crate::airtime::{AirtimeController, AirtimeDecision, LoRaModulation};
 use crate::crypto::{
     compute_destination_id, AnnouncePayload, CryptoError, IdentityKeypair,
     NeighborChallengePayload, NeighborResponsePayload, PhoneAttestationCert, TrustTier,
-    DEFAULT_PUBLIC_POW_BITS,
+    DEFAULT_PUBLIC_POW_BITS, NEIGHBOR_CHALLENGE_POW_BITS,
 };
 use crate::dtn::{CustodySyncRequest, DeliveryAckReceipt, DtnMailbox, DEFAULT_TTL_SECONDS};
 use crate::wire::{
-    DestinationId, FrameFlags, FrameType, Millis, QoSClass, TriageCheckIn, WireError, WireFrame,
+    sos_timestamp_acceptable, DestinationId, FrameFlags, FrameType, Millis, QoSClass,
+    SosDigestCache, TriageCheckIn, WireError, WireFrame, CALIBRATED_EPOCH_FLOOR_S,
     LORA_MAX_FRAME_LEN,
 };
 use crate::TransportClass;
@@ -85,6 +86,7 @@ pub enum DropReason {
 #[derive(Debug, Clone)]
 struct PendingFallback {
     interface_id: InterfaceId,
+    created_s: u64,
     due_ms: u64,
     expected_primary_prev_hint: u32,
     expected_overheard_hop: u8,
@@ -96,7 +98,18 @@ struct PendingFallback {
 #[derive(Debug, Clone)]
 struct TentativeNeighbor {
     nonce: [u8; 16],
+    challenge_packet_id: u32,
     issued_s: u64,
+    /// Local timestamp (ms): initially challenge issuance time, then overwritten with actual radio
+    /// `TX_DONE` timestamp by `MeshRouter::notify_tx_done` (`C-1`).
+    issued_ms: u64,
+    /// Maximum accepted `now_ms - issued_ms` (`C-1`). Before `notify_tx_done`, equals
+    /// `scheduled_challenge_delay_ms + ToA(challenge) + post_tx_grace_ms`; at radio `TX_DONE`, tightened
+    /// strictly to `post_tx_grace_ms = ToA(response) + turnaround + margin` (`<= 373 ms` on SF9/500kHz,
+    /// strictly `< 2 * ToA(response) = 550 ms`, excluding store-and-forward relays).
+    max_rtt_ms: u64,
+    post_tx_grace_ms: u64,
+    tx_done_stamped: bool,
     rx_iface: InterfaceId,
     rx_transport: TransportClass,
     rx_snr_db: i8,
@@ -107,6 +120,23 @@ struct TentativeNeighbor {
 
 const MAX_NEIGHBORS: usize = 128;
 const MAX_TENTATIVE_NEIGHBORS: usize = 64;
+/// Bound on `local_identity_relay_seq`, the per-source newest `announce_seq` already handed to tethered
+/// `LocalPersonal` clients (`E2`).
+const MAX_LOCAL_IDENTITY_RELAY_ENTRIES: usize = 256;
+/// Global responder budget: at most this many signed `NeighborResponse`s per rolling window (`N-5`).
+const NEIGHBOR_RESPONSE_GLOBAL_CAP: usize = 12;
+/// Rolling window of the global responder budget (`N-5`).
+const NEIGHBOR_RESPONSE_WINDOW_MS: u64 = 60_000;
+/// Per-challenger response cooldown (`C-1`).
+const NEIGHBOR_CHALLENGE_COOLDOWN_S: u64 = 4;
+/// `±` wall-clock freshness on challenge / response timestamps when the local clock is calibrated (`C-1`).
+const NEIGHBOR_FRESHNESS_S: u64 = 120;
+/// Responder TX turnaround delay on `SubGhzNarrow` (`18 ms`, matching `handle_neighbor_challenge`, `C-1`).
+pub const NEIGHBOR_RESPONDER_TURNAROUND_SUBGHZ_MS: u64 = 18;
+/// Post-TX-done clock/SPI processing margin on `SubGhzNarrow` (`80 ms <= 100 ms`, `C-1`).
+pub const NEIGHBOR_RTT_MARGIN_SUBGHZ_MS: u64 = 80;
+/// Post-TX-done round-trip grace on fast local links (`BLE` / `Wi-Fi` / `HaLow`, `<= 120 ms`, `C-1`).
+pub const NEIGHBOR_RTT_GRACE_FAST_MS: u64 = 120;
 const BLOOM_GEN_ROTATE_S: u64 = 12 * 3600; // Two 12h generations = 24h zero-heap dedup coverage
 const BLOOM_ALARM_THRESHOLD_PCT: u8 = 50;
 
@@ -128,19 +158,27 @@ pub struct MeshRouter {
     neighbors: BTreeMap<u32, DestinationId>,
     /// Verified 1-hop neighbors (`DestinationId -> verified_at_s`, `C-1`).
     verified_neighbors: BTreeMap<DestinationId, u64>,
-    /// Unpromoted tentative 1-hop `Announce` claims awaiting signed `NeighborResponse` (`<= 32` entries, `C-1`).
+    /// Unpromoted tentative 1-hop `Announce` claims awaiting signed `NeighborResponse` (`<= 64` entries, `MAX_TENTATIVE_NEIGHBORS`, `C-1`).
     tentative_neighbors: BTreeMap<DestinationId, TentativeNeighbor>,
     /// Per-challenger `NeighborResponse` cooldown (`<= 32` entries) preventing challenge amplification (`C-1`).
     challenge_reply_cooldown: BTreeMap<DestinationId, u64>,
-    /// Reserved priority exact dedup ring for `P0Sos`, `P1Verified`, `DeliveryAck`, and `Bulletin` (`C-3`, `P2-32`).
+    /// Rolling log (ms) of signed `NeighborResponse`s; bounded to `NEIGHBOR_RESPONSE_GLOBAL_CAP` (`N-5`).
+    neighbor_response_log_ms: VecDeque<u64>,
+    /// Newest `announce_seq` (and when) handed to tethered `LocalPersonal` clients per announcing identity
+    /// (`<= MAX_LOCAL_IDENTITY_RELAY_ENTRIES`, `E2`), so each verified identity reaches them once per sequence.
+    local_identity_relay_seq: BTreeMap<DestinationId, (u32, u64)>,
+    /// Reserved priority exact dedup ring for `P0Sos`, `P1Verified`, `DeliveryAck`, `Bulletin`, and
+    /// `CustodySync` (`C-3`, `P2-32`, `N-12`).
     seen_priority_packets: VecDeque<((DestinationId, u32), u64, u8)>,
     /// Reserved 24-hour local-delivery dedup ring for `P0Sos` / `P1Verified` so `P2/P3` Bloom saturation never drops life-safety messages (`C-3`).
     delivered_priority_24h: VecDeque<((DestinationId, u32), u64)>,
-    /// Content-hash replay cache for signed `SosBroadcast` / `Bulletin` payloads (`<= 128` entries, `M-04`).
-    seen_sos_digests: VecDeque<([u8; 16], u64)>,
-    /// Dedicated `DeliveryAckReceipt` dedup ring (`(orig_source, orig_dest, acked_packet_id)` -> `ts`, `<= 128` entries, `L-04`, `P2-17`).
-    seen_delivery_acks: VecDeque<((DestinationId, DestinationId, u32), u64)>,
-    /// General exact dedup ring for `P2Public`, `P3Bulk`, `Announce`, and `CustodySync`.
+    /// Content-hash 24 h replay cache for signed `SosBroadcast` / `Bulletin` payloads, sized
+    /// `(max_routes * 2).clamp(256, 2048)` (`M-04`).
+    seen_sos_digests: SosDigestCache,
+    /// Dedicated `DeliveryAckReceipt` dedup & receipt-suppression ring (`(orig_source, orig_dest, acked_packet_id)` -> `(content_hash16, ts, relayed_ack)`, `<= 128` entries, `L-04`, `P2-17`).
+    seen_delivery_acks: VecDeque<((DestinationId, DestinationId, u32), [u8; 16], u64, bool)>,
+    /// General exact dedup ring for `P2Public`, `P3Bulk`, and `Announce` (`CustodySync` moved to the
+    /// priority ring by `N-12`).
     seen_packets: VecDeque<((DestinationId, u32), u64, u8)>,
     seen_capacity: usize,
     /// Zero-heap 24-hour two-generation 2048-bit (`512 B`) Bloom filter scoped strictly to `P2Public`/`P3Bulk` (`C-3`).
@@ -159,6 +197,7 @@ pub struct MeshRouter {
     last_gc_s: u64,
     pending_fallbacks: BTreeMap<(DestinationId, u32), PendingFallback>,
     congestion_defer_queue: VecDeque<(InterfaceId, WireFrame)>,
+    pending_local_identity_echoes: VecDeque<(u64, InterfaceId, WireFrame)>,
     pub airtime: AirtimeController,
     pub dtn: DtnMailbox,
     pub qspi_spill_queue: VecDeque<WireFrame>,
@@ -193,9 +232,11 @@ impl MeshRouter {
             verified_neighbors: BTreeMap::new(),
             tentative_neighbors: BTreeMap::new(),
             challenge_reply_cooldown: BTreeMap::new(),
+            neighbor_response_log_ms: VecDeque::with_capacity(NEIGHBOR_RESPONSE_GLOBAL_CAP),
+            local_identity_relay_seq: BTreeMap::new(),
             seen_priority_packets: VecDeque::with_capacity(seen_capacity),
             delivered_priority_24h: VecDeque::with_capacity(seen_capacity),
-            seen_sos_digests: VecDeque::with_capacity(64),
+            seen_sos_digests: SosDigestCache::new((capped_routes * 2).clamp(256, 2048)),
             seen_delivery_acks: VecDeque::with_capacity(64),
             seen_packets: VecDeque::with_capacity(seen_capacity),
             seen_capacity,
@@ -211,6 +252,7 @@ impl MeshRouter {
             last_gc_s: 0,
             pending_fallbacks: BTreeMap::new(),
             congestion_defer_queue: VecDeque::with_capacity(16),
+            pending_local_identity_echoes: VecDeque::new(),
             airtime: AirtimeController::new(LoRaModulation::DTS_SF9_500K),
             dtn: DtnMailbox::new(dtn_bytes, 24),
             qspi_spill_queue: VecDeque::with_capacity(8),
@@ -220,7 +262,41 @@ impl MeshRouter {
     }
 
     pub fn has_pending_timers(&self) -> bool {
-        !self.pending_fallbacks.is_empty() || !self.congestion_defer_queue.is_empty()
+        !self.pending_fallbacks.is_empty()
+            || !self.congestion_defer_queue.is_empty()
+            || !self.pending_local_identity_echoes.is_empty()
+    }
+
+    pub fn pending_fallback_count(&self) -> usize {
+        self.pending_fallbacks.len()
+    }
+
+    /// Modulation-derived post-TX-done response window on `SubGhzNarrow`:
+    /// `ceil(ToA(212 B NeighborResponse)) + 18 ms responder turnaround + 80 ms margin` (`C-1`).
+    /// On `DTS_SF9_500K`, `275 + 18 + 80 = 373 ms < 2 * 275 ms = 550 ms`, excluding store-and-forward relays.
+    pub fn subghz_response_rtt_grace_ms(&self) -> u64 {
+        let resp_wire_len = crate::wire::HEADER_LEN + NeighborResponsePayload::LEN;
+        let resp_toa_ms =
+            (self.airtime.modulation.time_on_air_us(resp_wire_len) + 999) / 1_000;
+        resp_toa_ms + NEIGHBOR_RESPONDER_TURNAROUND_SUBGHZ_MS + NEIGHBOR_RTT_MARGIN_SUBGHZ_MS
+    }
+
+    /// Called by the radio driver (`SX1262` `IRQ_TX_DONE` / simulator `FinalizeLoRaAir`) when an outbound
+    /// frame completes physical transmission (`C-1`). For an outstanding `NeighborChallenge`, stamps
+    /// `issued_ms = tx_done.0` and tightens `max_rtt_ms` strictly to `post_tx_grace_ms`.
+    pub fn notify_tx_done(&mut self, frame: &WireFrame, tx_done: Millis) {
+        if frame.header.frame_type != FrameType::NeighborChallenge
+            || frame.header.source != self.local_id()
+        {
+            return;
+        }
+        if let Some(tent) = self.tentative_neighbors.get_mut(&frame.header.destination) {
+            if tent.challenge_packet_id == frame.header.packet_id {
+                tent.issued_ms = tx_done.0;
+                tent.max_rtt_ms = tent.post_tx_grace_ms;
+                tent.tx_done_stamped = true;
+            }
+        }
     }
 
     pub const fn local_id(&self) -> DestinationId {
@@ -258,6 +334,55 @@ impl MeshRouter {
         self.routes
             .get(dest)
             .filter(|r| now_s.saturating_sub(r.last_seen_s) <= self.route_expiry_s)
+    }
+
+    fn has_live_route(&self, dest: &DestinationId, now_s: u64) -> bool {
+        self.lookup_route(dest, now_s).is_some()
+    }
+
+    /// Selects the highest-quality verified 1-hop `SubGhzNarrow` backbone repeater (`!CAP_CAPTIVE_PORTAL`
+    /// preferred, falling back to any verified 1-hop `CAP_REPEATER`) as a default uplink when a tethered
+    /// `LocalPersonal` client sends to a destination whose relayed `Announce` fell below the indoor portal's
+    /// `+1 dB` route-admission floor (`E1` + `E2`).
+    fn best_verified_subghz_uplink(&self, now_s: u64) -> Option<RouteEntry> {
+        let pick = |allow_portal: bool| -> Option<RouteEntry> {
+            self.routes
+                .values()
+                .filter(|r| {
+                    now_s.saturating_sub(r.last_seen_s) <= self.route_expiry_s
+                        && r.hops == 1
+                        && r.neighbor_verified
+                        && (r.capabilities & AnnouncePayload::CAP_REPEATER) != 0
+                        && (allow_portal
+                            || (r.capabilities & AnnouncePayload::CAP_CAPTIVE_PORTAL) == 0)
+                        && self
+                            .interfaces
+                            .get(&r.interface_id)
+                            .map_or(false, |ic| ic.transport == TransportClass::SubGhzNarrow)
+                })
+                .min_by_key(|r| (r.cost, -i16::from(r.last_snr_db)))
+                .cloned()
+        };
+        let mut uplink = pick(false).or_else(|| pick(true))?;
+        uplink.hops = 4;
+        Some(uplink)
+    }
+
+    /// Minimum `rx_snr_db` for admitting a `SubGhzNarrow` `Announce` (`E1`/`G7`).
+    pub const fn announce_min_snr_db(
+        is_indoor_portal: bool,
+        hop_count: u8,
+        live_route_exists: bool,
+    ) -> i8 {
+        if is_indoor_portal {
+            1
+        } else if hop_count == 0 {
+            -5
+        } else if live_route_exists {
+            -3
+        } else {
+            -4
+        }
     }
 
     pub fn is_verified_1hop_neighbor(&self, peer: &DestinationId, now_s: u64) -> bool {
@@ -425,10 +550,17 @@ impl MeshRouter {
         let pow_overhead = if attach_pow { 4 } else { 0 };
 
         if destination.is_broadcast() {
+            // N-15: an originated SOS uses the one SOS hop limit shared with the FFI, WASM and firmware
+            // builders; other broadcasts keep the 5-hop origin scope.
+            let hop_limit = if frame_type == FrameType::SosBroadcast {
+                crate::wire::DEFAULT_SOS_HOP_LIMIT
+            } else {
+                5
+            };
             let mut frame = WireFrame::new(
                 qos,
                 frame_type,
-                5,
+                hop_limit,
                 flags,
                 0,
                 destination,
@@ -576,13 +708,17 @@ impl MeshRouter {
         let pkt_id = frame.header.packet_id;
         let seen_key = (frame.header.source, pkt_id);
 
-        // 1. Strict Implicit-ACK Overhearing & Single-Deferral Guard (`C-2`, `P2-08`):
-        // - Requires non-zero `expected_primary_prev_hint` (no zero wildcard, no `FALLBACK_ROUTE` flag bypass!).
-        // - Overhearing the next hop itself (`hop_count == expected_overheard_hop` and exact `prev_hop_hint`)
-        //   only DEFERS the backup once (`+8,500 ms`), NEVER cancels it permanently—so a spoofed 32-bit hint
-        //   cannot blackhole backup delivery!
-        // - Permanent cancellation occurs ONLY on a cryptographically verified `DeliveryAckReceipt` (below)
-        //   or after the next hop's own onward downstream forward (`hop_count >= expected_overheard_hop + 1`) is overheard.
+        // 1. Strict Implicit-ACK Overhearing & Single-Deferral Guard (`C-2`, `P-04`, `P2-08`):
+        // - Requires non-zero `expected_primary_prev_hint` (no zero wildcard, no `FALLBACK_ROUTE` flag bypass).
+        // - `hop_count` and `prev_hop_hint` are mutable transit fields outside the AEAD AAD, PoW and PacketId, so
+        //   an overheard copy is never proof of onward delivery. Any matching non-designated overhear
+        //   (`hop_count >= expected_overheard_hop + 1`, or `hop_count == expected_overheard_hop` with the exact
+        //   `prev_hop_hint`) may DEFER the backup at most once (`!deferred_once`) and never cancels it.
+        // - Invariant: a `PendingFallback` is removed permanently ONLY by (a) a verified `152 B`
+        //   `DeliveryAckReceipt` for that exact stored frame (DeliveryAck branch below), (b) final local delivery
+        //   at `destination == self.local_id()` of a fallback whose stored frame is addressed to this node
+        //   (`handle_unicast`), or (c) this node's own designated forward of the same envelope superseding its
+        //   bystander backup (`handle_unicast`, designated path).
         let local_hint = self.local_id().next_hop_hint();
         let is_direct_or_designated = frame.header.destination == self.local_id()
             || (frame.header.next_hop_hint != 0 && frame.header.next_hop_hint == local_hint);
@@ -593,33 +729,29 @@ impl MeshRouter {
                     && fb.frame.header.destination == frame.header.destination
                     && fb.frame.header.frame_type == frame.header.frame_type
                     && fb.frame.payload_without_pow() == frame.payload_without_pow();
-                if same_envelope {
-                    if frame.header.hop_count >= fb.expected_overheard_hop.saturating_add(1) {
-                        self.pending_fallbacks.remove(&seen_key);
-                        return Vec::new();
+                let matching_overhear = same_envelope
+                    && (frame.header.hop_count >= fb.expected_overheard_hop.saturating_add(1)
+                        || (frame.header.hop_count == fb.expected_overheard_hop
+                            && frame.header.prev_hop_hint == fb.expected_primary_prev_hint));
+                if matching_overhear {
+                    if !fb.deferred_once {
+                        fb.deferred_once = true;
+                        let stagger_ms = (((pkt_id ^ local_hint) % 4) as u64) * 380;
+                        fb.due_ms = fb
+                            .due_ms
+                            .max(now_ms.saturating_add(8_200).saturating_add(stagger_ms));
                     }
-                    if frame.header.hop_count == fb.expected_overheard_hop
-                        && frame.header.prev_hop_hint == fb.expected_primary_prev_hint
-                    {
-                        if !fb.deferred_once {
-                            fb.deferred_once = true;
-                            let stagger_ms = (((pkt_id ^ local_hint) % 4) as u64) * 380;
-                            fb.due_ms = fb
-                                .due_ms
-                                .max(now_ms.saturating_add(8_200).saturating_add(stagger_ms));
-                        }
-                        return Vec::new();
-                    }
+                    return Vec::new();
                 }
             }
         }
 
         // 1b. Strictly 1-hop Neighbor Proximity Handshake (`C-1`, `§ 112(a) #3`) — never multi-hop forwarded!
         if frame.header.frame_type == FrameType::NeighborChallenge {
-            return self.handle_neighbor_challenge(rx_iface, rx_transport, &frame, now_s);
+            return self.handle_neighbor_challenge(rx_iface, rx_transport, &frame, now_s, now_ms);
         }
         if frame.header.frame_type == FrameType::NeighborResponse {
-            return self.handle_neighbor_response(rx_iface, &frame, now_s);
+            return self.handle_neighbor_response(rx_iface, &frame, now_s, now_ms);
         }
 
         // 2. Read-only dedup check BEFORE PoW/signature work (`B-05`, `C-3`).
@@ -697,6 +829,14 @@ impl MeshRouter {
                         if let Some(r) = self.routes.get_mut(&frame.header.source) {
                             r.ack_credits = r.ack_credits.saturating_add(1);
                         }
+                        self.record_seen_delivery_ack(
+                            frame.header.destination,
+                            frame.header.source,
+                            receipt.acked_packet_id,
+                            receipt.content_hash16,
+                            now_s,
+                            false,
+                        );
                     }
                     return alloc::vec![RouterAction::Dropped {
                         packet_id: pkt_id,
@@ -749,7 +889,9 @@ impl MeshRouter {
                     frame.header.destination,
                     frame.header.source,
                     receipt.acked_packet_id,
+                    receipt.content_hash16,
                     now_s,
+                    true,
                 );
                 self.mark_seen(
                     frame.header.source,
@@ -819,7 +961,9 @@ impl MeshRouter {
                     FrameType::CustodySync,
                     now_s,
                 );
-                self.record_bloom_24h(frame.header.source, pkt_id, now_s);
+                // `N-12`: CustodySync dedup lives only in the reserved priority ring; it never writes to
+                // (or reads from) the shared `P2/P3` Bloom filter, so Bloom saturation cannot mask custody
+                // recovery and custody requests cannot pollute the Bloom.
                 let max_responses = if rx_transport == TransportClass::SubGhzNarrow
                     && !self.is_verified_source(&requester_id, now_s)
                 {
@@ -861,6 +1005,7 @@ impl MeshRouter {
                     frame,
                     already_seen,
                     now_s,
+                    now_ms,
                 );
             }
 
@@ -890,11 +1035,13 @@ impl MeshRouter {
                             reason: DropReason::UnauthenticatedControlFrame,
                         }];
                     }
-                    if now_s >= 1_700_000_000
-                        && triage.timestamp_s > 0
-                        && (triage.timestamp_s < 1_700_000_000
-                            || now_s.abs_diff(triage.timestamp_s as u64) > 3600)
-                    {
+                    // `M-04` freshness (shared `wire::sos_timestamp_acceptable`): a calibrated relay rejects
+                    // pre-floor or > 3,600 s skewed stamps. `timestamp_s == 0` stays relayable here
+                    // (`require_timestamp_when_calibrated = false`) so uncalibrated originators keep
+                    // life-safety reachability; such frames are bounded by the 24 h digest cache below
+                    // (`(max_routes * 2).clamp(256, 2048)`). Gateway wormhole ingress applies the strict
+                    // `true` variant.
+                    if !sos_timestamp_acceptable(triage.timestamp_s, now_s, false) {
                         return alloc::vec![RouterAction::Dropped {
                             packet_id: pkt_id,
                             reason: DropReason::UnauthenticatedControlFrame,
@@ -975,81 +1122,126 @@ impl MeshRouter {
                 .retain(|_, t| now_s.saturating_sub(t.issued_s) <= 30);
             self.challenge_reply_cooldown
                 .retain(|_, &mut ts| now_s.saturating_sub(ts) <= 60);
+            self.pending_fallbacks
+                .retain(|_, fb| now_s.saturating_sub(fb.created_s) <= gc_horizon_s);
             self.rotate_bloom_if_due(now_s);
         }
 
-        let due_keys: Vec<(DestinationId, u32)> = self
+        let mut due_keys: Vec<(DestinationId, u32)> = self
             .pending_fallbacks
             .iter()
             .filter(|(_, fb)| now_ms >= fb.due_ms)
             .map(|(&k, _)| k)
             .collect();
+        // Drain undeferred primary fallbacks and higher-priority QoS (`P0Sos` first) before already-deferred
+        // backups so secondary insurance copies never Delay or starve primary life-safety recovery.
+        due_keys.sort_by_key(|k| {
+            let fb = &self.pending_fallbacks[k];
+            (fb.deferred_once, fb.frame.header.qos as u8, fb.due_ms)
+        });
 
+        let local_hint = self.local_id().next_hop_hint();
+        let is_indoor_portal = (self.capabilities & AnnouncePayload::CAP_CAPTIVE_PORTAL) != 0;
         let mut out = Vec::new();
+        let mut secondary_deferred_drained = 0usize;
         for key in due_keys {
             if let Some(mut fb) = self.pending_fallbacks.remove(&key) {
+                if self.has_acknowledged_unicast(
+                    fb.frame.header.source,
+                    fb.frame.header.destination,
+                    fb.frame.header.packet_id,
+                    &fb.frame.content_hash16(),
+                    now_s,
+                ) {
+                    continue;
+                }
                 let transport = self
                     .interfaces
                     .get(&fb.interface_id)
                     .map(|i| i.transport)
                     .unwrap_or(TransportClass::SubGhzNarrow);
-                let util_now = self.airtime.channel_utilization_pct(now_s);
-                let is_indoor_portal =
-                    (self.capabilities & AnnouncePayload::CAP_CAPTIVE_PORTAL) != 0;
-                let is_same_primary_hop = fb.expected_primary_prev_hint != 0
-                    && fb.frame.header.next_hop_hint == fb.expected_primary_prev_hint;
-                if fb.deferred_once {
-                    // Never clear `next_hop_hint` to `0` (which turns a unicast backup into a 15-neighbor broadcast storm!).
-                    // Once the designated primary next hop was already heard transmitting (`deferred_once`), same-hop
-                    // retries, indoor portal relays, and distant >= 3-hop upstream bystanders stay quiet; post-deferral
-                    // blackhole bypass (`C-2`) is carried out by `<= 2`-hop outdoor alternate-path repeaters!
-                    if is_same_primary_hop || is_indoor_portal || fb.backup_hops_to_dst > 2 {
+                let rearm_stagger_ms =
+                    (((fb.frame.header.packet_id ^ local_hint) % 4) as u64) * 380;
+                if fb.deferred_once && transport == TransportClass::SubGhzNarrow {
+                    let util_now = self.airtime.channel_utilization_pct(now_s);
+                    let is_same_primary_hop = fb.expected_primary_prev_hint != 0
+                        && fb.frame.header.next_hop_hint == fb.expected_primary_prev_hint;
+                    let is_secondary_insurance =
+                        is_same_primary_hop || is_indoor_portal || fb.backup_hops_to_dst > 2;
+                    let max_deferred_util = if is_secondary_insurance {
+                        match fb.frame.header.qos {
+                            QoSClass::P0Sos => 6,
+                            QoSClass::P1Verified => 4,
+                            _ => 3,
+                        }
+                    } else {
+                        match fb.frame.header.qos {
+                            QoSClass::P0Sos => 21,
+                            QoSClass::P1Verified => 16,
+                            _ => 10,
+                        }
+                    };
+                    let pace_defer =
+                        is_secondary_insurance && secondary_deferred_drained >= 1;
+                    if util_now >= max_deferred_util || pace_defer {
+                        // C-2: Re-arm under active channel utilization or secondary pacing instead of silently discarding!
+                        let base_rearm_ms = if is_secondary_insurance { 6_400 } else { 4_200 };
+                        fb.due_ms = now_ms
+                            .saturating_add(base_rearm_ms)
+                            .saturating_add(rearm_stagger_ms);
+                        self.pending_fallbacks.insert(key, fb);
                         continue;
                     }
-                    let max_deferred_util = if fb.frame.header.qos == QoSClass::P0Sos {
-                        21
-                    } else {
-                        16
-                    };
-                    if util_now >= max_deferred_util {
-                        continue;
+                    if is_secondary_insurance {
+                        secondary_deferred_drained += 1;
                     }
                 }
-                fb.frame.header.flags = fb.frame.header.flags.with(FrameFlags::FALLBACK_ROUTE);
-                fb.frame.header.prev_hop_hint = self.local_id().next_hop_hint();
+                let mut tx_frame = fb.frame.clone();
+                tx_frame.header.flags = tx_frame.header.flags.with(FrameFlags::FALLBACK_ROUTE);
+                tx_frame.header.prev_hop_hint = local_hint;
                 if matches!(
                     self.airtime.try_admit_tx(
                         transport,
-                        fb.frame.header.qos,
-                        fb.frame.header.source,
-                        fb.frame.wire_len(),
+                        tx_frame.header.qos,
+                        tx_frame.header.source,
+                        tx_frame.wire_len(),
                         now_s
                     ),
                     AirtimeDecision::Admitted { .. }
                 ) {
                     self.mark_seen(
-                        fb.frame.header.source,
-                        fb.frame.header.packet_id,
-                        fb.frame.header.qos,
-                        fb.frame.header.frame_type,
+                        tx_frame.header.source,
+                        tx_frame.header.packet_id,
+                        tx_frame.header.qos,
+                        tx_frame.header.frame_type,
                         now_s,
                     );
-                    if fb.frame.header.flags.contains(FrameFlags::REQ_ACK) {
+                    if tx_frame.header.flags.contains(FrameFlags::REQ_ACK) {
                         self.record_forwarded_req_ack(
-                            fb.frame.header.source,
-                            fb.frame.header.destination,
-                            fb.frame.header.packet_id,
+                            tx_frame.header.source,
+                            tx_frame.header.destination,
+                            tx_frame.header.packet_id,
                             now_s,
                         );
+                        if (self.capabilities & AnnouncePayload::CAP_DTN_MAILBOX) != 0
+                            && fb.backup_hops_to_dst <= 1
+                        {
+                            self.store_dtn_with_spill(tx_frame.clone(), now_s);
+                        }
                     }
-                    let dither_ms = 12
-                        + ((fb.frame.header.packet_id ^ self.local_id().next_hop_hint()) % 31)
-                            * 41;
+                    let dither_ms =
+                        12 + ((tx_frame.header.packet_id ^ local_hint) % 31) * 41;
                     out.push(RouterAction::Transmit {
                         interface_id: fb.interface_id,
                         delay_ms: dither_ms,
-                        frame: fb.frame,
+                        frame: tx_frame,
                     });
+                } else {
+                    // C-2: Re-queue on airtime refusal so temporary token exhaustion never drops a backup!
+                    fb.due_ms = now_ms
+                        .saturating_add(3_600)
+                        .saturating_add(rearm_stagger_ms);
+                    self.pending_fallbacks.insert(key, fb);
                 }
             }
         }
@@ -1085,6 +1277,24 @@ impl MeshRouter {
                     });
                 } else {
                     self.congestion_defer_queue.push_back((out_id, qf));
+                }
+            }
+        }
+
+        let echo_len = self.pending_local_identity_echoes.len();
+        for _ in 0..echo_len {
+            if let Some((due_s, iface_id, echo_frame)) =
+                self.pending_local_identity_echoes.pop_front()
+            {
+                if now_s >= due_s {
+                    out.push(RouterAction::Transmit {
+                        interface_id: iface_id,
+                        delay_ms: 15,
+                        frame: echo_frame,
+                    });
+                } else {
+                    self.pending_local_identity_echoes
+                        .push_back((due_s, iface_id, echo_frame));
                 }
             }
         }
@@ -1143,13 +1353,26 @@ impl MeshRouter {
         self.neighbors.insert(hint, peer);
     }
 
+    /// Answers a strictly 1-hop `NeighborChallenge` (`C-1`, `N-5`). Check order (cheapest first, no Ed25519
+    /// work before the global budget check):
+    /// 1. header: `hop_count == 0`, `hop_limit == 1`, `destination == self`;
+    /// 2. Micro-PoW `>= NEIGHBOR_CHALLENGE_POW_BITS` whenever this router enforces PoW;
+    /// 3. global budget: `<= NEIGHBOR_RESPONSE_GLOBAL_CAP` signed responses per rolling 60 s;
+    /// 4. decode the `148 B` payload;
+    /// 5. self-authentication: derived id `== header.source`, signature over
+    ///    `(nonce, header.source, header.destination == self, timestamp_s)`;
+    /// 6. `±120 s` freshness when the local clock is calibrated;
+    /// 7. `4 s` per-challenger cooldown;
+    /// 8. sign the `164 B` response binding `(nonce, challenger_id, responder_id = self, rx_timestamp_s)`.
     fn handle_neighbor_challenge(
         &mut self,
         rx_iface: InterfaceId,
         rx_transport: TransportClass,
         frame: &WireFrame,
         now_s: u64,
+        now_ms: u64,
     ) -> Vec<RouterAction> {
+        // 1. Header checks.
         if frame.header.hop_count != 0
             || frame.header.hop_limit != 1
             || frame.header.destination != self.local_id()
@@ -1159,37 +1382,65 @@ impl MeshRouter {
                 reason: DropReason::UnauthenticatedControlFrame,
             }];
         }
-        let Ok(chal) = NeighborChallengePayload::decode(frame.payload_without_pow()) else {
+        // 2. Micro-PoW (`N-5`).
+        let body: &[u8] = if self.pow_difficulty_bits > 0 {
+            match frame.verify_pow(NEIGHBOR_CHALLENGE_POW_BITS) {
+                Some(b) => b,
+                None => {
+                    return alloc::vec![RouterAction::Dropped {
+                        packet_id: frame.header.packet_id,
+                        reason: DropReason::MissingOrInvalidPow,
+                    }];
+                }
+            }
+        } else {
+            frame.payload_without_pow()
+        };
+        // 3. Global responder budget, checked before any signature verification (`N-5`).
+        self.prune_neighbor_response_log(now_ms);
+        if self.neighbor_response_log_ms.len() >= NEIGHBOR_RESPONSE_GLOBAL_CAP {
+            return alloc::vec![RouterAction::Dropped {
+                packet_id: frame.header.packet_id,
+                reason: DropReason::AirtimeCongestion,
+            }];
+        }
+        // 4. Decode.
+        let Ok(chal) = NeighborChallengePayload::decode(body) else {
             return alloc::vec![RouterAction::Dropped {
                 packet_id: frame.header.packet_id,
                 reason: DropReason::UnauthenticatedControlFrame,
             }];
         };
-        if chal.challenger_id != frame.header.source {
+        // 5. Self-authentication bound to (challenger_id = header.source, target_id = header.destination).
+        if chal
+            .verify(frame.header.source, frame.header.destination)
+            .is_err()
+        {
             return alloc::vec![RouterAction::Dropped {
                 packet_id: frame.header.packet_id,
                 reason: DropReason::UnauthenticatedControlFrame,
             }];
         }
-        if now_s >= 1_700_000_000 && chal.timestamp_s > 0 {
-            if chal.timestamp_s < 1_700_000_000
-                || now_s.abs_diff(chal.timestamp_s as u64) > 120
-            {
+        // 6. Freshness when calibrated (`timestamp_s == 0` marks an uncalibrated challenger).
+        if now_s >= CALIBRATED_EPOCH_FLOOR_S && chal.timestamp_s > 0 {
+            let ts = chal.timestamp_s as u64;
+            if ts < CALIBRATED_EPOCH_FLOOR_S || now_s.abs_diff(ts) > NEIGHBOR_FRESHNESS_S {
                 return alloc::vec![RouterAction::Dropped {
                     packet_id: frame.header.packet_id,
                     reason: DropReason::UnauthenticatedControlFrame,
                 }];
             }
         }
-
-        if let Some(&last_reply_s) = self.challenge_reply_cooldown.get(&chal.challenger_id) {
-            if last_reply_s > 0 && now_s.saturating_sub(last_reply_s) < 4 {
+        // 7. Per-challenger cooldown (only authenticated challengers can occupy a cooldown slot).
+        let challenger = frame.header.source;
+        if let Some(&last_reply_s) = self.challenge_reply_cooldown.get(&challenger) {
+            if last_reply_s > 0
+                && now_s.saturating_sub(last_reply_s) < NEIGHBOR_CHALLENGE_COOLDOWN_S
+            {
                 return Vec::new();
             }
         }
-        if !self
-            .challenge_reply_cooldown
-            .contains_key(&chal.challenger_id)
+        if !self.challenge_reply_cooldown.contains_key(&challenger)
             && self.challenge_reply_cooldown.len() >= MAX_TENTATIVE_NEIGHBORS
         {
             if let Some(oldest) = self
@@ -1202,17 +1453,21 @@ impl MeshRouter {
             }
         }
         self.challenge_reply_cooldown
-            .insert(chal.challenger_id, now_s.max(1));
+            .insert(challenger, now_s.max(1));
 
-        let resp = NeighborResponsePayload::sign_new(&self.identity, &chal, now_s as u32);
+        // 8. Signed response; consumes one slot of the global budget.
+        self.neighbor_response_log_ms.push_back(now_ms);
+        let rx_ts = Self::calibrated_timestamp_s(now_s);
+        let resp =
+            NeighborResponsePayload::sign_new(&self.identity, &chal.nonce, challenger, rx_ts);
         self.nonce_counter = self.nonce_counter.wrapping_add(1);
         let Ok(mut resp_frame) = WireFrame::new(
             QoSClass::P1Verified,
             FrameType::NeighborResponse,
             1,
             FrameFlags::NONE,
-            chal.challenger_id.next_hop_hint(),
-            chal.challenger_id,
+            challenger.next_hop_hint(),
+            challenger,
             self.local_id(),
             self.nonce_counter,
             resp.encode(),
@@ -1245,11 +1500,33 @@ impl MeshRouter {
         Vec::new()
     }
 
+    /// Drops responder-budget entries older than `NEIGHBOR_RESPONSE_WINDOW_MS` (`N-5`).
+    fn prune_neighbor_response_log(&mut self, now_ms: u64) {
+        while let Some(&t) = self.neighbor_response_log_ms.front() {
+            if now_ms.saturating_sub(t) >= NEIGHBOR_RESPONSE_WINDOW_MS {
+                self.neighbor_response_log_ms.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Wall-clock stamp for signed control payloads: `now_s` once calibrated, else `0` so calibrated peers
+    /// treat the stamp as "uncalibrated originator" instead of rejecting it as pre-floor (`N-9`, `C-1`).
+    const fn calibrated_timestamp_s(now_s: u64) -> u32 {
+        if now_s >= CALIBRATED_EPOCH_FLOOR_S {
+            now_s as u32
+        } else {
+            0
+        }
+    }
+
     fn handle_neighbor_response(
         &mut self,
         rx_iface: InterfaceId,
         frame: &WireFrame,
         now_s: u64,
+        now_ms: u64,
     ) -> Vec<RouterAction> {
         if frame.header.hop_count != 0
             || frame.header.hop_limit != 1
@@ -1266,7 +1543,10 @@ impl MeshRouter {
                 reason: DropReason::UnauthenticatedControlFrame,
             }];
         };
-        if now_s.saturating_sub(tent.issued_s) > 30 {
+        // Round-trip bound (`C-1`, `N-5`): when `notify_tx_done` was called at radio `TX_DONE`, `issued_ms`
+        // is the exact `TX_DONE` timestamp and `max_rtt_ms == post_tx_grace_ms` (`ToA(response) + turnaround + 80 ms`,
+        // `373 ms < 2 * 275 ms` on `DTS_SF9_500K`), excluding store-and-forward relays.
+        if now_ms < tent.issued_ms || now_ms.saturating_sub(tent.issued_ms) > tent.max_rtt_ms {
             self.tentative_neighbors.remove(&frame.header.source);
             return alloc::vec![RouterAction::Dropped {
                 packet_id: frame.header.packet_id,
@@ -1290,10 +1570,9 @@ impl MeshRouter {
                 reason: DropReason::UnauthenticatedControlFrame,
             }];
         }
-        if now_s >= 1_700_000_000 && resp.rx_timestamp_s > 0 {
-            if resp.rx_timestamp_s < 1_700_000_000
-                || now_s.abs_diff(resp.rx_timestamp_s as u64) > 120
-            {
+        if now_s >= CALIBRATED_EPOCH_FLOOR_S && resp.rx_timestamp_s > 0 {
+            let ts = resp.rx_timestamp_s as u64;
+            if ts < CALIBRATED_EPOCH_FLOOR_S || now_s.abs_diff(ts) > NEIGHBOR_FRESHNESS_S {
                 return alloc::vec![RouterAction::Dropped {
                     packet_id: frame.header.packet_id,
                     reason: DropReason::UnauthenticatedControlFrame,
@@ -1594,8 +1873,156 @@ impl MeshRouter {
                 delay_ms,
                 frame: reb_frame.clone(),
             });
+            if is_indoor_portal && iface.transport == TransportClass::LocalPersonal {
+                let mut echo_copy = reb_frame.clone();
+                echo_copy.header.hop_limit = 1;
+                if self.pending_local_identity_echoes.len() >= 16 {
+                    self.pending_local_identity_echoes.pop_front();
+                }
+                self.pending_local_identity_echoes.push_back((
+                    now_s.saturating_add(2),
+                    iface.id,
+                    echo_copy,
+                ));
+            }
         }
         actions
+    }
+
+    fn local_identity_relay_is_newer(&self, source: &DestinationId, announce_seq: u32) -> bool {
+        self.local_identity_relay_seq
+            .get(source)
+            .map_or(true, |&(seq, _)| announce_seq > seq)
+    }
+
+    fn record_local_identity_relay(&mut self, source: DestinationId, announce_seq: u32, now_s: u64) {
+        if !self.local_identity_relay_seq.contains_key(&source)
+            && self.local_identity_relay_seq.len() >= MAX_LOCAL_IDENTITY_RELAY_ENTRIES
+        {
+            let oldest = self
+                .local_identity_relay_seq
+                .iter()
+                .min_by_key(|(_, &(_, seen_s))| seen_s)
+                .map(|(id, _)| *id);
+            if let Some(id) = oldest {
+                self.local_identity_relay_seq.remove(&id);
+            }
+        }
+        self.local_identity_relay_seq
+            .insert(source, (announce_seq, now_s));
+    }
+
+    /// Hands a verified `Announce` (`announce_seq` newer than any copy already handed over) to every tethered
+    /// `LocalPersonal` (BLE / Wi-Fi) interface other than `rx_iface` as a `hop_limit = 1` copy with the SEAD
+    /// hop token advanced (`E2`). Only `CAP_REPEATER` routers relay; no LoRa airtime is used.
+    fn emit_local_identity_relay(
+        &mut self,
+        frame: WireFrame,
+        announce_seq: u32,
+        rx_iface: InterfaceId,
+        crossed_wormhole: bool,
+        now_s: u64,
+    ) -> Vec<RouterAction> {
+        let mut actions = Vec::new();
+        if (self.capabilities & AnnouncePayload::CAP_REPEATER) == 0
+            || !self.local_identity_relay_is_newer(&frame.header.source, announce_seq)
+        {
+            return actions;
+        }
+        let next_hop_count = frame.header.hop_count.saturating_add(1);
+        if next_hop_count > AnnouncePayload::MAX_HOP_CHAIN_DEPTH {
+            return actions;
+        }
+        let orig_hop_count = frame.header.hop_count;
+        let mut local_ann = frame;
+        let ann_source = local_ann.header.source;
+        if !AnnouncePayload::advance_wire_hop_token(&mut local_ann, ann_source, announce_seq) {
+            return actions;
+        }
+        local_ann.header.hop_limit = 1;
+        local_ann.header.hop_count = next_hop_count;
+        local_ann.header.prev_hop_hint = self.local_id().next_hop_hint();
+        if crossed_wormhole {
+            local_ann.header.flags = local_ann.header.flags.with(FrameFlags::WORMHOLE_TRANSIT);
+        }
+        let is_indoor_portal = (self.capabilities & AnnouncePayload::CAP_CAPTIVE_PORTAL) != 0;
+        let delay_ms = 12 + ((local_ann.header.packet_id ^ self.local_id().next_hop_hint()) % 45);
+        let iface_list: Vec<InterfaceConfig> = self.interfaces.values().copied().collect();
+        for iface in iface_list {
+            if iface.transport == TransportClass::LocalPersonal
+                && (iface.id != rx_iface || orig_hop_count >= 1)
+            {
+                actions.push(RouterAction::Transmit {
+                    interface_id: iface.id,
+                    delay_ms,
+                    frame: local_ann.clone(),
+                });
+                if is_indoor_portal {
+                    if self.pending_local_identity_echoes.len() >= 16 {
+                        self.pending_local_identity_echoes.pop_front();
+                    }
+                    self.pending_local_identity_echoes.push_back((
+                        now_s.saturating_add(2),
+                        iface.id,
+                        local_ann.clone(),
+                    ));
+                }
+            }
+        }
+        if !actions.is_empty() {
+            self.record_local_identity_relay(ann_source, announce_seq, now_s);
+        }
+        actions
+    }
+
+    /// `E2` identity relay for a `SubGhzNarrow` `Announce` refused by the `E1` SNR admission floor. The copy
+    /// installs or refreshes no route, creates no neighbor entry, is not counted toward Trickle suppression
+    /// and is never rebroadcast on LoRa. When its Micro-PoW, Ed25519 signature, SEAD hop chain and
+    /// `DestinationId` binding verify and its `announce_seq` is newer than both the installed route and any
+    /// copy already handed over, tethered `LocalPersonal` clients still receive the self-certifying identity,
+    /// so they can open sealed messages from a sender whose announces reach this router only at weak SNR.
+    fn relay_snr_gated_announce_to_local_clients(
+        &mut self,
+        frame: &WireFrame,
+        rx_iface: InterfaceId,
+        now_s: u64,
+    ) -> Vec<RouterAction> {
+        let source = frame.header.source;
+        if source == self.local_id()
+            || (self.capabilities & AnnouncePayload::CAP_REPEATER) == 0
+            || !self.interfaces.values().any(|iface| {
+                iface.transport == TransportClass::LocalPersonal && iface.id != rx_iface
+            })
+        {
+            return Vec::new();
+        }
+        let verified_src = self.is_verified_source(&source, now_s);
+        let body: &[u8] = if frame.header.flags.contains(FrameFlags::HAS_POW) {
+            match frame.verify_pow(self.pow_difficulty_bits) {
+                Some(b) => b,
+                None => return Vec::new(),
+            }
+        } else if !verified_src && self.pow_difficulty_bits > 0 {
+            return Vec::new();
+        } else {
+            &frame.payload
+        };
+        let Ok(ann) = AnnouncePayload::decode(body) else {
+            return Vec::new();
+        };
+        let announce_seq = ann.announce_seq;
+        let newer_than_route = self
+            .routes
+            .get(&source)
+            .map_or(true, |r| announce_seq >= r.last_announce_seq);
+        if !newer_than_route || !self.local_identity_relay_is_newer(&source, announce_seq) {
+            return Vec::new();
+        }
+        if ann.verify_at_hop(source, frame.header.hop_count).is_err() {
+            return Vec::new();
+        }
+        let crossed_wormhole = frame.header.flags.contains(FrameFlags::WORMHOLE_TRANSIT);
+        self.emit_local_identity_relay(frame.clone(), announce_seq, rx_iface, crossed_wormhole, now_s)
     }
 
     fn handle_announce(
@@ -1607,14 +2034,23 @@ impl MeshRouter {
         frame: WireFrame,
         already_seen: bool,
         now_s: u64,
+        now_ms: u64,
     ) -> Vec<RouterAction> {
         let is_indoor_portal = (self.capabilities & AnnouncePayload::CAP_CAPTIVE_PORTAL) != 0;
-        // Reject transient constructive Rician multipath spikes (`+5.5 dB` max above `-10.5 dB` SF9 cliff -> `< -5 dB`
-        // outdoor, `< 0 dB` for low-elevation indoor `CAP_CAPTIVE_PORTAL` street portals) BEFORE touching `seen_packets`!
+        // SubGhzNarrow Announce SNR admission (`E1`/`G7`), applied BEFORE touching `seen_packets`:
+        // - indoor `CAP_CAPTIVE_PORTAL` street portals: `>= 1 dB` on every hop count;
+        // - outdoor, `hop_count == 0` (originator 1 hop away; still gated by the signed challenge): `>= -5 dB`;
+        // - outdoor, `hop_count >= 1` and no live route to the source: `>= -4 dB`;
+        // - outdoor, `hop_count >= 1` and a live route already exists: `>= -3 dB` (marginal relayed copies
+        //   cannot displace or refresh an existing path).
         if rx_transport == TransportClass::SubGhzNarrow {
-            let min_snr = if is_indoor_portal { 1 } else { -5 };
+            let min_snr = Self::announce_min_snr_db(
+                is_indoor_portal,
+                frame.header.hop_count,
+                self.has_live_route(&frame.header.source, now_s),
+            );
             if rx_snr_db < min_snr {
-                return Vec::new();
+                return self.relay_snr_gated_announce_to_local_clients(&frame, rx_iface, now_s);
             }
         }
 
@@ -1639,28 +2075,23 @@ impl MeshRouter {
         let min_possible_cost = wormhole_penalty
             + effective_first_hop
             + ((hops.saturating_sub(1)) as u32) * base_transit_cost;
+        // `N-4`: for an already-seen `Announce` the copy is counted toward RFC 6206 Trickle suppression
+        // (`mark_seen`) only AFTER its Micro-PoW and Ed25519 / SEAD checks below pass, so forged copies
+        // reusing `(source, packet_id)` cannot suppress a legitimate scheduled rebroadcast.
+        let mut already_seen_no_further_work = false;
         if already_seen {
-            // Already cryptographically validated on 1st reception: increment `seen_count` so RFC 6206
-            // Trickle rebroadcast suppression (`should_suppress_scheduled_rebroadcast`) hears neighbor copies!
-            self.mark_seen(
-                frame.header.source,
-                frame.header.packet_id,
-                frame.header.qos,
-                FrameType::Announce,
-                now_s,
-            );
             if hops == 1 && !self.is_verified_1hop_neighbor(&frame.header.source, now_s) {
                 if self
                     .tentative_neighbors
                     .get(&frame.header.source)
                     .map_or(false, |t| t.issued_s > 0 && now_s.saturating_sub(t.issued_s) < 6)
                 {
-                    return Vec::new();
+                    already_seen_no_further_work = true;
                 }
             } else if let Some(existing) = self.routes.get(&frame.header.source) {
                 let live = now_s.saturating_sub(existing.last_seen_s) <= self.route_expiry_s;
                 if live && min_possible_cost + 4 >= existing.cost {
-                    return Vec::new();
+                    already_seen_no_further_work = true;
                 }
             }
         }
@@ -1696,10 +2127,17 @@ impl MeshRouter {
                 reason: DropReason::InvalidAnnounceSignature,
             }];
         };
+        // A tuple Ed25519-verified on first reception (installed route, or held tentative neighbor) needs only
+        // the SEAD chain on later copies; this bounds the `N-4` per-copy cost to hashing.
+        let ann_digest = ann.verified_tuple_digest();
         let tuple_already_verified = self
             .routes
             .get(&frame.header.source)
-            .map_or(false, |r| r.verified_tuple_digest == ann.verified_tuple_digest());
+            .map_or(false, |r| r.verified_tuple_digest == ann_digest)
+            || self
+                .tentative_neighbors
+                .get(&frame.header.source)
+                .map_or(false, |t| t.ann.verified_tuple_digest() == ann_digest);
         let sig_res = if tuple_already_verified {
             ann.verify_sead_chain_only(frame.header.source, frame.header.hop_count)
         } else {
@@ -1712,6 +2150,35 @@ impl MeshRouter {
             }];
         }
 
+        if already_seen {
+            // `N-4`: verified duplicate copy; now it may count toward Trickle suppression.
+            self.mark_seen(
+                frame.header.source,
+                frame.header.packet_id,
+                frame.header.qos,
+                FrameType::Announce,
+                now_s,
+            );
+            if already_seen_no_further_work {
+                if (rx_transport != TransportClass::LocalPersonal || frame.header.hop_count >= 1)
+                    && self
+                        .routes
+                        .get(&frame.header.source)
+                        .map_or(true, |r| ann.announce_seq >= r.last_announce_seq)
+                    && self.local_identity_relay_is_newer(&frame.header.source, ann.announce_seq)
+                {
+                    return self.emit_local_identity_relay(
+                        frame,
+                        ann.announce_seq,
+                        rx_iface,
+                        crossed_wormhole,
+                        now_s,
+                    );
+                }
+                return Vec::new();
+            }
+        }
+
         // 3. Reboot-safe `announce_seq` freshness & same-seq replay protection (`P2-02`, `P2-14`).
         if let Some(existing) = self.routes.get(&frame.header.source) {
             let live = now_s.saturating_sub(existing.last_seen_s) <= self.route_expiry_s;
@@ -1722,6 +2189,21 @@ impl MeshRouter {
                 if ann.announce_seq == existing.last_announce_seq {
                     let same_wave = now_s.saturating_sub(existing.last_seen_s) <= 5;
                     if !same_wave || min_possible_cost + 4 >= existing.cost {
+                        if (rx_transport != TransportClass::LocalPersonal
+                            || frame.header.hop_count >= 1)
+                            && self.local_identity_relay_is_newer(
+                                &frame.header.source,
+                                ann.announce_seq,
+                            )
+                        {
+                            return self.emit_local_identity_relay(
+                                frame,
+                                ann.announce_seq,
+                                rx_iface,
+                                crossed_wormhole,
+                                now_s,
+                            );
+                        }
                         return Vec::new();
                     }
                 }
@@ -1827,8 +2309,9 @@ impl MeshRouter {
             }
 
             self.nonce_counter = self.nonce_counter.wrapping_add(1);
+            // Nonce PRF domain is distinct from the Ed25519 challenge signing domain (`N-5`).
             let mut h = blake3::Hasher::new();
-            h.update(b"cellfall.nbr.chal.v2");
+            h.update(b"cellfall.nbr.nonce.v2");
             h.update(self.identity.master_seed());
             h.update(&self.local_id().0);
             h.update(&frame.header.source.0);
@@ -1836,6 +2319,78 @@ impl MeshRouter {
             h.update(&self.nonce_counter.to_be_bytes());
             let mut nonce = [0u8; 16];
             nonce.copy_from_slice(&h.finalize().as_bytes()[0..16]);
+
+            let my_hint = self.local_id().next_hop_hint();
+            let src_hint = frame.header.source.next_hop_hint();
+            let scheduled_challenge_delay_ms: u32 = if rx_transport == TransportClass::SubGhzNarrow {
+                let base_slot = if rx_snr_db >= 0 {
+                    (src_hint.wrapping_mul(31) ^ my_hint) % 16
+                } else {
+                    16 + ((src_hint.wrapping_mul(31) ^ my_hint) % 16)
+                };
+                60 + base_slot * 540
+            } else {
+                2 + (my_hint % 15)
+            };
+            let post_tx_grace_ms = if rx_transport == TransportClass::SubGhzNarrow {
+                self.subghz_response_rtt_grace_ms()
+            } else {
+                NEIGHBOR_RTT_GRACE_FAST_MS
+            };
+
+            // Self-authenticating `148 B` challenge (`C-1`, `N-5`) + 8-bit Micro-PoW when PoW is enforced
+            // (`48 + 148 + 4 = 200 B <= 220 B`).
+            let chal = NeighborChallengePayload::sign_new(
+                &self.identity,
+                nonce,
+                frame.header.source,
+                Self::calibrated_timestamp_s(now_s),
+            );
+            let Ok(mut chal_frame) = WireFrame::new(
+                QoSClass::P1Verified,
+                FrameType::NeighborChallenge,
+                1,
+                FrameFlags::NONE,
+                src_hint,
+                frame.header.source,
+                self.local_id(),
+                self.nonce_counter,
+                chal.encode(),
+            ) else {
+                return Vec::new();
+            };
+            chal_frame.header.prev_hop_hint = my_hint;
+            if self.pow_difficulty_bits > 0
+                && chal_frame
+                    .attach_micro_pow(NEIGHBOR_CHALLENGE_POW_BITS)
+                    .is_err()
+            {
+                return Vec::new();
+            }
+
+            if !matches!(
+                self.airtime.try_admit_tx(
+                    rx_transport,
+                    QoSClass::P1Verified,
+                    self.local_id(),
+                    chal_frame.wire_len(),
+                    now_s
+                ),
+                AirtimeDecision::Admitted { .. }
+            ) {
+                return Vec::new();
+            }
+
+            let chal_toa_ms = if rx_transport == TransportClass::SubGhzNarrow {
+                (self
+                    .airtime
+                    .modulation
+                    .time_on_air_us(chal_frame.wire_len())
+                    + 999)
+                    / 1_000
+            } else {
+                2
+            };
 
             if !self.tentative_neighbors.contains_key(&frame.header.source)
                 && self.tentative_neighbors.len() >= MAX_TENTATIVE_NEIGHBORS
@@ -1853,7 +2408,14 @@ impl MeshRouter {
                 frame.header.source,
                 TentativeNeighbor {
                     nonce,
+                    challenge_packet_id: chal_frame.header.packet_id,
                     issued_s: now_s,
+                    issued_ms: now_ms,
+                    max_rtt_ms: scheduled_challenge_delay_ms as u64
+                        + chal_toa_ms
+                        + post_tx_grace_ms,
+                    post_tx_grace_ms,
+                    tx_done_stamped: false,
                     rx_iface,
                     rx_transport,
                     rx_snr_db,
@@ -1863,55 +2425,11 @@ impl MeshRouter {
                 },
             );
 
-            let chal = NeighborChallengePayload {
-                nonce,
-                challenger_id: self.local_id(),
-                timestamp_s: now_s as u32,
-            };
-            let Ok(mut chal_frame) = WireFrame::new(
-                QoSClass::P1Verified,
-                FrameType::NeighborChallenge,
-                1,
-                FrameFlags::NONE,
-                frame.header.source.next_hop_hint(),
-                frame.header.source,
-                self.local_id(),
-                self.nonce_counter,
-                chal.encode(),
-            ) else {
-                return Vec::new();
-            };
-            chal_frame.header.prev_hop_hint = self.local_id().next_hop_hint();
-
-            if matches!(
-                self.airtime.try_admit_tx(
-                    rx_transport,
-                    QoSClass::P1Verified,
-                    self.local_id(),
-                    chal_frame.wire_len(),
-                    now_s
-                ),
-                AirtimeDecision::Admitted { .. }
-            ) {
-                let my_hint = self.local_id().next_hop_hint();
-                let src_hint = frame.header.source.next_hop_hint();
-                let delay_ms = if rx_transport == TransportClass::SubGhzNarrow {
-                    let base_slot = if rx_snr_db >= 0 {
-                        (src_hint.wrapping_mul(31) ^ my_hint) % 16
-                    } else {
-                        16 + ((src_hint.wrapping_mul(31) ^ my_hint) % 16)
-                    };
-                    60 + base_slot * 540
-                } else {
-                    2 + (my_hint % 15)
-                };
-                return alloc::vec![RouterAction::Transmit {
-                    interface_id: rx_iface,
-                    delay_ms,
-                    frame: chal_frame,
-                }];
-            }
-            return Vec::new();
+            return alloc::vec![RouterAction::Transmit {
+                interface_id: rx_iface,
+                delay_ms: scheduled_challenge_delay_ms,
+                frame: chal_frame,
+            }];
         }
 
         // Oracle-free reverse-path resolution using `frame.header.prev_hop_hint` (`B-01`).
@@ -1948,7 +2466,17 @@ impl MeshRouter {
             })
         };
         if rx_transport == TransportClass::SubGhzNarrow && next_is_portal && rx_snr_db < 1 {
-            return Vec::new();
+            // Same link-quality gate as `E1`: no route, but the fully verified identity still reaches
+            // this router's tethered clients (`E2`).
+            let seq = ann.announce_seq;
+            let newer_than_route = self
+                .routes
+                .get(&frame.header.source)
+                .map_or(true, |r| seq >= r.last_announce_seq);
+            if !newer_than_route {
+                return Vec::new();
+            }
+            return self.emit_local_identity_relay(frame, seq, rx_iface, crossed_wormhole, now_s);
         }
         let indoor_transit_bias = if hops >= 3 && next_is_portal { 36 } else { 0 };
         let adjusted_cost = min_possible_cost + (snr_penalty + indoor_transit_bias).min(88);
@@ -1957,7 +2485,8 @@ impl MeshRouter {
         let is_newer_seq_for_ble = self
             .routes
             .get(&frame.header.source)
-            .map_or(true, |r| announce_seq > r.last_announce_seq);
+            .map_or(true, |r| announce_seq >= r.last_announce_seq)
+            && self.local_identity_relay_is_newer(&frame.header.source, announce_seq);
         let route_installed = self.try_install_route(
             frame.header.source,
             next_hop,
@@ -2008,39 +2537,23 @@ impl MeshRouter {
             }
         }
 
+        if emitted_to_local_personal {
+            self.record_local_identity_relay(frame.header.source, announce_seq, now_s);
+        }
+
         // Deliver newer-sequence remote announces over 1-hop `LocalPersonal` (BLE/Wi-Fi, 0 LoRa airtime!)
         // so locally tethered smartphones reliably learn verified peer keys over lossy 2.4 GHz BLE (`E2`).
         if is_newer_seq_for_ble
             && !emitted_to_local_personal
-            && rx_transport != TransportClass::LocalPersonal
-            && (self.capabilities & AnnouncePayload::CAP_REPEATER) != 0
+            && (rx_transport != TransportClass::LocalPersonal || frame.header.hop_count >= 1)
         {
-            let next_hop_count = frame.header.hop_count.saturating_add(1);
-            if next_hop_count <= AnnouncePayload::MAX_HOP_CHAIN_DEPTH {
-                let mut local_ann = frame;
-                let ann_source = local_ann.header.source;
-                if AnnouncePayload::advance_wire_hop_token(&mut local_ann, ann_source, announce_seq)
-                {
-                    local_ann.header.hop_limit = 1;
-                    local_ann.header.hop_count = next_hop_count;
-                    local_ann.header.prev_hop_hint = self.local_id().next_hop_hint();
-                    if crossed_wormhole {
-                        local_ann.header.flags =
-                            local_ann.header.flags.with(FrameFlags::WORMHOLE_TRANSIT);
-                    }
-                    let delay_ms =
-                        12 + ((local_ann.header.packet_id ^ self.local_id().next_hop_hint()) % 45);
-                    for iface in self.interfaces.values() {
-                        if iface.transport == TransportClass::LocalPersonal && iface.id != rx_iface {
-                            actions.push(RouterAction::Transmit {
-                                interface_id: iface.id,
-                                delay_ms,
-                                frame: local_ann.clone(),
-                            });
-                        }
-                    }
-                }
-            }
+            actions.extend(self.emit_local_identity_relay(
+                frame,
+                announce_seq,
+                rx_iface,
+                crossed_wormhole,
+                now_s,
+            ));
         }
 
         actions
@@ -2094,8 +2607,17 @@ impl MeshRouter {
 
         // 1. Are we the final destination?
         if frame.header.destination == self.local_id() {
-            self.pending_fallbacks
-                .remove(&(frame.header.source, frame.header.packet_id));
+            // `C-2` permanent-cancel path (b): final local delivery. Only a fallback whose stored frame is itself
+            // addressed to this node is released, so a forged `destination == self` copy reusing a relayed
+            // `(source, packet_id)` cannot cancel a bystander backup held for another destination.
+            let fb_key = (frame.header.source, frame.header.packet_id);
+            if self
+                .pending_fallbacks
+                .get(&fb_key)
+                .map_or(false, |fb| fb.frame.header.destination == self.local_id())
+            {
+                self.pending_fallbacks.remove(&fb_key);
+            }
             let is_prio = Self::is_priority_dedup(frame.header.qos, frame.header.frame_type);
             let already_delivered_24h = frame.header.frame_type != FrameType::DeliveryAck
                 && if is_prio {
@@ -2134,8 +2656,11 @@ impl MeshRouter {
             if frame.header.flags.contains(FrameFlags::REQ_ACK)
                 && frame.header.frame_type != FrameType::DeliveryAck
             {
+                // N-9: stamp wall-clock seconds only when this node's clock is calibrated; uptime seconds
+                // would fail `is_timestamp_sane` on calibrated receivers, so an uncalibrated node stamps 0.
+                let receipt_ts = Self::calibrated_timestamp_s(now_s);
                 let receipt =
-                    DeliveryAckReceipt::sign_for_frame_at(&self.identity, frame, now_s as u32);
+                    DeliveryAckReceipt::sign_for_frame_at(&self.identity, frame, receipt_ts);
                 let next_hint = self
                     .lookup_route(&frame.header.source, now_s)
                     .map(|r| r.next_hop_hint)
@@ -2157,7 +2682,9 @@ impl MeshRouter {
                         frame.header.source,
                         self.local_id(),
                         receipt.acked_packet_id,
+                        receipt.content_hash16,
                         now_s,
+                        true,
                     );
                     self.mark_seen(
                         self.local_id(),
@@ -2185,6 +2712,28 @@ impl MeshRouter {
         if !is_repeater {
             return Vec::new();
         }
+        if frame.header.frame_type != FrameType::DeliveryAck {
+            let content_hash = frame.content_hash16();
+            if self.has_acknowledged_unicast(
+                frame.header.source,
+                frame.header.destination,
+                frame.header.packet_id,
+                &content_hash,
+                now_s,
+            ) {
+                let fb_key = (frame.header.source, frame.header.packet_id);
+                if self.pending_fallbacks.get(&fb_key).map_or(false, |fb| {
+                    fb.frame.header.destination == frame.header.destination
+                        && fb.frame.content_hash16() == content_hash
+                }) {
+                    self.pending_fallbacks.remove(&fb_key);
+                }
+                return alloc::vec![RouterAction::Dropped {
+                    packet_id: frame.header.packet_id,
+                    reason: DropReason::Duplicate,
+                }];
+            }
+        }
         if frame.header.hop_limit <= 1 || frame.header.hop_count >= 15 {
             return alloc::vec![RouterAction::Dropped {
                 packet_id: frame.header.packet_id,
@@ -2196,7 +2745,21 @@ impl MeshRouter {
         let designated_for_us = incoming_designated_hint == 0
             || incoming_designated_hint == self.local_id().next_hop_hint();
 
-        if let Some(route) = self.lookup_route(&frame.header.destination, now_s).cloned() {
+        let route_opt = self
+            .lookup_route(&frame.header.destination, now_s)
+            .cloned()
+            .or_else(|| {
+                if designated_for_us
+                    && rx_transport == TransportClass::LocalPersonal
+                    && (self.capabilities & AnnouncePayload::CAP_CAPTIVE_PORTAL) != 0
+                {
+                    self.best_verified_subghz_uplink(now_s)
+                } else {
+                    None
+                }
+            });
+
+        if let Some(route) = route_opt {
             let Some(out_cfg) = self.interfaces.get(&route.interface_id).copied() else {
                 return Vec::new();
             };
@@ -2239,6 +2802,10 @@ impl MeshRouter {
             }
 
             if designated_for_us {
+                // `C-2` path (c): designated-forwarder supersession. This node now forwards the identical
+                // envelope itself (transmit, congestion-defer queue, or DTN custody below), so its own bystander
+                // backup for the same `(source, packet_id)` is redundant and is replaced; a self-ARQ fallback may be
+                // re-armed for the new transmission. Overheard (non-designated) copies never reach this path.
                 if self
                     .pending_fallbacks
                     .get(&(frame.header.source, frame.header.packet_id))
@@ -2274,23 +2841,39 @@ impl MeshRouter {
                         (rx_transport != TransportClass::SubGhzNarrow && util_now < 22)
                             || route.hops == 2
                             || (!is_indoor_portal && route.hops >= 3 && util_now < 22);
-                    if out_cfg.transport == TransportClass::SubGhzNarrow
+                    let fb_cap = if fwd.header.qos == QoSClass::P0Sos {
+                        128
+                    } else {
+                        96
+                    };
+                    let is_last_mile_personal_arq =
+                        out_cfg.transport == TransportClass::LocalPersonal
+                            && route.hops == 1
+                            && fwd.header.flags.contains(FrameFlags::REQ_ACK)
+                            && matches!(fwd.header.qos, QoSClass::P0Sos | QoSClass::P1Verified);
+                    if ((out_cfg.transport == TransportClass::SubGhzNarrow && arm_self_arq)
+                        || is_last_mile_personal_arq)
                         && fwd.header.frame_type == FrameType::UnicastData
-                        && arm_self_arq
                         && route.next_hop_hint != 0
                         && !frame.header.flags.contains(FrameFlags::FALLBACK_ROUTE)
-                        && self.pending_fallbacks.len() < 32
+                        && self.pending_fallbacks.len() < fb_cap
                     {
-                        let toa_ms = (self.airtime.modulation.time_on_air_us(fwd.wire_len()) / 1000)
-                            .max(40);
                         let my_hint = self.local_id().next_hop_hint();
-                        let jitter = (((fwd.header.packet_id ^ my_hint) % 9) as u64) * 160;
-                        let base_wait_ms = (6 * toa_ms) + 950;
+                        let due_offset_ms = if is_last_mile_personal_arq {
+                            1_200 + (((fwd.header.packet_id ^ my_hint) % 5) as u64) * 90
+                        } else {
+                            let toa_ms =
+                                (self.airtime.modulation.time_on_air_us(fwd.wire_len()) / 1000)
+                                    .max(40);
+                            let jitter = (((fwd.header.packet_id ^ my_hint) % 9) as u64) * 160;
+                            (6 * toa_ms) + 950 + jitter
+                        };
                         self.pending_fallbacks.insert(
                             (fwd.header.source, fwd.header.packet_id),
                             PendingFallback {
                                 interface_id: out_cfg.id,
-                                due_ms: now_ms + base_wait_ms + jitter,
+                                created_s: now_s,
+                                due_ms: now_ms + due_offset_ms,
                                 expected_primary_prev_hint: route.next_hop_hint,
                                 expected_overheard_hop: fwd.header.hop_count.saturating_add(1),
                                 backup_hops_to_dst: route.hops,
@@ -2360,6 +2943,11 @@ impl MeshRouter {
                         _ => 6,
                     }
                 };
+                let fb_cap = if fwd.header.qos == QoSClass::P0Sos {
+                    128
+                } else {
+                    96
+                };
                 let in_forward_cone = incoming_designated_hint != 0
                     && ((independent_alternate && rx_snr_db >= min_backup_snr)
                         || strong_midhop_bridge)
@@ -2367,7 +2955,7 @@ impl MeshRouter {
                     && route.hops <= max_forward_hops
                     && !frame.header.flags.contains(FrameFlags::FALLBACK_ROUTE);
                 if in_forward_cone
-                    && self.pending_fallbacks.len() < 32
+                    && self.pending_fallbacks.len() < fb_cap
                     && !self
                         .pending_fallbacks
                         .contains_key(&(fwd.header.source, fwd.header.packet_id))
@@ -2382,6 +2970,7 @@ impl MeshRouter {
                         (fwd.header.source, fwd.header.packet_id),
                         PendingFallback {
                             interface_id: out_cfg.id,
+                            created_s: now_s,
                             due_ms: now_ms + (4 * toa_ms) + 850 + slot + jitter,
                             expected_primary_prev_hint: incoming_designated_hint,
                             expected_overheard_hop: fwd.header.hop_count,
@@ -2498,7 +3087,10 @@ impl MeshRouter {
     const fn is_priority_dedup(qos: QoSClass, frame_type: FrameType) -> bool {
         matches!(
             frame_type,
-            FrameType::SosBroadcast | FrameType::Bulletin | FrameType::DeliveryAck
+            FrameType::SosBroadcast
+                | FrameType::Bulletin
+                | FrameType::DeliveryAck
+                | FrameType::CustodySync
         ) || (matches!(frame_type, FrameType::UnicastData | FrameType::Fragment)
             && matches!(qos, QoSClass::P0Sos | QoSClass::P1Verified))
     }
@@ -2543,17 +3135,6 @@ impl MeshRouter {
         self.delivered_priority_24h.push_back((key, now_s));
     }
 
-    fn sos_digest(source: DestinationId, frame_type: FrameType, payload: &[u8]) -> [u8; 16] {
-        let mut h = blake3::Hasher::new();
-        h.update(b"cellfall.sos.dedup.v2");
-        h.update(&source.0);
-        h.update(&[frame_type as u8]);
-        h.update(payload);
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&h.finalize().as_bytes()[0..16]);
-        out
-    }
-
     fn has_seen_sos_digest(
         &self,
         source: DestinationId,
@@ -2561,10 +3142,8 @@ impl MeshRouter {
         payload: &[u8],
         now_s: u64,
     ) -> bool {
-        let digest = Self::sos_digest(source, frame_type, payload);
         self.seen_sos_digests
-            .iter()
-            .any(|&(d, ts)| d == digest && now_s.saturating_sub(ts) <= 86_400)
+            .contains(source, frame_type, payload, now_s)
     }
 
     fn record_sos_digest(
@@ -2574,16 +3153,14 @@ impl MeshRouter {
         payload: &[u8],
         now_s: u64,
     ) {
-        self.seen_sos_digests
-            .retain(|&(_, ts)| now_s.saturating_sub(ts) <= 86_400);
-        let digest = Self::sos_digest(source, frame_type, payload);
-        if self.seen_sos_digests.iter().any(|&(d, _)| d == digest) {
-            return;
-        }
-        if self.seen_sos_digests.len() >= 128 {
-            self.seen_sos_digests.pop_front();
-        }
-        self.seen_sos_digests.push_back((digest, now_s));
+        let _ = self
+            .seen_sos_digests
+            .insert(source, frame_type, payload, now_s);
+    }
+
+    /// Capacity of the `M-04` SOS / Bulletin digest cache (`(max_routes * 2).clamp(256, 2048)`).
+    pub fn sos_digest_capacity(&self) -> usize {
+        self.seen_sos_digests.capacity()
     }
 
     fn has_seen_delivery_ack(
@@ -2596,7 +3173,21 @@ impl MeshRouter {
         let key = (orig_source, orig_dest, acked_packet_id);
         self.seen_delivery_acks
             .iter()
-            .any(|&(k, ts)| k == key && now_s.saturating_sub(ts) <= 86_400)
+            .any(|&(k, _, ts, relayed)| k == key && relayed && now_s.saturating_sub(ts) <= 86_400)
+    }
+
+    fn has_acknowledged_unicast(
+        &self,
+        orig_source: DestinationId,
+        orig_dest: DestinationId,
+        packet_id: u32,
+        content_hash16: &[u8; 16],
+        now_s: u64,
+    ) -> bool {
+        let key = (orig_source, orig_dest, packet_id);
+        self.seen_delivery_acks.iter().any(|&(k, ref h, ts, _)| {
+            k == key && h == content_hash16 && now_s.saturating_sub(ts) <= 86_400
+        })
     }
 
     fn record_seen_delivery_ack(
@@ -2604,23 +3195,28 @@ impl MeshRouter {
         orig_source: DestinationId,
         orig_dest: DestinationId,
         acked_packet_id: u32,
+        content_hash16: [u8; 16],
         now_s: u64,
+        relayed_ack: bool,
     ) {
         self.seen_delivery_acks
-            .retain(|&(_, ts)| now_s.saturating_sub(ts) <= 86_400);
+            .retain(|&(_, _, ts, _)| now_s.saturating_sub(ts) <= 86_400);
         let key = (orig_source, orig_dest, acked_packet_id);
         if let Some(entry) = self
             .seen_delivery_acks
             .iter_mut()
-            .find(|(k, _)| *k == key)
+            .find(|(k, _, _, _)| *k == key)
         {
-            entry.1 = now_s;
+            entry.1 = content_hash16;
+            entry.2 = now_s;
+            entry.3 |= relayed_ack;
             return;
         }
         if self.seen_delivery_acks.len() >= 128 {
             self.seen_delivery_acks.pop_front();
         }
-        self.seen_delivery_acks.push_back((key, now_s));
+        self.seen_delivery_acks
+            .push_back((key, content_hash16, now_s, relayed_ack));
     }
 
     fn rotate_bloom_if_due(&mut self, now_s: u64) {
@@ -2692,7 +3288,8 @@ impl MeshRouter {
             let age_s = now_s.saturating_sub(last_ts);
             if frame_type == FrameType::UnicastData {
                 let max_attempts = match qos {
-                    QoSClass::P0Sos | QoSClass::P1Verified => 5,
+                    QoSClass::P0Sos => 9,
+                    QoSClass::P1Verified => 6,
                     _ => 3,
                 };
                 if age_s < 14 || count >= max_attempts {
@@ -2705,7 +3302,8 @@ impl MeshRouter {
             }
         }
 
-        // C-3 invariant: P0Sos, P1Verified, DeliveryAck, and Bulletin NEVER consult the shared P2/P3 Bloom filter!
+        // C-3 / N-12 invariant: P0Sos, P1Verified, DeliveryAck, Bulletin, and CustodySync NEVER consult the
+        // shared P2/P3 Bloom filter.
         if is_prio {
             if is_for_us_unicast && self.has_delivered_priority_24h(source, packet_id, now_s) {
                 return true;
@@ -2713,9 +3311,7 @@ impl MeshRouter {
             return false;
         }
 
-        if (is_for_us_unicast || frame_type == FrameType::CustodySync)
-            && self.check_bloom_24h(source, packet_id, now_s)
-        {
+        if is_for_us_unicast && self.check_bloom_24h(source, packet_id, now_s) {
             return true;
         }
         false
@@ -2809,9 +3405,9 @@ const fn HEADER_LEN_CHECK(payload_len: usize) -> usize {
     crate::wire::HEADER_LEN + payload_len
 }
 
-/// Two-tier `Announce` contention scheduler (`ToA(198B @ SF9/500kHz) = 325 ms`):
+/// Two-tier `Announce` contention scheduler (`ToA(206..220B @ SF9/500kHz) = 264.4..285.0 ms`):
 /// - Dedicated rooftop backbone repeaters & Starlink gateways (`!is_indoor_portal`) contend first across
-///   a `2.5x ToA` window (`25..820 ms`) ordered by sweet-spot SNR (`-5..+4 dB` outer-ring advance first).
+///   a `~2.9x ToA` window (`25..820 ms`) ordered by sweet-spot SNR (`-5..+4 dB` outer-ring advance first).
 /// - Indoor street-level captive-portal relays (`is_indoor_portal`) wait (`900..1,720 ms`) so they overhear
 ///   their rooftop parent and Trickle-suppress redundant low-elevation street echoes instead of silencing the mast!
 fn announce_tier_delay_ms(
@@ -2848,4 +3444,149 @@ fn snr_contention_delay_ms(rx_snr_db: i8, packet_id: u32, node_hint: u32) -> u32
     let clamped = (rx_snr_db as i32).clamp(-5, 16);
     let normalized = (clamped + 5) as u32; // 0 (-5 dB) ..= 21 (+16 dB)
     25 + (normalized * 34) + jitter
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn router(max_routes: usize) -> MeshRouter {
+        MeshRouter::new(
+            IdentityKeypair::from_seed([9; 32]),
+            "t",
+            0,
+            4_096,
+            max_routes,
+        )
+    }
+
+    #[test]
+    fn originated_sos_uses_shared_sos_hop_limit_and_other_broadcasts_keep_origin_scope() {
+        let mut r = router(64);
+        r.add_interface(InterfaceId(0), TransportClass::SubGhzNarrow);
+        let hop_limit_of = |actions: &[RouterAction]| -> Vec<u8> {
+            actions
+                .iter()
+                .filter_map(|a| match a {
+                    RouterAction::Transmit { frame, .. } => Some(frame.header.hop_limit),
+                    _ => None,
+                })
+                .collect()
+        };
+        let sos = r
+            .originate_frame(
+                QoSClass::P0Sos,
+                FrameType::SosBroadcast,
+                FrameFlags::NONE,
+                DestinationId::BROADCAST,
+                alloc::vec![1, 2, 3, 4],
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(hop_limit_of(&sos), alloc::vec![crate::wire::DEFAULT_SOS_HOP_LIMIT]);
+        let bulletin = r
+            .originate_frame(
+                QoSClass::P1Verified,
+                FrameType::Bulletin,
+                FrameFlags::NONE,
+                DestinationId::BROADCAST,
+                alloc::vec![5, 6, 7, 8],
+                1_001,
+            )
+            .unwrap();
+        assert_eq!(hop_limit_of(&bulletin), alloc::vec![5]);
+    }
+
+    #[test]
+    fn announce_min_snr_floor_table() {
+        // Outdoor SubGhzNarrow: 1-hop -5 dB; multi-hop -4 dB without a live route, -3 dB with one.
+        assert_eq!(MeshRouter::announce_min_snr_db(false, 0, false), -5);
+        assert_eq!(MeshRouter::announce_min_snr_db(false, 0, true), -5);
+        assert_eq!(MeshRouter::announce_min_snr_db(false, 1, false), -4);
+        assert_eq!(MeshRouter::announce_min_snr_db(false, 6, false), -4);
+        assert_eq!(MeshRouter::announce_min_snr_db(false, 1, true), -3);
+        assert_eq!(MeshRouter::announce_min_snr_db(false, 6, true), -3);
+        // Indoor portal keeps the +1 dB floor regardless of hop count.
+        assert_eq!(MeshRouter::announce_min_snr_db(true, 0, false), 1);
+        assert_eq!(MeshRouter::announce_min_snr_db(true, 3, true), 1);
+    }
+
+    #[test]
+    fn custody_sync_shares_priority_dedup_and_bulk_unicast_does_not() {
+        assert!(MeshRouter::is_priority_dedup(
+            QoSClass::P3Bulk,
+            FrameType::CustodySync
+        ));
+        assert!(MeshRouter::is_priority_dedup(
+            QoSClass::P2Public,
+            FrameType::CustodySync
+        ));
+        assert!(MeshRouter::is_priority_dedup(
+            QoSClass::P0Sos,
+            FrameType::SosBroadcast
+        ));
+        assert!(MeshRouter::is_priority_dedup(
+            QoSClass::P2Public,
+            FrameType::DeliveryAck
+        ));
+        assert!(MeshRouter::is_priority_dedup(
+            QoSClass::P1Verified,
+            FrameType::UnicastData
+        ));
+        assert!(!MeshRouter::is_priority_dedup(
+            QoSClass::P2Public,
+            FrameType::UnicastData
+        ));
+        assert!(!MeshRouter::is_priority_dedup(
+            QoSClass::P1Verified,
+            FrameType::Announce
+        ));
+    }
+
+    #[test]
+    fn calibrated_timestamp_is_zero_until_wall_clock_is_calibrated() {
+        assert_eq!(MeshRouter::calibrated_timestamp_s(0), 0);
+        assert_eq!(
+            MeshRouter::calibrated_timestamp_s(CALIBRATED_EPOCH_FLOOR_S - 1),
+            0
+        );
+        assert_eq!(
+            MeshRouter::calibrated_timestamp_s(CALIBRATED_EPOCH_FLOOR_S),
+            1_700_000_000
+        );
+        assert_eq!(
+            MeshRouter::calibrated_timestamp_s(1_765_000_000),
+            1_765_000_000
+        );
+    }
+
+    #[test]
+    fn sos_digest_cache_scales_with_max_routes() {
+        assert_eq!(router(16).sos_digest_capacity(), 256);
+        assert_eq!(router(128).sos_digest_capacity(), 256);
+        assert_eq!(router(600).sos_digest_capacity(), 1_200);
+        assert_eq!(router(5_000).sos_digest_capacity(), 2_048);
+    }
+
+    #[test]
+    fn neighbor_response_budget_window_is_60_s_and_capped_at_12() {
+        assert_eq!(NEIGHBOR_RESPONSE_GLOBAL_CAP, 12);
+        assert_eq!(NEIGHBOR_RESPONSE_WINDOW_MS, 60_000);
+        assert_eq!(NEIGHBOR_RESPONDER_TURNAROUND_SUBGHZ_MS, 18);
+        assert!(NEIGHBOR_RTT_MARGIN_SUBGHZ_MS <= 100);
+        assert_eq!(NEIGHBOR_RTT_GRACE_FAST_MS, 120);
+        let mut r = router(64);
+        // 212 B NeighborResponse on DTS_SF9_500K takes 275 ms; grace (373 ms) < 2 * 275 ms = 550 ms.
+        assert_eq!(r.subghz_response_rtt_grace_ms(), 373);
+        assert!(r.subghz_response_rtt_grace_ms() < 2 * 275);
+        for t in [1_000u64, 2_000, 61_000] {
+            r.neighbor_response_log_ms.push_back(t);
+        }
+        r.prune_neighbor_response_log(60_999);
+        assert_eq!(r.neighbor_response_log_ms.len(), 3);
+        r.prune_neighbor_response_log(61_000);
+        assert_eq!(r.neighbor_response_log_ms.len(), 2);
+        r.prune_neighbor_response_log(200_000);
+        assert!(r.neighbor_response_log_ms.is_empty());
+    }
 }
