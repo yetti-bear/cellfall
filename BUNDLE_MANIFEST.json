@@ -1,14 +1,14 @@
 {
-  "bundle": "cellfall-pass6-go-closure",
-  "parent_commit": "06c9498",
-  "parent_commit_full": "06c94980cf31534751da0b52e54680b4e45f505b",
-  "base_commit": "06c9498",
+  "bundle": "cellfall-pass6-patent-pending",
+  "parent_commit": "4a66f54",
+  "parent_commit_full": "4a66f54a62b4c36dfc0116606a9d9c448169d368",
+  "base_commit": "4a66f54",
   "frozen_rust_gate_commit": "cb229e7",
   "delta_from_pass4_commit": "09cf447",
   "base_commit_verified": true,
-  "base_commit_note": "Generated against git parent commit 06c9498 (06c94980cf31534751da0b52e54680b4e45f505b); a git commit cannot embed its own post-commit SHA inside a tracked file without circular hashing, so tree_sha256 below commits deterministically to all 100 non-manifest tracked files.",
-  "tree_sha256": "ab27438e804a1958172baad2c6c1bfd0dcdb3d77a5b3abb8bfbdfdb3c29e0804",
-  "generated_utc": "2026-12-15T17:55:25Z",
+  "base_commit_note": "Generated against git parent commit 4a66f54 (4a66f54a62b4c36dfc0116606a9d9c448169d368); Patent Pending (U.S. Provisional Patent Application filed 2026-12-15).",
+  "tree_sha256": "eb88400115c77ed02f7c535e8880fb82da3fbad596ef9005ea6dfa94d3d946e3",
+  "generated_utc": "2026-12-15T22:42:16Z",
   "hash_algorithm": "sha256",
   "file_count": 100,
   "manifest_excludes": [
@@ -56,8 +56,8 @@
       "mode": "0o644"
     },
     "README.md": {
-      "sha256": "06bfd8e96b6ff6ac4bd07034f9c237b13c6aadac43f00a198cbeaa37327b473e",
-      "size": 7239,
+      "sha256": "3889f4a0be65c5cf029c123b485a56c08511e3aec88ef9468818fe8a81693306",
+      "size": 7333,
       "mode": "0o644"
     },
     "SECURITY.md": {
@@ -296,8 +296,8 @@
       "mode": "0o644"
     },
     "launchhub.yaml": {
-      "sha256": "aa5aa46c22d9d8a9c93f1d1aa67549dfd841db7d53d79b8fd016dc79b2bc0afc",
-      "size": 3456,
+      "sha256": "31f9f715d4513790e2ec97ad194aebd4afec45de73b5718cccdabc80fa06b2e0",
+      "size": 3466,
       "mode": "0o644"
     },
     "mobile-app/.gitignore": {

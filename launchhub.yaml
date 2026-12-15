@@ -59,8 +59,8 @@ ip:
     enabled: true
     pre_public_release_block: true
     default_humanitarian_mode: provisional_ppa
-    filing_status: unfiled
-    ppa_filing_date: null
+    filing_status: ppa_filed
+    ppa_filing_date: "2026-12-15"
     uspto_application_number: null
     defensive_pub_doi: null
     spec_docs:
