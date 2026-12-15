@@ -17,15 +17,17 @@ pub const MAX_P0_PER_SOURCE: usize = 2;
 /// Composite DTN custody key `(source, packet_id, content_hash16)` preventing `packet_id` squatting (`P2-17`).
 pub type CustodyKey = (DestinationId, u32, [u8; 16]);
 
-/// Statelessly self-authenticating `DeliveryAck` custody-release receipt (`148 bytes` -> `196 B` v2 LoRa frame).
+/// Statelessly self-authenticating `DeliveryAck` custody-release receipt (`152 bytes` -> `200 B` v2 LoRa frame).
 ///
 /// Any intermediate DTN custodian verifies:
 /// 1. `compute_destination_id(dest_ed25519_pub, dest_x25519_pub) == stored_frame.header.destination`
 /// 2. `content_hash16 == stored_frame.content_hash16()`
-/// 3. `Ed25519::verify(dest_ed25519_pub, "cellfall.ack.v2" || packet_id || content_hash16 || orig_source || orig_dest)`
+/// 3. `is_timestamp_sane(now_s)` when both nodes carry calibrated wall-clock epochs (`L-07`, `P2-L4`)
+/// 4. `Ed25519::verify(dest_ed25519_pub, "cellfall.ack.v2" || packet_id || timestamp_s || content_hash16 || orig_source || orig_dest)`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryAckReceipt {
     pub acked_packet_id: u32,
+    pub timestamp_s: u32,
     pub content_hash16: [u8; 16],
     pub dest_ed25519_pub: [u8; 32],
     pub dest_x25519_pub: [u8; 32],
@@ -33,15 +35,24 @@ pub struct DeliveryAckReceipt {
 }
 
 impl DeliveryAckReceipt {
-    pub const ENCODED_LEN: usize = 4 + 16 + 32 + 32 + 64; // 148 bytes (fits 172B v2 LoRa payload!)
+    pub const ENCODED_LEN: usize = 4 + 4 + 16 + 32 + 32 + 64; // 152 bytes (fits 172B v2 LoRa payload!)
 
     pub fn sign_for_frame(recipient: &IdentityKeypair, delivered_frame: &WireFrame) -> Self {
+        Self::sign_for_frame_at(recipient, delivered_frame, 0)
+    }
+
+    pub fn sign_for_frame_at(
+        recipient: &IdentityKeypair,
+        delivered_frame: &WireFrame,
+        timestamp_s: u32,
+    ) -> Self {
         let acked_packet_id = delivered_frame.header.packet_id;
         let content_hash16 = delivered_frame.content_hash16();
         let dest_ed25519_pub = recipient.ed25519_public_bytes();
         let dest_x25519_pub = recipient.x25519_public_bytes();
         let transcript = Self::signing_body(
             acked_packet_id,
+            timestamp_s,
             &content_hash16,
             delivered_frame.header.source,
             recipient.destination_id(),
@@ -49,6 +60,7 @@ impl DeliveryAckReceipt {
         let signature = recipient.sign(&transcript);
         Self {
             acked_packet_id,
+            timestamp_s,
             content_hash16,
             dest_ed25519_pub,
             dest_x25519_pub,
@@ -56,18 +68,38 @@ impl DeliveryAckReceipt {
         }
     }
 
+    /// Rejects future-dated (`> +300s` skew) or expired (`> DEFAULT_TTL_SECONDS` old) receipts when
+    /// both recipient and verifier carry calibrated wall-clock timestamps (`>= 1_700_000_000`, `L-07`).
+    pub fn is_timestamp_sane(&self, now_s: u64) -> bool {
+        if now_s >= 1_700_000_000 && self.timestamp_s > 0 {
+            if self.timestamp_s < 1_700_000_000 {
+                return false;
+            }
+            let ts = self.timestamp_s as u64;
+            if ts > now_s.saturating_add(300) {
+                return false;
+            }
+            if now_s.saturating_sub(ts) > DEFAULT_TTL_SECONDS {
+                return false;
+            }
+        }
+        true
+    }
+
     fn signing_body(
         acked_packet_id: u32,
+        timestamp_s: u32,
         content_hash16: &[u8; 16],
         orig_source: DestinationId,
         orig_dest: DestinationId,
-    ) -> [u8; 67] {
-        let mut out = [0u8; 67];
+    ) -> [u8; 71] {
+        let mut out = [0u8; 71];
         out[0..15].copy_from_slice(b"cellfall.ack.v2");
         out[15..19].copy_from_slice(&acked_packet_id.to_be_bytes());
-        out[19..35].copy_from_slice(content_hash16);
-        out[35..51].copy_from_slice(&orig_source.0);
-        out[51..67].copy_from_slice(&orig_dest.0);
+        out[19..23].copy_from_slice(&timestamp_s.to_be_bytes());
+        out[23..39].copy_from_slice(content_hash16);
+        out[39..55].copy_from_slice(&orig_source.0);
+        out[55..71].copy_from_slice(&orig_dest.0);
         out
     }
 
@@ -88,6 +120,7 @@ impl DeliveryAckReceipt {
         let sig = Signature::from_bytes(&self.signature);
         let body = Self::signing_body(
             self.acked_packet_id,
+            self.timestamp_s,
             &self.content_hash16,
             stored_frame.header.source,
             stored_frame.header.destination,
@@ -113,6 +146,7 @@ impl DeliveryAckReceipt {
         let sig = Signature::from_bytes(&self.signature);
         let body = Self::signing_body(
             self.acked_packet_id,
+            self.timestamp_s,
             &self.content_hash16,
             ack_recipient,
             ack_sender,
@@ -124,6 +158,7 @@ impl DeliveryAckReceipt {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(Self::ENCODED_LEN);
         out.extend_from_slice(&self.acked_packet_id.to_be_bytes());
+        out.extend_from_slice(&self.timestamp_s.to_be_bytes());
         out.extend_from_slice(&self.content_hash16);
         out.extend_from_slice(&self.dest_ed25519_pub);
         out.extend_from_slice(&self.dest_x25519_pub);
@@ -136,16 +171,18 @@ impl DeliveryAckReceipt {
             return Err(WireError::MalformedPayload);
         }
         let acked_packet_id = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let timestamp_s = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
         let mut content_hash16 = [0u8; 16];
-        content_hash16.copy_from_slice(&buf[4..20]);
+        content_hash16.copy_from_slice(&buf[8..24]);
         let mut dest_ed25519_pub = [0u8; 32];
-        dest_ed25519_pub.copy_from_slice(&buf[20..52]);
+        dest_ed25519_pub.copy_from_slice(&buf[24..56]);
         let mut dest_x25519_pub = [0u8; 32];
-        dest_x25519_pub.copy_from_slice(&buf[52..84]);
+        dest_x25519_pub.copy_from_slice(&buf[56..88]);
         let mut signature = [0u8; 64];
-        signature.copy_from_slice(&buf[84..148]);
+        signature.copy_from_slice(&buf[88..152]);
         Ok(Self {
             acked_packet_id,
+            timestamp_s,
             content_hash16,
             dest_ed25519_pub,
             dest_x25519_pub,
@@ -732,5 +769,17 @@ impl DtnMailbox {
             out.push(f);
         }
         out
+    }
+
+    /// Returns up to `limit` in-custody `P0Sos` and `P1Verified` frames ordered by urgency and arrival time
+    /// so bare-metal repeaters (`QspiDtnRing`) can journal life-safety custody to non-volatile flash (`M-16`).
+    pub fn snapshot_priority_frames(&self, limit: usize) -> Vec<WireFrame> {
+        let mut prio: Vec<&StoredEnvelope> = self
+            .entries
+            .values()
+            .filter(|env| matches!(env.frame.header.qos, QoSClass::P0Sos | QoSClass::P1Verified))
+            .collect();
+        prio.sort_by_key(|e| (e.frame.header.qos as u8, e.stored_at_s));
+        prio.into_iter().take(limit).map(|e| e.frame.clone()).collect()
     }
 }

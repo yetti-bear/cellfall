@@ -22,6 +22,8 @@ const DATA_DEDUP_CAPACITY: usize = 2048;
 const DATA_DEDUP_WINDOW_SECONDS: u64 = 24 * 3600;
 const CONTROL_DEDUP_CAPACITY: usize = 512;
 const CONTROL_DEDUP_WINDOW_SECONDS: u64 = 30 * 60;
+const SOS_DIGEST_DEDUP_CAPACITY: usize = 1024;
+const SOS_DIGEST_WINDOW_SECONDS: u64 = 24 * 3600;
 
 pub struct FfiNodeHandle {
     identity: IdentityKeypair,
@@ -29,24 +31,35 @@ pub struct FfiNodeHandle {
     announce_seq: u32,
     seen_data_packets: VecDeque<(DestinationId, u32, u64)>,
     seen_control_packets: VecDeque<(DestinationId, u32, u64)>,
+    seen_sos_digests: VecDeque<([u8; 16], u64)>,
 }
 
 impl FfiNodeHandle {
     fn new(identity: IdentityKeypair, transfer_phrase: String, seq_floor: u32) -> Self {
         let wall_floor = (unix_now_s() & 0x7FFF_FFFF) as u32;
+        let canonical_phrase = if transfer_phrase.trim().is_empty() {
+            identity.to_recovery_phrase_24()
+        } else {
+            transfer_phrase
+        };
         Self {
             identity,
-            transfer_phrase,
+            transfer_phrase: canonical_phrase,
             announce_seq: seq_floor.max(wall_floor),
             seen_data_packets: VecDeque::with_capacity(64),
             seen_control_packets: VecDeque::with_capacity(32),
+            seen_sos_digests: VecDeque::with_capacity(32),
         }
     }
 
     const fn is_control_type(ft: FrameType) -> bool {
         matches!(
             ft,
-            FrameType::Announce | FrameType::Bulletin | FrameType::CustodySync
+            FrameType::Announce
+                | FrameType::Bulletin
+                | FrameType::CustodySync
+                | FrameType::NeighborChallenge
+                | FrameType::NeighborResponse
         )
     }
 
@@ -58,6 +71,31 @@ impl FfiNodeHandle {
                 break;
             }
         }
+    }
+
+    fn prune_sos_digests(&mut self, now_s: u64) {
+        while let Some(&(_, ts)) = self.seen_sos_digests.front() {
+            if now_s.saturating_sub(ts) > SOS_DIGEST_WINDOW_SECONDS {
+                self.seen_sos_digests.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn is_sos_digest_replayed(&mut self, digest: [u8; 16], now_s: u64) -> bool {
+        self.prune_sos_digests(now_s);
+        self.seen_sos_digests.iter().any(|&(d, _)| d == digest)
+    }
+
+    fn record_sos_digest(&mut self, digest: [u8; 16], now_s: u64) {
+        if self.is_sos_digest_replayed(digest, now_s) {
+            return;
+        }
+        if self.seen_sos_digests.len() >= SOS_DIGEST_DEDUP_CAPACITY {
+            self.seen_sos_digests.pop_front();
+        }
+        self.seen_sos_digests.push_back((digest, now_s));
     }
 
     fn is_duplicate(
@@ -80,7 +118,7 @@ impl FfiNodeHandle {
         }
     }
 
-    /// Records `(source, packet_id)` ONLY AFTER PoW / signature / AEAD authentication succeeds (`B-05`, `P2-18`).
+    /// Records `(source, packet_id)` ONLY AFTER PoW / signature / AEAD authentication succeeds (`B-05`, `H-7`, `P2-18`).
     fn record_validated_packet(
         &mut self,
         ft: FrameType,
@@ -174,16 +212,57 @@ pub unsafe extern "C" fn cellfall_string_free(ptr: *mut c_char) {
     }
 }
 
+/// Verifies `Truncated128(BLAKE3("cellfall.dest.v1" || ed25519_pub || x25519_pub)) == dest_id` (`C-4`, `P2-10`, `P2-28`).
+/// Returns `1` iff the public keys are non-zero and cryptographically bound to `dest_hex`, else `0`.
 #[no_mangle]
-pub extern "C" fn cellfall_node_new_random() -> *mut FfiNodeHandle {
-    let ent12: [u8; TRANSFER_PHRASE_WORDS] = rand::random();
-    let transfer_phrase = IdentityKeypair::encode_transfer_phrase(&ent12);
-    let identity = IdentityKeypair::from_transfer_phrase(&transfer_phrase)
-        .expect("freshly encoded 12-word phrase always stretches");
-    Box::into_raw(Box::new(FfiNodeHandle::new(identity, transfer_phrase, 1)))
+pub unsafe extern "C" fn cellfall_verify_peer_binding(
+    dest_hex: *const c_char,
+    ed25519_hex: *const c_char,
+    x25519_hex: *const c_char,
+) -> i32 {
+    if dest_hex.is_null() || ed25519_hex.is_null() || x25519_hex.is_null() {
+        return 0;
+    }
+    let dst_str = CStr::from_ptr(dest_hex).to_string_lossy();
+    let ed_str = CStr::from_ptr(ed25519_hex).to_string_lossy();
+    let x_str = CStr::from_ptr(x25519_hex).to_string_lossy();
+    let (Some(expected_dest), Some(ed_vec), Some(x_vec)) = (
+        DestinationId::from_hex(dst_str.trim()),
+        from_hex(&ed_str),
+        from_hex(&x_str),
+    ) else {
+        return 0;
+    };
+    if ed_vec.len() != 32 || x_vec.len() != 32 {
+        return 0;
+    }
+    let mut ed = [0u8; 32];
+    let mut x = [0u8; 32];
+    ed.copy_from_slice(&ed_vec);
+    x.copy_from_slice(&x_vec);
+    if ed == [0u8; 32] || x == [0u8; 32] {
+        return 0;
+    }
+    if compute_destination_id(&ed, &x) == expected_dest {
+        1
+    } else {
+        0
+    }
 }
 
-/// Restores a `FfiNodeHandle` from a 12-word Balloon-32KiB transfer phrase (`A-03`, `P2-33`).
+/// Generates a fresh 256-bit CSPRNG identity with a lossless 24-word (`256-bit + 8-bit BLAKE3 checksum`)
+/// recovery phrase (`M-03`, `P2-33`, `§4 #8`).
+#[no_mangle]
+pub extern "C" fn cellfall_node_new_random() -> *mut FfiNodeHandle {
+    let seed: [u8; 32] = rand::random();
+    let identity = IdentityKeypair::from_seed(seed);
+    let recovery_phrase = identity.to_recovery_phrase_24();
+    let _ = TRANSFER_PHRASE_WORDS;
+    Box::into_raw(Box::new(FfiNodeHandle::new(identity, recovery_phrase, 1)))
+}
+
+/// Restores a `FfiNodeHandle` from either a lossless 24-word recovery phrase (`M-03`, `§4 #8`)
+/// or a compact 12-word Balloon-32KiB cross-device transfer phrase (`A-03`, `P2-33`).
 #[no_mangle]
 pub unsafe extern "C" fn cellfall_node_from_phrase_utf8(
     phrase_utf8_ptr: *const c_char,
@@ -195,6 +274,10 @@ pub unsafe extern "C" fn cellfall_node_from_phrase_utf8(
         .to_string_lossy()
         .trim()
         .to_string();
+    if let Ok(identity) = IdentityKeypair::from_recovery_phrase_24(&clean) {
+        let canonical = identity.to_recovery_phrase_24();
+        return Box::into_raw(Box::new(FfiNodeHandle::new(identity, canonical, 1)));
+    }
     let Ok(identity) = IdentityKeypair::from_transfer_phrase(&clean) else {
         return ptr::null_mut();
     };
@@ -202,8 +285,8 @@ pub unsafe extern "C" fn cellfall_node_from_phrase_utf8(
 }
 
 /// Restores a persistent `FfiNodeHandle` from a 64-char hex (`32-byte`) master seed + optional
-/// persisted original 12-word `transfer_phrase` + `announce_seq` floor (`F-08`, `P2-02`, `P2-33`).
-/// NEVER fabricates `encode_transfer_phrase(seed[..12])`, which would stretch to a different keypair!
+/// persisted 24-word/12-word phrase + `announce_seq` floor (`F-08`, `M-03`, `P2-02`, `P2-33`).
+/// When `phrase_utf8_ptr` is empty/null, derives the exact 1:1 lossless 24-word recovery phrase (`to_recovery_phrase_24`).
 #[no_mangle]
 pub unsafe extern "C" fn cellfall_node_from_seed_and_phrase(
     seed_hex_ptr: *const c_char,
@@ -224,13 +307,18 @@ pub unsafe extern "C" fn cellfall_node_from_seed_and_phrase(
     seed.copy_from_slice(&seed_vec);
     let identity = IdentityKeypair::from_seed(seed);
 
-    let transfer_phrase = if !phrase_utf8_ptr.is_null() {
+    let provided_phrase = if !phrase_utf8_ptr.is_null() {
         CStr::from_ptr(phrase_utf8_ptr)
             .to_string_lossy()
             .trim()
             .to_string()
     } else {
         String::new()
+    };
+    let transfer_phrase = if provided_phrase.is_empty() {
+        identity.to_recovery_phrase_24()
+    } else {
+        provided_phrase
     };
 
     Box::into_raw(Box::new(FfiNodeHandle::new(
@@ -240,8 +328,7 @@ pub unsafe extern "C" fn cellfall_node_from_seed_and_phrase(
     )))
 }
 
-/// Backwards-compatible 1-arg seed restore (`P2-33`: leaves `transfer_phrase` empty when unprovided
-/// rather than synthesizing an unrecoverable fake phrase from `seed[..12]`).
+/// Backwards-compatible 1-arg seed restore (`M-03`: derives the exact 1:1 24-word recovery phrase).
 #[no_mangle]
 pub unsafe extern "C" fn cellfall_node_from_seed_hex(
     seed_hex_ptr: *const c_char,
@@ -262,6 +349,7 @@ pub unsafe extern "C" fn cellfall_node_info_json(handle: *const FfiNodeHandle) -
         return into_c_string(json!({"error": "null_handle"}).to_string());
     }
     let h = &*handle;
+    let recovery24 = h.identity.to_recovery_phrase_24();
     into_c_string(
         json!({
             "brandName": mesh_core::BRAND_NAME,
@@ -271,6 +359,7 @@ pub unsafe extern "C" fn cellfall_node_info_json(handle: *const FfiNodeHandle) -
             "ed25519PubHex": to_hex(&h.identity.ed25519_public_bytes()),
             "x25519PubHex": to_hex(&h.identity.x25519_public_bytes()),
             "seedHex": to_hex(h.identity.master_seed()),
+            "recoveryPhrase24": recovery24,
             "transferPhrase": h.transfer_phrase,
             "quickPhrase": h.transfer_phrase,
             "announceSeq": h.announce_seq,
@@ -483,7 +572,9 @@ pub unsafe extern "C" fn cellfall_open_dm_utf8(
     }
 }
 
-/// Opens and verifies a KCI-resistant inner-Ed25519-signed unicast DM (`open_signed_message`, `P2-42`, `§4 #9`).
+/// Opens and verifies a KCI-resistant inner-Ed25519-signed unicast DM (`open_signed_message`, `C-4`, `H-10`, `P2-42`, `§4 #9`).
+/// Enforces that `(sender_ed25519, sender_x25519)` cryptographically binds to `frame.header.source`
+/// and `frame.header.destination == local_id`.
 #[no_mangle]
 pub unsafe extern "C" fn cellfall_open_signed_dm_utf8(
     handle: *const FfiNodeHandle,
@@ -519,10 +610,23 @@ pub unsafe extern "C" fn cellfall_open_signed_dm_utf8(
     sed.copy_from_slice(&sed_vec);
     let mut sx = [0u8; 32];
     sx.copy_from_slice(&sx_vec);
+    if sed == [0u8; 32] || sx == [0u8; 32] {
+        return into_c_string(String::new());
+    }
 
     let Ok(frame) = WireFrame::decode(&wf_vec) else {
         return into_c_string(String::new());
     };
+    if frame.header.frame_type != FrameType::UnicastData
+        || frame.header.destination != h.identity.destination_id()
+    {
+        return into_c_string(String::new());
+    }
+    // C-4 & H-10: Reject any frame whose Wire v2 header `source` does not bind to `(sender_ed25519, sender_x25519)`!
+    if compute_destination_id(&sed, &sx) != frame.header.source {
+        return into_c_string(String::new());
+    }
+
     let ct_slice = if frame.header.flags.contains(FrameFlags::HAS_POW) {
         let Some(body) = frame.verify_pow(DEFAULT_PUBLIC_POW_BITS) else {
             return into_c_string(String::new());
@@ -571,7 +675,7 @@ pub unsafe extern "C" fn cellfall_build_announce_hex(
     let Ok(mut frame) = WireFrame::new(
         QoSClass::P1Verified,
         FrameType::Announce,
-        7,
+        12,
         FrameFlags::NONE,
         0,
         DestinationId::BROADCAST,
@@ -700,7 +804,8 @@ pub unsafe extern "C" fn cellfall_verify_bulletin_json(
     )
 }
 
-/// Cryptographically verifies a 148-byte `DeliveryAckReceipt` against a stored outbound `WireFrame` (`P2-09`, `P2-12`).
+/// Cryptographically verifies a 152-byte timestamped `DeliveryAckReceipt` (`L-07`, `P2-09`, `P2-12`)
+/// against a stored outbound `WireFrame`.
 #[no_mangle]
 pub unsafe extern "C" fn cellfall_verify_delivery_ack_json(
     receipt_hex: *const c_char,
@@ -729,6 +834,9 @@ pub unsafe extern "C" fn cellfall_verify_delivery_ack_json(
     {
         return into_c_string(json!({"valid": false}).to_string());
     }
+    if !receipt.is_timestamp_sane(unix_now_s()) {
+        return into_c_string(json!({"valid": false}).to_string());
+    }
     if receipt.verify_against_stored(&stored_frame).is_err() {
         return into_c_string(json!({"valid": false}).to_string());
     }
@@ -736,6 +844,7 @@ pub unsafe extern "C" fn cellfall_verify_delivery_ack_json(
         json!({
             "valid": true,
             "ackedPacketId": receipt.acked_packet_id,
+            "timestampS": receipt.timestamp_s,
         })
         .to_string(),
     )
@@ -782,58 +891,40 @@ pub unsafe extern "C" fn cellfall_sign_sms_relay_json(
     )
 }
 
-/// Decodes, authenticates (PoW + SEAD hop-chain / signature / AEAD BEFORE dedup insertion, `B-05`, `P2-14`, `P2-34`),
-/// deduplicates across separated data vs control rings (`P2-18`), and decrypts inbound `WireFrame`s.
-#[no_mangle]
-pub unsafe extern "C" fn cellfall_inspect_frame_json(
-    handle: *mut FfiNodeHandle,
-    wire_frame_hex: *const c_char,
-    known_sender_x25519_hex: *const c_char,
-) -> *mut c_char {
-    if handle.is_null() || wire_frame_hex.is_null() {
-        return into_c_string(json!({"valid": false, "error": "null_arg"}).to_string());
-    }
-    let h = &mut *handle;
-    let wf_str = CStr::from_ptr(wire_frame_hex).to_string_lossy();
-    let Some(raw) = from_hex(&wf_str) else {
-        return into_c_string(json!({"valid": false, "error": "bad_hex"}).to_string());
-    };
-    let Ok(frame) = WireFrame::decode(&raw) else {
-        return into_c_string(json!({"valid": false, "error": "malformed_frame"}).to_string());
-    };
+fn compute_sos_replay_digest(source: DestinationId, body: &[u8]) -> [u8; 16] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"cellfall.sos.dedup.v2");
+    hasher.update(&source.0);
+    hasher.update(body);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&hasher.finalize().as_bytes()[0..16]);
+    out
+}
 
-    if frame.header.source == h.identity.destination_id() {
-        return into_c_string(
-            json!({
-                "valid": true,
-                "selfEcho": true,
-                "duplicate": true,
-            })
-            .to_string(),
-        );
-    }
+/// Shared cryptographic frame inspector enforcing full PoW / Ed25519 / SEAD / AEAD / DestinationId
+/// authentication **STRICTLY BEFORE** `selfEcho` or `is_duplicate` checks (`H-7`, `H-10`, `M-04`, `L-07`).
+/// An unauthenticated or corrupted duplicate/self-echo frame ALWAYS returns `"valid": false`!
+fn inspect_frame_internal(
+    h: &mut FfiNodeHandle,
+    raw: &[u8],
+    known_sender_ed25519: Option<[u8; 32]>,
+    known_sender_x25519: Option<[u8; 32]>,
+    require_kci_signed_dm: bool,
+) -> serde_json::Value {
+    let Ok(frame) = WireFrame::decode(raw) else {
+        return json!({"valid": false, "error": "malformed_frame"});
+    };
 
     let now_s = unix_now_s();
     let ft = frame.header.frame_type;
-    if h.is_duplicate(ft, frame.header.source, frame.header.packet_id, now_s) {
-        return into_c_string(
-            json!({
-                "valid": true,
-                "selfEcho": false,
-                "duplicate": true,
-                "packetId": frame.header.packet_id,
-                "sourceHex": frame.header.source.to_hex(),
-            })
-            .to_string(),
-        );
-    }
-
-    let is_for_me = frame.header.destination == h.identity.destination_id();
+    let local_id = h.identity.destination_id();
+    let is_self_echo = frame.header.source == local_id;
+    let is_for_me = frame.header.destination == local_id;
     let is_broadcast = frame.header.destination.is_broadcast();
-    let local_prev_hint = h.identity.destination_id().next_hop_hint();
+    let local_prev_hint = local_id.next_hop_hint();
 
     let build_relay_hex = |ann_seq_opt: Option<u32>| -> Option<String> {
-        if is_for_me || frame.header.hop_limit <= 1 {
+        if is_for_me || is_self_echo || frame.header.hop_limit <= 1 {
             return None;
         }
         let mut fwd = frame.clone();
@@ -852,93 +943,103 @@ pub unsafe extern "C" fn cellfall_inspect_frame_json(
     match ft {
         FrameType::Announce => {
             let Some(body) = frame.verify_pow(DEFAULT_PUBLIC_POW_BITS) else {
-                return into_c_string(
-                    json!({"valid": false, "error": "missing_or_invalid_announce_pow"}).to_string(),
-                );
+                return json!({"valid": false, "error": "missing_or_invalid_announce_pow"});
             };
-            match AnnouncePayload::decode(body) {
-                Ok(ann)
-                    if ann
-                        .verify_at_hop(frame.header.source, frame.header.hop_count)
-                        .is_ok() =>
-                {
-                    h.record_validated_packet(ft, frame.header.source, frame.header.packet_id, now_s);
-                    let relay_wire_hex = build_relay_hex(Some(ann.announce_seq));
-                    into_c_string(
-                        json!({
-                            "valid": true,
-                            "duplicate": false,
-                            "frameType": "announce",
-                            "qos": frame.header.qos as u8,
-                            "hops": frame.header.hop_count + 1,
-                            "packetId": frame.header.packet_id,
-                            "sourceHex": frame.header.source.to_hex(),
-                            "ed25519PubHex": to_hex(&ann.ed25519_pub),
-                            "x25519PubHex": to_hex(&ann.x25519_pub),
-                            "announceSeq": ann.announce_seq,
-                            "alias": ann.alias,
-                            "capabilities": ann.capabilities,
-                            "relayWireHex": relay_wire_hex,
-                        })
-                        .to_string(),
-                    )
-                }
-                _ => into_c_string(
-                    json!({"valid": false, "error": "invalid_announce_signature_or_hop_chain"})
-                        .to_string(),
-                ),
+            let Ok(ann) = AnnouncePayload::decode(body) else {
+                return json!({"valid": false, "error": "malformed_announce_payload"});
+            };
+            if ann
+                .verify_at_hop(frame.header.source, frame.header.hop_count)
+                .is_err()
+            {
+                return json!({"valid": false, "error": "invalid_announce_signature_or_hop_chain"});
             }
+            if is_self_echo {
+                return json!({"valid": true, "selfEcho": true, "duplicate": true});
+            }
+            if h.is_duplicate(ft, frame.header.source, frame.header.packet_id, now_s) {
+                return json!({
+                    "valid": true,
+                    "selfEcho": false,
+                    "duplicate": true,
+                    "packetId": frame.header.packet_id,
+                    "sourceHex": frame.header.source.to_hex(),
+                });
+            }
+            h.record_validated_packet(ft, frame.header.source, frame.header.packet_id, now_s);
+            let relay_wire_hex = build_relay_hex(Some(ann.announce_seq));
+            json!({
+                "valid": true,
+                "duplicate": false,
+                "frameType": "announce",
+                "qos": frame.header.qos as u8,
+                "hops": frame.header.hop_count + 1,
+                "packetId": frame.header.packet_id,
+                "sourceHex": frame.header.source.to_hex(),
+                "ed25519PubHex": to_hex(&ann.ed25519_pub),
+                "x25519PubHex": to_hex(&ann.x25519_pub),
+                "announceSeq": ann.announce_seq,
+                "alias": ann.alias,
+                "capabilities": ann.capabilities,
+                "relayWireHex": relay_wire_hex,
+            })
         }
         FrameType::SosBroadcast => {
             let Some(body) = frame.verify_pow(DEFAULT_PUBLIC_POW_BITS) else {
-                return into_c_string(
-                    json!({"valid": false, "error": "missing_or_invalid_sos_pow"}).to_string(),
-                );
+                return json!({"valid": false, "error": "missing_or_invalid_sos_pow"});
             };
-            match TriageCheckIn::decode(body) {
-                Ok(sos)
-                    if sos.verify_signature(frame.header.source)
-                        && now_s.abs_diff(sos.timestamp_s as u64) <= 3600 =>
-                {
-                    h.record_validated_packet(ft, frame.header.source, frame.header.packet_id, now_s);
-                    let relay_wire_hex = build_relay_hex(None);
-                    into_c_string(
-                        json!({
-                            "valid": true,
-                            "duplicate": false,
-                            "frameType": "sos",
-                            "qos": frame.header.qos as u8,
-                            "hops": frame.header.hop_count + 1,
-                            "packetId": frame.header.packet_id,
-                            "sourceHex": frame.header.source.to_hex(),
-                            "triageCode": sos.code as u8,
-                            "batteryPct": sos.battery_pct,
-                            "latE6": sos.lat_e6,
-                            "lonE6": sos.lon_e6,
-                            "timestampS": sos.timestamp_s,
-                            "note": sos.note,
-                            "relayWireHex": relay_wire_hex,
-                        })
-                        .to_string(),
-                    )
-                }
-                _ => into_c_string(
-                    json!({"valid": false, "error": "unsigned_or_stale_sos"}).to_string(),
-                ),
+            let Ok(sos) = TriageCheckIn::decode(body) else {
+                return json!({"valid": false, "error": "malformed_sos_payload"});
+            };
+            let fresh_ok = sos.timestamp_s == 0 || now_s.abs_diff(sos.timestamp_s as u64) <= 3600;
+            if !sos.verify_signature(frame.header.source) || !fresh_ok {
+                return json!({"valid": false, "error": "unsigned_or_stale_sos"});
             }
+            if is_self_echo {
+                return json!({"valid": true, "selfEcho": true, "duplicate": true});
+            }
+            if h.is_duplicate(ft, frame.header.source, frame.header.packet_id, now_s) {
+                return json!({
+                    "valid": true,
+                    "selfEcho": false,
+                    "duplicate": true,
+                    "packetId": frame.header.packet_id,
+                    "sourceHex": frame.header.source.to_hex(),
+                });
+            }
+            // M-04: Reject re-wrapped SOS broadcasts replaying the same signed payload under a new `packet_id`!
+            let sos_digest = compute_sos_replay_digest(frame.header.source, body);
+            if h.is_sos_digest_replayed(sos_digest, now_s) {
+                return json!({"valid": false, "error": "replayed_sos_payload"});
+            }
+            h.record_validated_packet(ft, frame.header.source, frame.header.packet_id, now_s);
+            h.record_sos_digest(sos_digest, now_s);
+            let relay_wire_hex = build_relay_hex(None);
+            json!({
+                "valid": true,
+                "duplicate": false,
+                "frameType": "sos",
+                "qos": frame.header.qos as u8,
+                "hops": frame.header.hop_count + 1,
+                "packetId": frame.header.packet_id,
+                "sourceHex": frame.header.source.to_hex(),
+                "triageCode": sos.code as u8,
+                "batteryPct": sos.battery_pct,
+                "latE6": sos.lat_e6,
+                "lonE6": sos.lon_e6,
+                "timestampS": sos.timestamp_s,
+                "note": sos.note,
+                "relayWireHex": relay_wire_hex,
+            })
         }
         FrameType::UnicastData => {
             let pow_body = if frame.header.flags.contains(FrameFlags::HAS_POW) {
                 let Some(b) = frame.verify_pow(DEFAULT_PUBLIC_POW_BITS) else {
-                    return into_c_string(
-                        json!({"valid": false, "error": "invalid_pow"}).to_string(),
-                    );
+                    return json!({"valid": false, "error": "invalid_pow"});
                 };
                 Some(b)
             } else if frame.header.qos == QoSClass::P2Public {
-                return into_c_string(
-                    json!({"valid": false, "error": "missing_public_pow"}).to_string(),
-                );
+                return json!({"valid": false, "error": "missing_public_pow"});
             } else {
                 None
             };
@@ -946,30 +1047,44 @@ pub unsafe extern "C" fn cellfall_inspect_frame_json(
             let mut decrypted_utf8: Option<String> = None;
             let mut ack_wire_hex: Option<String> = None;
             if is_for_me {
-                if known_sender_x25519_hex.is_null() {
-                    return into_c_string(
-                        json!({"valid": false, "error": "unknown_sender_key"}).to_string(),
-                    );
-                }
-                let sx_str = CStr::from_ptr(known_sender_x25519_hex).to_string_lossy();
-                let Some(sx_vec) = from_hex(&sx_str) else {
-                    return into_c_string(
-                        json!({"valid": false, "error": "bad_sender_key"}).to_string(),
-                    );
+                let Some(sx) = known_sender_x25519.filter(|k| *k != [0u8; 32]) else {
+                    return json!({"valid": false, "error": "unknown_sender_key"});
                 };
-                if sx_vec.len() != 32 {
-                    return into_c_string(
-                        json!({"valid": false, "error": "bad_sender_key_len"}).to_string(),
-                    );
-                }
-                let mut sx = [0u8; 32];
-                sx.copy_from_slice(&sx_vec);
                 let ct_slice = pow_body.unwrap_or_else(|| frame.payload_without_pow());
-                match open_message(&h.identity, &sx, &frame.header.aead_aad(), ct_slice) {
+                let open_res = if require_kci_signed_dm {
+                    let Some(sed) = known_sender_ed25519.filter(|k| *k != [0u8; 32]) else {
+                        return json!({"valid": false, "error": "missing_sender_ed25519_key"});
+                    };
+                    // C-4 & H-10: Enforce DestinationId binding between header source and pinned keys!
+                    if compute_destination_id(&sed, &sx) != frame.header.source {
+                        return json!({"valid": false, "error": "sender_destination_binding_mismatch"});
+                    }
+                    open_signed_message(
+                        &h.identity,
+                        &sed,
+                        &sx,
+                        &frame.header.aead_aad(),
+                        Some(now_s as u32),
+                        ct_slice,
+                    )
+                } else {
+                    if let Some(sed) = known_sender_ed25519.filter(|k| *k != [0u8; 32]) {
+                        if compute_destination_id(&sed, &sx) != frame.header.source {
+                            return json!({"valid": false, "error": "sender_destination_binding_mismatch"});
+                        }
+                    }
+                    open_message(&h.identity, &sx, &frame.header.aead_aad(), ct_slice)
+                };
+
+                match open_res {
                     Ok(pt) => {
                         decrypted_utf8 = Some(String::from_utf8_lossy(&pt).into_owned());
                         if frame.header.flags.contains(FrameFlags::REQ_ACK) {
-                            let receipt = DeliveryAckReceipt::sign_for_frame(&h.identity, &frame);
+                            let receipt = DeliveryAckReceipt::sign_for_frame_at(
+                                &h.identity,
+                                &frame,
+                                now_s as u32,
+                            );
                             if let Ok(mut ack_frame) = WireFrame::new(
                                 frame.header.qos,
                                 FrameType::DeliveryAck,
@@ -977,123 +1092,237 @@ pub unsafe extern "C" fn cellfall_inspect_frame_json(
                                 FrameFlags::NONE,
                                 0,
                                 frame.header.source,
-                                h.identity.destination_id(),
+                                local_id,
                                 rand::random(),
                                 receipt.encode(),
                             ) {
-                                ack_frame.header.prev_hop_hint =
-                                    h.identity.destination_id().next_hop_hint();
+                                ack_frame.header.prev_hop_hint = local_prev_hint;
                                 let _ = ack_frame.attach_micro_pow(DEFAULT_PUBLIC_POW_BITS);
                                 ack_wire_hex = ack_frame.encode().ok().map(|b| to_hex(&b));
                             }
                         }
                     }
                     Err(_) => {
-                        return into_c_string(
-                            json!({"valid": false, "error": "aead_authentication_failed"})
-                                .to_string(),
-                        );
+                        return json!({"valid": false, "error": "aead_or_kci_signature_failed"});
                     }
                 }
             } else if pow_body.is_none() {
-                return into_c_string(
-                    json!({"valid": false, "error": "transit_unicast_requires_pow"}).to_string(),
-                );
+                return json!({"valid": false, "error": "transit_unicast_requires_pow"});
             }
 
-            let _ = open_signed_message;
-            h.record_validated_packet(ft, frame.header.source, frame.header.packet_id, now_s);
-            let relay_wire_hex = build_relay_hex(None);
-            into_c_string(
-                json!({
+            if is_self_echo {
+                return json!({"valid": true, "selfEcho": true, "duplicate": true});
+            }
+            if h.is_duplicate(ft, frame.header.source, frame.header.packet_id, now_s) {
+                return json!({
                     "valid": true,
-                    "duplicate": false,
-                    "frameType": "unicast",
-                    "qos": frame.header.qos as u8,
-                    "hops": frame.header.hop_count + 1,
+                    "selfEcho": false,
+                    "duplicate": true,
                     "packetId": frame.header.packet_id,
                     "sourceHex": frame.header.source.to_hex(),
-                    "destinationHex": frame.header.destination.to_hex(),
-                    "isForMe": is_for_me,
-                    "isBroadcast": is_broadcast,
-                    "decryptedUtf8": decrypted_utf8,
-                    "ackWireHex": ack_wire_hex,
-                    "relayWireHex": relay_wire_hex,
-                })
-                .to_string(),
-            )
+                });
+            }
+
+            h.record_validated_packet(ft, frame.header.source, frame.header.packet_id, now_s);
+            let relay_wire_hex = build_relay_hex(None);
+            json!({
+                "valid": true,
+                "duplicate": false,
+                "frameType": "unicast",
+                "qos": frame.header.qos as u8,
+                "hops": frame.header.hop_count + 1,
+                "packetId": frame.header.packet_id,
+                "sourceHex": frame.header.source.to_hex(),
+                "destinationHex": frame.header.destination.to_hex(),
+                "isForMe": is_for_me,
+                "isBroadcast": is_broadcast,
+                "decryptedUtf8": decrypted_utf8,
+                "ackWireHex": ack_wire_hex,
+                "relayWireHex": relay_wire_hex,
+            })
         }
         FrameType::DeliveryAck => {
             let body = if frame.header.flags.contains(FrameFlags::HAS_POW) {
                 let Some(b) = frame.verify_pow(DEFAULT_PUBLIC_POW_BITS) else {
-                    return into_c_string(
-                        json!({"valid": false, "error": "invalid_pow"}).to_string(),
-                    );
+                    return json!({"valid": false, "error": "invalid_pow"});
                 };
                 b
             } else if !is_for_me {
                 // P2-15: Transit DeliveryAck over unauthenticated BLE/UDP requires 16-bit PoW!
-                return into_c_string(
-                    json!({"valid": false, "error": "transit_delivery_ack_requires_pow"})
-                        .to_string(),
-                );
+                return json!({"valid": false, "error": "transit_delivery_ack_requires_pow"});
             } else {
                 frame.payload_without_pow()
             };
-            match DeliveryAckReceipt::decode(body) {
-                Ok(receipt)
-                    if receipt
-                        .verify_ack_frame(frame.header.source, frame.header.destination)
-                        .is_ok() =>
-                {
-                    h.record_validated_packet(ft, frame.header.source, frame.header.packet_id, now_s);
-                    let relay_wire_hex = build_relay_hex(None);
-                    into_c_string(
-                        json!({
-                            "valid": true,
-                            "duplicate": false,
-                            "frameType": "delivery_ack",
-                            "ackedPacketId": receipt.acked_packet_id,
-                            "receiptHex": to_hex(&receipt.encode()),
-                            "hops": frame.header.hop_count + 1,
-                            "sourceHex": frame.header.source.to_hex(),
-                            "destinationHex": frame.header.destination.to_hex(),
-                            "isForMe": is_for_me,
-                            "relayWireHex": relay_wire_hex,
-                        })
-                        .to_string(),
-                    )
-                }
-                _ => into_c_string(
-                    json!({"valid": false, "error": "invalid_delivery_ack_receipt"}).to_string(),
-                ),
+            let Ok(receipt) = DeliveryAckReceipt::decode(body) else {
+                return json!({"valid": false, "error": "invalid_delivery_ack_receipt"});
+            };
+            if receipt
+                .verify_ack_frame(frame.header.source, frame.header.destination)
+                .is_err()
+                || !receipt.is_timestamp_sane(now_s)
+            {
+                return json!({"valid": false, "error": "invalid_delivery_ack_receipt"});
             }
-        }
-        other => {
-            if frame.verify_pow(DEFAULT_PUBLIC_POW_BITS).is_none() {
-                return into_c_string(
-                    json!({"valid": false, "error": "unauthenticated_control_frame"}).to_string(),
-                );
+            if is_self_echo {
+                return json!({"valid": true, "selfEcho": true, "duplicate": true});
+            }
+            if h.is_duplicate(ft, frame.header.source, frame.header.packet_id, now_s) {
+                return json!({
+                    "valid": true,
+                    "selfEcho": false,
+                    "duplicate": true,
+                    "packetId": frame.header.packet_id,
+                    "sourceHex": frame.header.source.to_hex(),
+                });
             }
             h.record_validated_packet(ft, frame.header.source, frame.header.packet_id, now_s);
             let relay_wire_hex = build_relay_hex(None);
-            into_c_string(
-                json!({
+            json!({
+                "valid": true,
+                "duplicate": false,
+                "frameType": "delivery_ack",
+                "ackedPacketId": receipt.acked_packet_id,
+                "timestampS": receipt.timestamp_s,
+                "receiptHex": to_hex(&receipt.encode()),
+                "hops": frame.header.hop_count + 1,
+                "sourceHex": frame.header.source.to_hex(),
+                "destinationHex": frame.header.destination.to_hex(),
+                "isForMe": is_for_me,
+                "relayWireHex": relay_wire_hex,
+            })
+        }
+        FrameType::CustodySync => {
+            let body = if frame.header.flags.contains(FrameFlags::HAS_POW) {
+                let Some(b) = frame.verify_pow(DEFAULT_PUBLIC_POW_BITS) else {
+                    return json!({"valid": false, "error": "invalid_pow"});
+                };
+                b
+            } else {
+                frame.payload_without_pow()
+            };
+            let Ok(req) = CustodySyncRequest::decode(body) else {
+                return json!({"valid": false, "error": "invalid_custody_sync"});
+            };
+            let fresh_ok = req.timestamp_s == 0 || now_s.abs_diff(req.timestamp_s as u64) <= 900;
+            if !fresh_ok || req.verify_frame(&frame) != Ok(frame.header.source) {
+                return json!({"valid": false, "error": "invalid_custody_sync"});
+            }
+            if is_self_echo {
+                return json!({"valid": true, "selfEcho": true, "duplicate": true});
+            }
+            if h.is_duplicate(ft, frame.header.source, frame.header.packet_id, now_s) {
+                return json!({
                     "valid": true,
-                    "duplicate": false,
-                    "frameType": format!("{other:?}"),
-                    "qos": frame.header.qos as u8,
-                    "hops": frame.header.hop_count + 1,
+                    "selfEcho": false,
+                    "duplicate": true,
                     "packetId": frame.header.packet_id,
                     "sourceHex": frame.header.source.to_hex(),
-                    "destinationHex": frame.header.destination.to_hex(),
-                    "isForMe": is_for_me,
-                    "relayWireHex": relay_wire_hex,
-                })
-                .to_string(),
-            )
+                });
+            }
+            h.record_validated_packet(ft, frame.header.source, frame.header.packet_id, now_s);
+            json!({
+                "valid": true,
+                "duplicate": false,
+                "frameType": "CustodySync",
+                "qos": frame.header.qos as u8,
+                "hops": frame.header.hop_count + 1,
+                "packetId": frame.header.packet_id,
+                "sourceHex": frame.header.source.to_hex(),
+                "destinationHex": frame.header.destination.to_hex(),
+                "isForMe": is_for_me,
+                "relayWireHex": Option::<String>::None,
+            })
+        }
+        other => {
+            if frame.verify_pow(DEFAULT_PUBLIC_POW_BITS).is_none() {
+                return json!({"valid": false, "error": "unauthenticated_control_frame"});
+            }
+            if is_self_echo {
+                return json!({"valid": true, "selfEcho": true, "duplicate": true});
+            }
+            if h.is_duplicate(ft, frame.header.source, frame.header.packet_id, now_s) {
+                return json!({
+                    "valid": true,
+                    "selfEcho": false,
+                    "duplicate": true,
+                    "packetId": frame.header.packet_id,
+                    "sourceHex": frame.header.source.to_hex(),
+                });
+            }
+            h.record_validated_packet(ft, frame.header.source, frame.header.packet_id, now_s);
+            let relay_wire_hex = build_relay_hex(None);
+            json!({
+                "valid": true,
+                "duplicate": false,
+                "frameType": format!("{other:?}"),
+                "qos": frame.header.qos as u8,
+                "hops": frame.header.hop_count + 1,
+                "packetId": frame.header.packet_id,
+                "sourceHex": frame.header.source.to_hex(),
+                "destinationHex": frame.header.destination.to_hex(),
+                "isForMe": is_for_me,
+                "relayWireHex": relay_wire_hex,
+            })
         }
     }
+}
+
+fn parse_optional_key32(ptr: *const c_char) -> Option<[u8; 32]> {
+    if ptr.is_null() {
+        return None;
+    }
+    let s = unsafe { CStr::from_ptr(ptr).to_string_lossy() };
+    let v = from_hex(&s)?;
+    if v.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&v);
+    (out != [0u8; 32]).then_some(out)
+}
+
+/// Decodes, authenticates (PoW + SEAD hop-chain / signature / AEAD BEFORE dedup or self-echo, `H-7`),
+/// deduplicates across separated data vs control rings (`P2-18`), and decrypts inbound `WireFrame`s.
+#[no_mangle]
+pub unsafe extern "C" fn cellfall_inspect_frame_json(
+    handle: *mut FfiNodeHandle,
+    wire_frame_hex: *const c_char,
+    known_sender_x25519_hex: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() || wire_frame_hex.is_null() {
+        return into_c_string(json!({"valid": false, "error": "null_arg"}).to_string());
+    }
+    let h = &mut *handle;
+    let wf_str = CStr::from_ptr(wire_frame_hex).to_string_lossy();
+    let Some(raw) = from_hex(&wf_str) else {
+        return into_c_string(json!({"valid": false, "error": "bad_hex"}).to_string());
+    };
+    let sx = parse_optional_key32(known_sender_x25519_hex);
+    into_c_string(inspect_frame_internal(h, &raw, None, sx, false).to_string())
+}
+
+/// KCI-hardened frame inspector (`C-4`, `H-7`, `H-10`, `P2-42`): enforces `DestinationId` binding
+/// (`compute_destination_id(ed25519, x25519) == frame.header.source`) and inner-Ed25519-signed
+/// `open_signed_message` on inbound `UnicastData` frames addressed to this node, rejecting unsigned
+/// or forged-sender frames BEFORE any dedup or self-echo shortcut!
+#[no_mangle]
+pub unsafe extern "C" fn cellfall_inspect_signed_frame_json(
+    handle: *mut FfiNodeHandle,
+    wire_frame_hex: *const c_char,
+    known_sender_ed25519_hex: *const c_char,
+    known_sender_x25519_hex: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() || wire_frame_hex.is_null() {
+        return into_c_string(json!({"valid": false, "error": "null_arg"}).to_string());
+    }
+    let h = &mut *handle;
+    let wf_str = CStr::from_ptr(wire_frame_hex).to_string_lossy();
+    let Some(raw) = from_hex(&wf_str) else {
+        return into_c_string(json!({"valid": false, "error": "bad_hex"}).to_string());
+    };
+    let sed = parse_optional_key32(known_sender_ed25519_hex);
+    let sx = parse_optional_key32(known_sender_x25519_hex);
+    into_c_string(inspect_frame_internal(h, &raw, sed, sx, true).to_string())
 }
 
 #[cfg(test)]
@@ -1101,25 +1330,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ffi_c_abi_roundtrip_phrase_fidelity_sead_hop_chain_split_dedup_signed_sos_and_ack_verify() {
+    fn ffi_c_abi_24word_recovery_c4_binding_h7_pre_dedup_auth_h10_kci_signed_dm_m04_sos_replay_and_l07_152b_ack() {
         unsafe {
             let alice = cellfall_node_new_random();
             let bob = cellfall_node_new_random();
             let carol = cellfall_node_new_random();
+            let mallory = cellfall_node_new_random();
 
             let alice_json_ptr = cellfall_node_info_json(alice);
             let bob_json_ptr = cellfall_node_info_json(bob);
+            let mallory_json_ptr = cellfall_node_info_json(mallory);
             let alice_info: serde_json::Value =
                 serde_json::from_str(&CStr::from_ptr(alice_json_ptr).to_string_lossy()).unwrap();
             let bob_info: serde_json::Value =
                 serde_json::from_str(&CStr::from_ptr(bob_json_ptr).to_string_lossy()).unwrap();
+            let mallory_info: serde_json::Value =
+                serde_json::from_str(&CStr::from_ptr(mallory_json_ptr).to_string_lossy()).unwrap();
 
             assert_eq!(alice_info["protocolVersion"], 2);
             let seed_hex = CString::new(alice_info["seedHex"].as_str().unwrap()).unwrap();
             let orig_phrase_str = alice_info["transferPhrase"].as_str().unwrap();
+            // M-03: Default node phrase is now a lossless 24-word 256-bit recovery phrase!
+            assert_eq!(orig_phrase_str.split('-').count(), 24);
             let orig_phrase_c = CString::new(orig_phrase_str).unwrap();
 
-            // P2-33 proof: Restoring from `transferPhrase` yields the EXACT same `destinationId` & `seedHex`!
+            // M-03 & P2-33 proof: Restoring from 24-word `transferPhrase` yields the EXACT same `destinationId` & `seedHex`!
             let from_phrase = cellfall_node_from_phrase_utf8(orig_phrase_c.as_ptr());
             assert!(!from_phrase.is_null());
             let fp_json_ptr = cellfall_node_info_json(from_phrase);
@@ -1128,90 +1363,238 @@ mod tests {
             assert_eq!(fp_info["destinationId"], alice_info["destinationId"]);
             assert_eq!(fp_info["seedHex"], alice_info["seedHex"]);
 
-            // And `cellfall_node_from_seed_and_phrase` preserves the original 12-word phrase verbatim!
+            // Legacy 12-word transfer phrase compatibility check
+            let legacy12 = IdentityKeypair::encode_transfer_phrase(&[7u8; 12]);
+            let legacy12_c = CString::new(legacy12.as_str()).unwrap();
+            let legacy_node = cellfall_node_from_phrase_utf8(legacy12_c.as_ptr());
+            assert!(!legacy_node.is_null());
+            cellfall_node_free(legacy_node);
+
             let alice_restored =
-                cellfall_node_from_seed_and_phrase(seed_hex.as_ptr(), orig_phrase_c.as_ptr(), 100);
+                cellfall_node_from_seed_and_phrase(seed_hex.as_ptr(), ptr::null(), 100);
             let restored_json_ptr = cellfall_node_info_json(alice_restored);
             let restored_info: serde_json::Value =
                 serde_json::from_str(&CStr::from_ptr(restored_json_ptr).to_string_lossy()).unwrap();
             assert_eq!(restored_info["destinationId"], alice_info["destinationId"]);
             assert_eq!(restored_info["transferPhrase"], orig_phrase_str);
 
-            // 1. Signed + SEAD hop-chained Announce verification across 2 hops (Alice -> Carol -> Bob, `P2-14`)!
+            // C-4 proof: `cellfall_verify_peer_binding` accepts authentic `(dest, ed, x)` and rejects relay MITM key substitution!
+            let alice_dest = CString::new(alice_info["destinationId"].as_str().unwrap()).unwrap();
+            let alice_ed = CString::new(alice_info["ed25519PubHex"].as_str().unwrap()).unwrap();
+            let alice_x = CString::new(alice_info["x25519PubHex"].as_str().unwrap()).unwrap();
+            let bob_dest = CString::new(bob_info["destinationId"].as_str().unwrap()).unwrap();
+            let bob_ed = CString::new(bob_info["ed25519PubHex"].as_str().unwrap()).unwrap();
+            let bob_x = CString::new(bob_info["x25519PubHex"].as_str().unwrap()).unwrap();
+            let mallory_ed = CString::new(mallory_info["ed25519PubHex"].as_str().unwrap()).unwrap();
+            let mallory_x = CString::new(mallory_info["x25519PubHex"].as_str().unwrap()).unwrap();
+
+            assert_eq!(
+                cellfall_verify_peer_binding(bob_dest.as_ptr(), bob_ed.as_ptr(), bob_x.as_ptr()),
+                1
+            );
+            assert_eq!(
+                cellfall_verify_peer_binding(
+                    bob_dest.as_ptr(),
+                    bob_ed.as_ptr(),
+                    mallory_x.as_ptr()
+                ),
+                0
+            );
+            assert_eq!(
+                cellfall_verify_peer_binding(
+                    bob_dest.as_ptr(),
+                    mallory_ed.as_ptr(),
+                    bob_x.as_ptr()
+                ),
+                0
+            );
+
+            // 1. Signed + SEAD hop-chained Announce verification across 2 hops + H-7 corrupted duplicate/self-echo rejection!
             let alias = CString::new("Alice Pixel-9").unwrap();
             let ann_ptr = cellfall_build_announce_hex(alice, alias.as_ptr(), 0x12);
+            let ann_hex_str = CStr::from_ptr(ann_ptr).to_string_lossy().into_owned();
             let empty = CString::new("").unwrap();
 
-            let carol_ann_ptr = cellfall_inspect_frame_json(carol, ann_ptr, empty.as_ptr());
+            // H-7a: Corrupted self-echo (Alice's own source ID, corrupted payload/PoW) MUST return `valid: false`!
+            let mut bad_self_raw = from_hex(&ann_hex_str).unwrap();
+            let last_idx = bad_self_raw.len() - 1;
+            bad_self_raw[last_idx] ^= 0xFF;
+            let bad_self_c = CString::new(to_hex(&bad_self_raw)).unwrap();
+            let bad_self_insp_ptr =
+                cellfall_inspect_signed_frame_json(alice, bad_self_c.as_ptr(), empty.as_ptr(), empty.as_ptr());
+            let bad_self_insp: serde_json::Value =
+                serde_json::from_str(&CStr::from_ptr(bad_self_insp_ptr).to_string_lossy()).unwrap();
+            assert_eq!(bad_self_insp["valid"], false);
+            cellfall_string_free(bad_self_insp_ptr);
+
+            let carol_ann_ptr =
+                cellfall_inspect_signed_frame_json(carol, ann_ptr, empty.as_ptr(), empty.as_ptr());
             let carol_ann: serde_json::Value =
                 serde_json::from_str(&CStr::from_ptr(carol_ann_ptr).to_string_lossy()).unwrap();
             assert_eq!(carol_ann["valid"], true);
+
+            // H-7b: Corrupted duplicate (same `(source, packet_id)` already recorded on Carol, but tampered bytes) MUST return `valid: false`!
+            let bad_dup_insp_ptr = cellfall_inspect_signed_frame_json(
+                carol,
+                bad_self_c.as_ptr(),
+                empty.as_ptr(),
+                empty.as_ptr(),
+            );
+            let bad_dup_insp: serde_json::Value =
+                serde_json::from_str(&CStr::from_ptr(bad_dup_insp_ptr).to_string_lossy()).unwrap();
+            assert_eq!(bad_dup_insp["valid"], false);
+            cellfall_string_free(bad_dup_insp_ptr);
+
             let carol_relayed_ann =
                 CString::new(carol_ann["relayWireHex"].as_str().unwrap()).unwrap();
-
-            let bob_ann_ptr =
-                cellfall_inspect_frame_json(bob, carol_relayed_ann.as_ptr(), empty.as_ptr());
+            let bob_ann_ptr = cellfall_inspect_signed_frame_json(
+                bob,
+                carol_relayed_ann.as_ptr(),
+                empty.as_ptr(),
+                empty.as_ptr(),
+            );
             let bob_ann: serde_json::Value =
                 serde_json::from_str(&CStr::from_ptr(bob_ann_ptr).to_string_lossy()).unwrap();
             assert_eq!(bob_ann["valid"], true);
             assert_eq!(bob_ann["hops"], 2);
             assert_eq!(bob_ann["alias"], "Alice Pixel-9");
 
-            // 2. Wire v2 DM transits Carol, decrypts at Bob, and generates signed `ackWireHex` verified against stored DM (`P2-09`, `P2-12`)!
-            let bob_dest = CString::new(bob_info["destinationId"].as_str().unwrap()).unwrap();
-            let bob_x = CString::new(bob_info["x25519PubHex"].as_str().unwrap()).unwrap();
-            let alice_x = CString::new(alice_info["x25519PubHex"].as_str().unwrap()).unwrap();
-            let msg = CString::new("Flutter FFI Wire v2 E2EE test across BLE + Wi-Fi Direct + LoRa")
-                .unwrap();
+            // 2. H-10 & L-07: KCI-signed DM transits Carol, decrypts at Bob, rejects unsigned/forged-sender DMs, and emits 152B (304-hex) receipt!
+            let msg = CString::new("Wire v2 KCI-signed E2EE DM <= 220B LoRa MTU").unwrap();
+            let signed_wire_ptr = cellfall_seal_signed_dm_hex(
+                alice,
+                bob_dest.as_ptr(),
+                bob_x.as_ptr(),
+                msg.as_ptr(),
+                1,
+            );
+            let unsigned_wire_ptr =
+                cellfall_seal_dm_hex(alice, bob_dest.as_ptr(), bob_x.as_ptr(), msg.as_ptr(), 1);
 
-            let wire_ptr =
-                cellfall_seal_dm_hex(alice, bob_dest.as_ptr(), bob_x.as_ptr(), msg.as_ptr(), 2);
+            // Unsigned DM MUST be rejected by `cellfall_inspect_signed_frame_json` (`H-10`)!
+            let unsigned_bob_ptr = cellfall_inspect_signed_frame_json(
+                bob,
+                unsigned_wire_ptr,
+                alice_ed.as_ptr(),
+                alice_x.as_ptr(),
+            );
+            let unsigned_bob: serde_json::Value =
+                serde_json::from_str(&CStr::from_ptr(unsigned_bob_ptr).to_string_lossy()).unwrap();
+            assert_eq!(unsigned_bob["valid"], false);
+            cellfall_string_free(unsigned_bob_ptr);
+            cellfall_string_free(unsigned_wire_ptr);
 
-            let carol_insp_ptr = cellfall_inspect_frame_json(carol, wire_ptr, alice_x.as_ptr());
+            // Wrong sender keys (Mallory's keys passed for a frame whose header claims Alice) MUST fail DestinationId binding (`H-10`)!
+            let wrong_sender_ptr = cellfall_inspect_signed_frame_json(
+                bob,
+                signed_wire_ptr,
+                mallory_ed.as_ptr(),
+                mallory_x.as_ptr(),
+            );
+            let wrong_sender: serde_json::Value =
+                serde_json::from_str(&CStr::from_ptr(wrong_sender_ptr).to_string_lossy()).unwrap();
+            assert_eq!(wrong_sender["valid"], false);
+            cellfall_string_free(wrong_sender_ptr);
+
+            let carol_insp_ptr = cellfall_inspect_signed_frame_json(
+                carol,
+                signed_wire_ptr,
+                empty.as_ptr(),
+                empty.as_ptr(),
+            );
             let carol_insp: serde_json::Value =
                 serde_json::from_str(&CStr::from_ptr(carol_insp_ptr).to_string_lossy()).unwrap();
             assert_eq!(carol_insp["valid"], true);
             let relayed_hex =
                 CString::new(carol_insp["relayWireHex"].as_str().unwrap()).unwrap();
 
-            let bob_insp_ptr =
-                cellfall_inspect_frame_json(bob, relayed_hex.as_ptr(), alice_x.as_ptr());
+            let bob_insp_ptr = cellfall_inspect_signed_frame_json(
+                bob,
+                relayed_hex.as_ptr(),
+                alice_ed.as_ptr(),
+                alice_x.as_ptr(),
+            );
             let bob_insp: serde_json::Value =
                 serde_json::from_str(&CStr::from_ptr(bob_insp_ptr).to_string_lossy()).unwrap();
+            assert_eq!(bob_insp["valid"], true);
             assert_eq!(bob_insp["isForMe"], true);
             assert_eq!(
                 bob_insp["decryptedUtf8"].as_str().unwrap(),
-                "Flutter FFI Wire v2 E2EE test across BLE + Wi-Fi Direct + LoRa"
+                "Wire v2 KCI-signed E2EE DM <= 220B LoRa MTU"
             );
+
             let ack_hex = CString::new(bob_insp["ackWireHex"].as_str().unwrap()).unwrap();
-            let alice_ack_insp_ptr =
-                cellfall_inspect_frame_json(alice, ack_hex.as_ptr(), empty.as_ptr());
+            let alice_ack_insp_ptr = cellfall_inspect_signed_frame_json(
+                alice,
+                ack_hex.as_ptr(),
+                empty.as_ptr(),
+                empty.as_ptr(),
+            );
             let alice_ack_insp: serde_json::Value =
                 serde_json::from_str(&CStr::from_ptr(alice_ack_insp_ptr).to_string_lossy())
                     .unwrap();
             assert_eq!(alice_ack_insp["valid"], true);
             assert_eq!(alice_ack_insp["frameType"], "delivery_ack");
-            let receipt_c =
-                CString::new(alice_ack_insp["receiptHex"].as_str().unwrap()).unwrap();
+            let receipt_hex_str = alice_ack_insp["receiptHex"].as_str().unwrap();
+            // L-07: Timestamped DeliveryAckReceipt is 152 bytes = 304 hex chars!
+            assert_eq!(receipt_hex_str.len(), 304);
+            let receipt_c = CString::new(receipt_hex_str).unwrap();
             let ver_ack_ptr = cellfall_verify_delivery_ack_json(
                 receipt_c.as_ptr(),
                 bob_dest.as_ptr(),
-                wire_ptr,
+                signed_wire_ptr,
             );
             let ver_ack: serde_json::Value =
                 serde_json::from_str(&CStr::from_ptr(ver_ack_ptr).to_string_lossy()).unwrap();
             assert_eq!(ver_ack["valid"], true);
 
-            // 3. Signed + coarsened P0 SOS Broadcast (`P2-34`, `§4 #5`)
+            // 3. Signed + coarsened P0 SOS Broadcast + M-04 new-packet_id replay rejection!
             let note = CString::new("SAFE at Lincoln High").unwrap();
             let sos_ptr =
                 cellfall_build_sos_hex(alice, 0, 45_523_064, -122_676_483, 88, note.as_ptr());
-            let sos_insp_ptr = cellfall_inspect_frame_json(bob, sos_ptr, empty.as_ptr());
+            let sos_hex_str = CStr::from_ptr(sos_ptr).to_string_lossy().into_owned();
+            let sos_insp_ptr =
+                cellfall_inspect_signed_frame_json(bob, sos_ptr, empty.as_ptr(), empty.as_ptr());
             let sos_insp: serde_json::Value =
                 serde_json::from_str(&CStr::from_ptr(sos_insp_ptr).to_string_lossy()).unwrap();
             assert_eq!(sos_insp["valid"], true);
             assert_eq!(sos_insp["latE6"], 45_520_000);
             assert_eq!(sos_insp["lonE6"], -122_680_000);
+
+            // M-04: Re-wrap the exact signed SOS payload in a new outer WireFrame with a new `packet_id` + valid 16-bit PoW!
+            let orig_sos_frame = WireFrame::decode(&from_hex(&sos_hex_str).unwrap()).unwrap();
+            let orig_sos_body = orig_sos_frame
+                .verify_pow(DEFAULT_PUBLIC_POW_BITS)
+                .unwrap()
+                .to_vec();
+            let mut replayed_sos_frame = WireFrame::new(
+                QoSClass::P0Sos,
+                FrameType::SosBroadcast,
+                7,
+                FrameFlags::NONE,
+                0,
+                DestinationId::BROADCAST,
+                orig_sos_frame.header.source,
+                orig_sos_frame.header.packet_id.wrapping_add(9999),
+                orig_sos_body,
+            )
+            .unwrap();
+            replayed_sos_frame
+                .attach_micro_pow(DEFAULT_PUBLIC_POW_BITS)
+                .unwrap();
+            let replayed_sos_c =
+                CString::new(to_hex(&replayed_sos_frame.encode().unwrap())).unwrap();
+            let replay_insp_ptr = cellfall_inspect_signed_frame_json(
+                bob,
+                replayed_sos_c.as_ptr(),
+                empty.as_ptr(),
+                empty.as_ptr(),
+            );
+            let replay_insp: serde_json::Value =
+                serde_json::from_str(&CStr::from_ptr(replay_insp_ptr).to_string_lossy()).unwrap();
+            assert_eq!(replay_insp["valid"], false);
+            assert_eq!(replay_insp["error"], "replayed_sos_payload");
+            cellfall_string_free(replay_insp_ptr);
 
             // 4. Signed SMS v3 + 16-bit PoW (`P2-19`, `P2-L9`) & CustodySync (`§4 #12`)
             let phone = CString::new("+15035550199").unwrap();
@@ -1223,16 +1606,23 @@ mod tests {
             assert!(sms_val["powNonce"].is_u64());
 
             let cs_ptr = cellfall_build_custody_sync_hex(alice);
-            assert!(!CStr::from_ptr(cs_ptr).to_string_lossy().is_empty());
+            let cs_insp_ptr =
+                cellfall_inspect_signed_frame_json(bob, cs_ptr, empty.as_ptr(), empty.as_ptr());
+            let cs_insp: serde_json::Value =
+                serde_json::from_str(&CStr::from_ptr(cs_insp_ptr).to_string_lossy()).unwrap();
+            assert_eq!(cs_insp["valid"], true);
+            cellfall_string_free(cs_insp_ptr);
 
+            let _ = alice_dest;
             cellfall_string_free(alice_json_ptr);
             cellfall_string_free(bob_json_ptr);
+            cellfall_string_free(mallory_json_ptr);
             cellfall_string_free(fp_json_ptr);
             cellfall_string_free(restored_json_ptr);
             cellfall_string_free(ann_ptr);
             cellfall_string_free(carol_ann_ptr);
             cellfall_string_free(bob_ann_ptr);
-            cellfall_string_free(wire_ptr);
+            cellfall_string_free(signed_wire_ptr);
             cellfall_string_free(carol_insp_ptr);
             cellfall_string_free(bob_insp_ptr);
             cellfall_string_free(alice_ack_insp_ptr);
@@ -1246,6 +1636,7 @@ mod tests {
             cellfall_node_free(alice);
             cellfall_node_free(bob);
             cellfall_node_free(carol);
+            cellfall_node_free(mallory);
         }
     }
 }

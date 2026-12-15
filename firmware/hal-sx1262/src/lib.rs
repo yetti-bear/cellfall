@@ -18,6 +18,7 @@ pub mod opcodes {
     pub const GET_IRQ_STATUS: u8 = 0x12;
     pub const GET_RX_BUFFER_STATUS: u8 = 0x13;
     pub const GET_PACKET_STATUS: u8 = 0x14;
+    pub const GET_DEVICE_ERRORS: u8 = 0x17;
     pub const READ_REGISTER: u8 = 0x1D;
     pub const READ_BUFFER: u8 = 0x1E;
     pub const SET_STANDBY: u8 = 0x80;
@@ -41,12 +42,18 @@ pub mod opcodes {
 
     /// Semtech SX1262 Errata §15.1: 500 kHz LoRa BW Sensitivity Optimization register.
     pub const REG_TX_MODULATION: u16 = 0x0889;
+    /// Semtech SX1262 Datasheet §9.6 Table 9-3: Rx Boosted Gain (`0x96`, `+3 dB` LNA sensitivity, `L-05`).
+    pub const REG_RX_GAIN: u16 = 0x08AC;
+    pub const RX_BOOSTED_GAIN_VAL: u8 = 0x96;
     /// Semtech SX1262 Errata §15.2: Better Resistance to Antenna Mismatch PA clamp register.
     pub const REG_TX_CLAMP_CONFIG: u16 = 0x08D8;
 }
 
 pub const IRQ_TX_DONE: u16 = 1 << 0;
 pub const IRQ_RX_DONE: u16 = 1 << 1;
+pub const IRQ_PREAMBLE_DETECTED: u16 = 1 << 2;
+pub const IRQ_SYNC_WORD_VALID: u16 = 1 << 3;
+pub const IRQ_HEADER_VALID: u16 = 1 << 4;
 pub const IRQ_HEADER_ERR: u16 = 1 << 5;
 pub const IRQ_CRC_ERR: u16 = 1 << 6;
 pub const IRQ_CAD_DONE: u16 = 1 << 7;
@@ -89,13 +96,10 @@ impl RfRegion {
     pub const fn channel_freq_hz(self, slot: u8) -> u32 {
         match self {
             Self::Us915 => {
-                // 48 non-overlapping 500 kHz DTS channels centered 902.75 MHz .. 926.25 MHz
-                // (occupied +-250 kHz spectrum stays strictly inside 902.50..926.50 MHz).
                 let idx = (slot % 48) as u32;
                 902_750_000 + (idx * 500_000)
             }
             Self::Au915 => {
-                // 23 non-overlapping 500 kHz DTS channels centered 915.75 MHz .. 926.75 MHz
                 let idx = (slot % 23) as u32;
                 915_750_000 + (idx * 500_000)
             }
@@ -105,8 +109,8 @@ impl RfRegion {
 
     pub const fn image_cal_bytes(self) -> (u8, u8) {
         match self {
-            Self::Us915 | Self::Au915 => (0xE1, 0xE9), // 902–928 MHz band image calibration
-            Self::Eu868 => (0xD7, 0xDB),               // 863–870 MHz band image calibration
+            Self::Us915 | Self::Au915 => (0xE1, 0xE9),
+            Self::Eu868 => (0xD7, 0xDB),
         }
     }
 
@@ -138,10 +142,11 @@ pub enum RadioError<SpiE, PinE> {
     CrcError,
     Timeout,
     FrameTooLarge,
+    DeviceFault(u16),
 }
 
 /// Portable `#![no_std]` async Semtech SX1262 driver for `nRF52840` (`RAK4631`) and `ESP32-S3` (`Heltec V3`),
-/// implementing full Semtech Rev 2.1 datasheet bring-up and Errata §15.1 / §15.2 workarounds (`D-07`, `D-08`, `P2-20`).
+/// implementing full Semtech Rev 2.1 datasheet bring-up and Errata §15.1 / §15.2 workarounds (`D-07`, `D-08`, `P2-20`, `L-05`).
 pub struct Sx1262Radio<SPI, NRST, BUSY, DIO1, DELAY> {
     spi: SPI,
     nrst: NRST,
@@ -184,6 +189,10 @@ where
         self.modulation
     }
 
+    pub const fn spi(&self) -> &SPI {
+        &self.spi
+    }
+
     pub fn delay_mut(&mut self) -> &mut DELAY {
         &mut self.delay
     }
@@ -212,13 +221,28 @@ where
             .map_err(RadioError::Spi)
     }
 
-    /// Full Semtech SX1262 Rev 2.1 datasheet + Errata §15.1 & §15.2 hardware bring-up (`D-07`):
-    /// 1. `200 us` active-LOW `NRESET` pulse (`>= 100 us` spec) + `BUSY` wait.
-    /// 2. `STDBY_RC` + `SetRegulatorMode(0x01)` high-efficiency DC-DC buck (`118 mA` TX, `4.6 mA` RX).
-    /// 3. `DIO3` `1.8V` TCXO enable (`5 ms` stabilization) followed by mandatory `Calibrate(0x7F)`
-    ///    and `ClearDeviceErrors` (`XOSC_START_ERR` clear) + band-matched `CalibrateImage`.
-    /// 4. `DIO2` RF switch, `LoRa` packet engine, Errata §15.2 `TxClampConfig (0x08D8 |= 0x1E)`,
-    ///    `+22 dBm` PA configuration, channel PLL lock, and Errata §15.1 `500 kHz` modulation config.
+    /// Reads the 16-bit SX1262 `OpError` flags via `GetDeviceErrors` (`0x17`, Datasheet §13.6.1, `L-05`, `M-15`).
+    /// Bits `0..8` indicate `RC64K_CALIB_ERR`, `RC13M_CALIB_ERR`, `PLL_CALIB_ERR`, `ADC_CALIB_ERR`,
+    /// `IMG_CALIB_ERR`, `XOSC_START_ERR`, `PLL_LOCK_ERR`, or `PA_RAMP_ERR`.
+    pub async fn get_device_errors(&mut self) -> Result<u16, RadioError<SpiE, PinE>> {
+        let mut cmd = [opcodes::GET_DEVICE_ERRORS, 0x00, 0x00, 0x00];
+        self.wait_ready().await?;
+        self.spi
+            .transaction(&mut [Operation::TransferInPlace(&mut cmd)])
+            .await
+            .map_err(RadioError::Spi)?;
+        Ok(u16::from_be_bytes([cmd[2], cmd[3]]))
+    }
+
+    pub async fn clear_device_errors(&mut self) -> Result<(), RadioError<SpiE, PinE>> {
+        self.wait_ready().await?;
+        self.spi
+            .write(&[opcodes::CLEAR_DEVICE_ERRORS, 0x00, 0x00])
+            .await
+            .map_err(RadioError::Spi)
+    }
+
+    /// Full Semtech SX1262 Rev 2.1 datasheet + Errata §15.1 & §15.2 hardware bring-up (`D-07`, `L-05`):
     pub async fn init(&mut self, default_slot: u8) -> Result<(), RadioError<SpiE, PinE>> {
         self.nrst.set_low().map_err(RadioError::Pin)?;
         self.delay.delay_us(200);
@@ -246,17 +270,14 @@ where
             .await
             .map_err(RadioError::Spi)?;
 
-        // 4. Mandatory post-TCXO full block calibration (RC64k, RC13M, PLL, ADC, Image = 0x7F) + ClearDeviceErrors
+        // 4. Mandatory post-TCXO full block calibration + GetDeviceErrors / ClearDeviceErrors (`L-05`)
         self.wait_ready().await?;
         self.spi
             .write(&[opcodes::CALIBRATE, 0x7F])
             .await
             .map_err(RadioError::Spi)?;
-        self.wait_ready().await?;
-        self.spi
-            .write(&[opcodes::CLEAR_DEVICE_ERRORS, 0x00, 0x00])
-            .await
-            .map_err(RadioError::Spi)?;
+        let _ = self.get_device_errors().await?;
+        self.clear_device_errors().await?;
 
         // 5. Regional ISM image rejection calibration (902-928 MHz -> 0xE1, 0xE9)
         let (im1, im2) = self.region.image_cal_bytes();
@@ -285,7 +306,10 @@ where
             .await
             .map_err(RadioError::Spi)?;
 
-        // 8. Semtech SX1262 Errata §15.2: PA Over-Voltage Clamp Protection (0x08D8 |= 0x1E)
+        // 8. Enable Rx Boosted Gain (`0x08AC = 0x96`, `+3 dB` LNA sensitivity, `L-05` / `P2-30`)
+        //    and Semtech SX1262 Errata §15.2 PA Over-Voltage Clamp Protection (`0x08D8 |= 0x1E`)!
+        self.write_register(opcodes::REG_RX_GAIN, opcodes::RX_BOOSTED_GAIN_VAL)
+            .await?;
         let clamp = self.read_register(opcodes::REG_TX_CLAMP_CONFIG).await?;
         self.write_register(opcodes::REG_TX_CLAMP_CONFIG, clamp | 0x1E)
             .await?;
@@ -304,7 +328,13 @@ where
             .map_err(RadioError::Spi)?;
 
         self.set_channel(default_slot).await?;
-        self.apply_modulation(self.modulation).await
+        self.apply_modulation(self.modulation).await?;
+        let post_err = self.get_device_errors().await?;
+        // Fail bring-up if PLL_LOCK_ERR (bit 6) or PA_RAMP_ERR (bit 8) persists after clear (`M-15`).
+        if (post_err & ((1 << 6) | (1 << 8))) != 0 {
+            return Err(RadioError::DeviceFault(post_err));
+        }
+        Ok(())
     }
 
     pub async fn set_channel(&mut self, slot: u8) -> Result<(), RadioError<SpiE, PinE>> {
@@ -412,7 +442,7 @@ where
 
     /// Transmits a CellFall™ wire frame (`<= 220 bytes`, `ToA <= 285 ms < 400 ms` FCC §15.247) after CAD check.
     pub async fn transmit_frame(&mut self, frame: &[u8]) -> Result<(), RadioError<SpiE, PinE>> {
-        if frame.len() == 0 || frame.len() > LORA_MAX_FRAME_LEN {
+        if frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
             return Err(RadioError::FrameTooLarge);
         }
         if !self.channel_clear_cad().await? {
@@ -462,7 +492,6 @@ where
             .await
             .map_err(RadioError::Spi)?;
 
-        // 1-second hardware watchdog TX timeout (64,000 * 15.625us = 0x00FA00)
         self.wait_ready().await?;
         self.spi
             .write(&[opcodes::SET_TX, 0x00, 0xFA, 0x00])
@@ -480,8 +509,7 @@ where
         }
     }
 
-    /// Enters Semtech AN1200.36 preamble-matched RX Duty-Cycle mode (`rxPeriod = 6.0 ms`, `sleepPeriod = 6.0 ms`)
-    /// so `2 * T_rx + T_sleep = 18.0 ms < 20.7 ms` (`16-symbol` `DTS_SF9_500K` preamble, `D-08`)!
+    /// Enters Semtech AN1200.36 preamble-matched RX Duty-Cycle mode (`rxPeriod = 6.0 ms`, `sleepPeriod = 6.0 ms`).
     pub async fn receive_duty_cycle(
         &mut self,
         out_buf: &mut [u8; LORA_MAX_FRAME_LEN],
@@ -489,12 +517,20 @@ where
         self.configure_rx_packet_params().await?;
         self.clear_irq(0xFFFF).await?;
         let mask = (IRQ_RX_DONE | IRQ_HEADER_ERR | IRQ_CRC_ERR | IRQ_TIMEOUT).to_be_bytes();
+        let all_irq = (IRQ_RX_DONE
+            | IRQ_PREAMBLE_DETECTED
+            | IRQ_SYNC_WORD_VALID
+            | IRQ_HEADER_VALID
+            | IRQ_HEADER_ERR
+            | IRQ_CRC_ERR
+            | IRQ_TIMEOUT)
+            .to_be_bytes();
         self.wait_ready().await?;
         self.spi
             .write(&[
                 opcodes::SET_DIO_IRQ_PARAMS,
-                mask[0],
-                mask[1],
+                all_irq[0],
+                all_irq[1],
                 mask[0],
                 mask[1],
                 0,
@@ -505,7 +541,6 @@ where
             .await
             .map_err(RadioError::Spi)?;
 
-        // rxPeriod = 6.0 ms (384 * 15.625us = 0x000180), sleepPeriod = 6.0 ms (0x000180)
         self.wait_ready().await?;
         self.spi
             .write(&[
@@ -523,8 +558,7 @@ where
         self.finish_rx_readout(out_buf).await
     }
 
-    /// Bounded continuous RX slice (`timeout_ms <= 262_000 ms`) using SX1262 hardware `SetRx` RTC timer
-    /// so firmware loops always return periodically to service `poll_timers` and `originate_announce` (`B-02`).
+    /// Bounded continuous RX slice (`timeout_ms <= 262_000 ms`) using SX1262 hardware `SetRx` RTC timer.
     pub async fn receive_bounded(
         &mut self,
         timeout_ms: u32,
@@ -533,12 +567,20 @@ where
         self.configure_rx_packet_params().await?;
         self.clear_irq(0xFFFF).await?;
         let mask = (IRQ_RX_DONE | IRQ_HEADER_ERR | IRQ_CRC_ERR | IRQ_TIMEOUT).to_be_bytes();
+        let all_irq = (IRQ_RX_DONE
+            | IRQ_PREAMBLE_DETECTED
+            | IRQ_SYNC_WORD_VALID
+            | IRQ_HEADER_VALID
+            | IRQ_HEADER_ERR
+            | IRQ_CRC_ERR
+            | IRQ_TIMEOUT)
+            .to_be_bytes();
         self.wait_ready().await?;
         self.spi
             .write(&[
                 opcodes::SET_DIO_IRQ_PARAMS,
-                mask[0],
-                mask[1],
+                all_irq[0],
+                all_irq[1],
                 mask[0],
                 mask[1],
                 0,
@@ -582,7 +624,15 @@ where
         out_buf: &mut [u8; LORA_MAX_FRAME_LEN],
     ) -> Result<RxMetadata, RadioError<SpiE, PinE>> {
         self.dio1.wait_for_high().await.map_err(RadioError::Pin)?;
-        let irq = self.read_irq().await?;
+        let mut irq = self.read_irq().await?;
+        // L-13b: If the 2.5s MCU guard woke while a packet preamble/header is actively mid-flight,
+        // allow one additional wait cycle (`<= 300 ms` packet ToA) so we never abort an in-flight frame!
+        if (irq & (IRQ_RX_DONE | IRQ_TIMEOUT | IRQ_CRC_ERR | IRQ_HEADER_ERR)) == 0
+            && (irq & (IRQ_PREAMBLE_DETECTED | IRQ_SYNC_WORD_VALID | IRQ_HEADER_VALID)) != 0
+        {
+            self.dio1.wait_for_high().await.map_err(RadioError::Pin)?;
+            irq = self.read_irq().await?;
+        }
         self.clear_irq(0xFFFF).await?;
         if (irq & IRQ_TIMEOUT) != 0 {
             return Err(RadioError::Timeout);
@@ -590,8 +640,6 @@ where
         if (irq & (IRQ_CRC_ERR | IRQ_HEADER_ERR)) != 0 {
             return Err(RadioError::CrcError);
         }
-        // Positive IRQ_RX_DONE guard (`P2-20`): if software DIO1 guard expired early (`irq == 0`),
-        // force STDBY_RC and return `Timeout` rather than reading stale SX1262 RX buffer bytes!
         if (irq & IRQ_RX_DONE) == 0 {
             let _ = self.enter_standby().await;
             return Err(RadioError::Timeout);
@@ -790,5 +838,154 @@ mod tests {
         radio.spi.saw_read_buffer = false;
         assert_eq!(radio.receive_duty_cycle(&mut rx).await, Err(RadioError::CrcError));
         assert!(!radio.spi.saw_read_buffer, "IRQ_HEADER_ERR must NEVER read RX FIFO");
+    }
+
+    #[tokio::test]
+    async fn sx1262_init_programs_rx_boosted_gain_checks_device_errors_and_completes_inflight_rx() {
+        extern crate std;
+        use core::convert::Infallible;
+        use std::vec::Vec;
+
+        #[derive(Default)]
+        struct TestPin;
+        impl embedded_hal::digital::ErrorType for TestPin {
+            type Error = Infallible;
+        }
+        impl OutputPin for TestPin {
+            fn set_low(&mut self) -> Result<(), Infallible> {
+                Ok(())
+            }
+            fn set_high(&mut self) -> Result<(), Infallible> {
+                Ok(())
+            }
+        }
+        impl Wait for TestPin {
+            async fn wait_for_high(&mut self) -> Result<(), Infallible> {
+                Ok(())
+            }
+            async fn wait_for_low(&mut self) -> Result<(), Infallible> {
+                Ok(())
+            }
+            async fn wait_for_rising_edge(&mut self) -> Result<(), Infallible> {
+                Ok(())
+            }
+            async fn wait_for_falling_edge(&mut self) -> Result<(), Infallible> {
+                Ok(())
+            }
+            async fn wait_for_any_edge(&mut self) -> Result<(), Infallible> {
+                Ok(())
+            }
+        }
+
+        struct FullMockSpi {
+            reg_writes: Vec<(u16, u8)>,
+            device_error_flags: u16,
+            saw_get_device_errors: usize,
+            irq_sequence: Vec<u16>,
+            payload: Vec<u8>,
+            saw_standby: bool,
+        }
+        impl embedded_hal_async::spi::ErrorType for FullMockSpi {
+            type Error = Infallible;
+        }
+        impl SpiDevice for FullMockSpi {
+            async fn transaction(
+                &mut self,
+                operations: &mut [Operation<'_, u8>],
+            ) -> Result<(), Infallible> {
+                for op in operations {
+                    match op {
+                        Operation::Write(w) => {
+                            if w.first().copied() == Some(opcodes::WRITE_REGISTER) && w.len() == 4 {
+                                let addr = u16::from_be_bytes([w[1], w[2]]);
+                                self.reg_writes.push((addr, w[3]));
+                            }
+                            if w.first().copied() == Some(opcodes::SET_STANDBY) {
+                                self.saw_standby = true;
+                            }
+                        }
+                        Operation::TransferInPlace(buf) => match buf.first().copied() {
+                            Some(opcodes::GET_DEVICE_ERRORS) if buf.len() >= 4 => {
+                                self.saw_get_device_errors += 1;
+                                let b = self.device_error_flags.to_be_bytes();
+                                buf[2] = b[0];
+                                buf[3] = b[1];
+                            }
+                            Some(opcodes::GET_IRQ_STATUS) if buf.len() >= 4 => {
+                                let irq = if self.irq_sequence.is_empty() {
+                                    0
+                                } else {
+                                    self.irq_sequence.remove(0)
+                                };
+                                let b = irq.to_be_bytes();
+                                buf[2] = b[0];
+                                buf[3] = b[1];
+                            }
+                            Some(opcodes::GET_RX_BUFFER_STATUS) if buf.len() >= 4 => {
+                                buf[2] = self.payload.len() as u8;
+                                buf[3] = 0;
+                            }
+                            Some(opcodes::READ_BUFFER) if buf.len() >= 3 + self.payload.len() => {
+                                buf[3..3 + self.payload.len()].copy_from_slice(&self.payload);
+                            }
+                            Some(opcodes::GET_PACKET_STATUS) if buf.len() >= 4 => {
+                                buf[2] = 140; // -70 dBm
+                                buf[3] = 32; // +8 dB
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        // 1. Healthy bring-up writes RxBoostedGain (0x08AC = 0x96) and polls GetDeviceErrors (`L-05`).
+        let mut radio = Sx1262Radio::new_with_delay(
+            FullMockSpi {
+                reg_writes: Vec::new(),
+                device_error_flags: 0,
+                saw_get_device_errors: 0,
+                irq_sequence: std::vec![IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID, IRQ_RX_DONE],
+                payload: std::vec![0xCA, 0xFE, 0x42],
+                saw_standby: false,
+            },
+            TestPin,
+            TestPin,
+            TestPin,
+            HostNoopDelay,
+            RfRegion::Us915,
+            LoRaModulation::DTS_SF9_500K,
+        );
+        radio.init(0).await.expect("healthy SX1262 init must succeed");
+        assert!(
+            radio
+                .spi()
+                .reg_writes
+                .contains(&(opcodes::REG_RX_GAIN, opcodes::RX_BOOSTED_GAIN_VAL)),
+            "L-05: init() must write RxBoostedGain (0x08AC = 0x96)"
+        );
+        assert!(radio.spi().saw_get_device_errors >= 2);
+
+        // 2. L-13b: In-flight packet (`IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID` at first guard wake,
+        //    followed by `IRQ_RX_DONE`) completes cleanly without aborting to STDBY_RC!
+        radio.spi.saw_standby = false;
+        let mut out = [0u8; LORA_MAX_FRAME_LEN];
+        let meta = radio
+            .receive_bounded(2500, &mut out)
+            .await
+            .expect("L-13b: mid-flight frame must finish readout instead of aborting");
+        assert_eq!(meta.len, 3);
+        assert_eq!(&out[..3], &[0xCA, 0xFE, 0x42]);
+        assert!(!radio.spi().saw_standby);
+
+        // 3. M-15: Persistent PLL_LOCK_ERR (`1 << 6`) surfaces `RadioError::DeviceFault`!
+        radio.spi.device_error_flags = 1 << 6;
+        assert_eq!(
+            radio.init(0).await,
+            Err(RadioError::DeviceFault(1 << 6)),
+            "M-15: persistent PLL_LOCK_ERR must fail closed as RadioError::DeviceFault"
+        );
     }
 }

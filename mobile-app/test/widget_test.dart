@@ -5,12 +5,15 @@ import 'package:cellfall_mobile/main.dart';
 import 'package:cellfall_mobile/mesh_ffi_bridge.dart';
 import 'package:cellfall_mobile/mesh_transport.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   test(
-      'Native Rust mesh-ffi Wire v2 KCI-signed E2EE roundtrip (P2-42), fail-closed library check (F-01), 1:1 phrase backup (P2-33), and fail-closed corrupt vault guard (P2-25)',
-      () {
+      'Native Rust mesh-ffi Wire v2 KCI-signed E2EE roundtrip (H-10), C-4 peer binding, 24-word 1:1 seed recovery (M-03), and non-tautological Keystore vault fail-closed guard (M-05, EV-10)',
+      () async {
     // F-01: Must fail closed with StateError if native libmesh_ffi.so is unavailable (zero plaintext fallback)
     expect(
       () => CellFallMeshBridge(
@@ -23,19 +26,22 @@ void main() {
     final tmpDir =
         Directory.systemTemp.createTempSync('cellfall_persist_test_');
     final stateFile = File('${tmpDir.path}/node_state.json');
+    final androidStateFile = File('${tmpDir.path}/android_node_state.json');
     final corruptFile = File('${tmpDir.path}/corrupt_state.json');
 
     try {
       final alice = MeshLocalStore.loadOrCreateBridge(stateFile: stateFile);
       final bob = CellFallMeshBridge();
+      final imposter = CellFallMeshBridge();
       expect(alice.localNode.nativeRustBacked, isTrue);
       expect(alice.localNode.brandName, equals('CellFall™'));
       expect(alice.localNode.brandUpper, equals('CELLFALL™'));
       expect(alice.localNode.seedHex.length, equals(64));
 
-      // P2-33: Displayed 12-word transfer phrase must roundtrip 1:1 to the exact identity!
+      // M-03 / §112(a) #8: Default node recovery phrase is a lossless 24-word 256-bit + 8-bit checksum phrase!
       final originalPhrase = alice.localNode.transferPhrase;
-      expect(originalPhrase.split('-').length, equals(12));
+      expect(originalPhrase.split('-').length, equals(24));
+      final originalSeed = alice.localNode.seedHex;
       final originalDest = alice.localNode.destinationId;
       final originalX25519 = alice.localNode.x25519PubHex;
       final originalEd25519 = alice.localNode.ed25519PubHex;
@@ -44,19 +50,46 @@ void main() {
         transferPhrase: originalPhrase,
         restoreFromPhraseOnly: true,
       );
+      expect(phraseRestored.localNode.seedHex, equals(originalSeed));
       expect(phraseRestored.localNode.destinationId, equals(originalDest));
       expect(phraseRestored.localNode.x25519PubHex, equals(originalX25519));
       expect(phraseRestored.localNode.ed25519PubHex, equals(originalEd25519));
       phraseRestored.dispose();
 
-      // P2-42: Seal inner-signed KCI-resistant E2EE frame and verify decrypt + inner Ed25519 signature
+      // C-4: Native FFI `verifyPeerBinding` accepts genuine (dest, ed25519, x25519) and rejects key substitution!
+      expect(
+        alice.verifyPeerBinding(
+          destHex: bob.localNode.destinationId,
+          ed25519Hex: bob.localNode.ed25519PubHex,
+          x25519Hex: bob.localNode.x25519PubHex,
+        ),
+        isTrue,
+      );
+      expect(
+        alice.verifyPeerBinding(
+          destHex: bob.localNode.destinationId,
+          ed25519Hex: bob.localNode.ed25519PubHex,
+          x25519Hex: imposter.localNode.x25519PubHex,
+        ),
+        isFalse,
+      );
+      expect(
+        alice.verifyPeerBinding(
+          destHex: bob.localNode.destinationId,
+          ed25519Hex: imposter.localNode.ed25519PubHex,
+          x25519Hex: bob.localNode.x25519PubHex,
+        ),
+        isFalse,
+      );
+
+      // H-10 / P2-42: Seal inner-signed KCI-resistant E2EE frame (<= 52B UTF-8 fits <= 220B LoRa MTU)
       final wireHex = alice.sealSignedDirectMessage(
         recipientDestHex: bob.localNode.destinationId,
         recipientX25519Hex: bob.localNode.x25519PubHex,
         plaintext: 'Cascadia blackout Wire v2 KCI-signed check-in!',
         qosLevel: 1,
       );
-      expect(wireHex.length, greaterThan(220));
+      expect(wireHex.length ~/ 2, lessThanOrEqualTo(220));
       expect(wireHex.startsWith('2c000100'), isFalse);
 
       final decrypted = bob.openDirectMessage(
@@ -69,8 +102,7 @@ void main() {
         equals('Cascadia blackout Wire v2 KCI-signed check-in!'),
       );
 
-      // KCI proof: wrong sender Ed25519 key must be rejected even with matching X25519 DH!
-      final imposter = CellFallMeshBridge();
+      // KCI & unsigned rejection proofs:
       expect(
         () => bob.openDirectMessage(
           senderX25519Hex: alice.localNode.x25519PubHex,
@@ -79,49 +111,164 @@ void main() {
         ),
         throwsStateError,
       );
-      imposter.dispose();
+      final unsignedHex = alice.sealDirectMessage(
+        recipientDestHex: bob.localNode.destinationId,
+        recipientX25519Hex: bob.localNode.x25519PubHex,
+        plaintext: 'Unsigned legacy DM',
+      );
+      expect(
+        () => bob.openDirectMessage(
+          senderX25519Hex: alice.localNode.x25519PubHex,
+          senderEd25519Hex: alice.localNode.ed25519PubHex,
+          wireFrameHex: unsignedHex,
+        ),
+        throwsStateError,
+      );
 
       alice.dispose();
 
-      // F-08 & P2-33: Reloading from persisted stateFile restores identical identity AND exact 12-word phrase!
+      // Reloading from persisted stateFile restores identical identity AND exact 24-word phrase!
       final aliceRestored =
           MeshLocalStore.loadOrCreateBridge(stateFile: stateFile);
       expect(aliceRestored.localNode.destinationId, equals(originalDest));
       expect(aliceRestored.localNode.x25519PubHex, equals(originalX25519));
       expect(aliceRestored.localNode.transferPhrase, equals(originalPhrase));
 
-      // P2-25: Corrupting an existing state file MUST fail closed with CorruptNodeStateException
-      // rather than silently generating a replacement seed!
-      corruptFile.writeAsStringSync('{"version":3,"seedHex":"not_hex"}');
+      // Corrupting an existing state file MUST fail closed with CorruptNodeStateException
+      corruptFile.writeAsStringSync('{"version":4,"seedHex":"not_hex"}');
       expect(
         () => MeshLocalStore.loadOrCreateBridge(stateFile: corruptFile),
         throwsA(isA<CorruptNodeStateException>()),
       );
 
+      // M-05 & EV-10 (non-tautological): Exercise `loadOrCreateAndroidAwareBridge` against a mock AndroidKeyStore
+      // MethodChannel! First boot seals seed in Keystore (no plaintext seed on disk); subsequent Keystore errors
+      // (both `CORRUPT_SEED_VAULT` and arbitrary `KEYSTORE_ERROR`, even if stateFile was deleted!) MUST throw
+      // `CorruptNodeStateException` and MUST NEVER call `sealIdentitySeed` to overwrite the citizen's identity!
+      const vaultChannel = MethodChannel('com.yettibear.cellfall/test_vault');
+      int sealCallCount = 0;
+      String? sealedSeedHex;
+      String vaultMode = 'first_boot';
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(vaultChannel, (MethodCall call) async {
+        if (call.method == 'openIdentitySeed') {
+          if (vaultMode == 'first_boot') {
+            return <String, dynamic>{'exists': false};
+          }
+          if (vaultMode == 'corrupt_keystore') {
+            throw PlatformException(
+              code: 'KEYSTORE_UNWRAP_FAILED',
+              message: 'GCM tag mismatch',
+            );
+          }
+          if (vaultMode == 'null_vault') {
+            return null;
+          }
+          return <String, dynamic>{
+            'exists': true,
+            'seedHex': sealedSeedHex,
+            'transferPhrase': '',
+          };
+        }
+        if (call.method == 'sealIdentitySeed') {
+          sealCallCount += 1;
+          sealedSeedHex = (call.arguments as Map)['seedHex'] as String?;
+          return true;
+        }
+        return null;
+      });
+
+      try {
+        final enrolled =
+            await MeshTransportController.loadOrCreateAndroidAwareBridge(
+          stateFile: androidStateFile,
+          channelOverride: vaultChannel,
+          isAndroidOverride: true,
+        );
+        expect(sealCallCount, equals(1));
+        final enrolledDest = enrolled.localNode.destinationId;
+        final diskJson = jsonDecode(androidStateFile.readAsStringSync())
+            as Map<String, dynamic>;
+        expect(diskJson['keystoreSealed'], isTrue);
+        expect(diskJson.containsKey('seedHex'), isFalse);
+        enrolled.dispose();
+
+        // Simulate Keystore unwrap error even when stateFile is missing -> MUST fail closed, sealCallCount stays 1!
+        vaultMode = 'corrupt_keystore';
+        final missingState = File('${tmpDir.path}/missing_android_state.json');
+        await expectLater(
+          () => MeshTransportController.loadOrCreateAndroidAwareBridge(
+            stateFile: missingState,
+            channelOverride: vaultChannel,
+            isAndroidOverride: true,
+          ),
+          throwsA(isA<CorruptNodeStateException>()),
+        );
+        expect(
+          sealCallCount,
+          equals(1),
+          reason: 'M-05: Vault open failure must NEVER mint or seal a new identity!',
+        );
+
+        // Null vault payload also fails closed
+        vaultMode = 'null_vault';
+        await expectLater(
+          () => MeshTransportController.loadOrCreateAndroidAwareBridge(
+            stateFile: androidStateFile,
+            channelOverride: vaultChannel,
+            isAndroidOverride: true,
+          ),
+          throwsA(isA<CorruptNodeStateException>()),
+        );
+        expect(sealCallCount, equals(1));
+
+        // Healthy Keystore recovery restores exact enrolled identity
+        vaultMode = 'healthy';
+        final reopened =
+            await MeshTransportController.loadOrCreateAndroidAwareBridge(
+          stateFile: androidStateFile,
+          channelOverride: vaultChannel,
+          isAndroidOverride: true,
+        );
+        expect(reopened.localNode.destinationId, equals(enrolledDest));
+        reopened.dispose();
+      } finally {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(vaultChannel, null);
+      }
+
       aliceRestored.dispose();
       bob.dispose();
+      imposter.dispose();
     } finally {
       tmpDir.deleteSync(recursive: true);
     }
   });
 
   test(
-      'UDP mesh rejects unauthenticated datagrams before peer insertion (P2-27), retains DTN outbox until verified DeliveryAckReceipt (P2-09), and blocks relay X25519 MITM key substitution (P2-10, P2-28)',
+      'Blocks C-4 first-contact relay MITM key substitution, H-7 corrupted duplicate/self-echo peer poisoning, C-5 zero-peer false SOS confirmation, H-10 unsigned DM injection, and L-07 148B ACK forgery',
       () async {
-    final aliceBridge = CellFallMeshBridge();
+    final tmpDir = Directory.systemTemp.createTempSync('cellfall_c4_pins_');
+    final pinFile = File('${tmpDir.path}/alice_pins.json');
+    final aliceBridge = MeshLocalStore.loadOrCreateBridge(stateFile: pinFile);
     final bobBridge = CellFallMeshBridge();
     final malloryBridge = CellFallMeshBridge();
-    final aliceTransport =
-        MeshTransportController(bridge: aliceBridge, localAlias: 'Alice');
+    final aliceTransport = MeshTransportController(
+      bridge: aliceBridge,
+      localAlias: 'Alice',
+      persistenceFile: pinFile,
+    );
     final bobTransport =
         MeshTransportController(bridge: bobBridge, localAlias: 'Bob');
 
     RawDatagramSocket? attackerSock;
+    RawDatagramSocket? attackerSock2;
     try {
       final portA = await aliceTransport.startUdpMesh(
         port: 0,
         bindAddress: InternetAddress.loopbackIPv4,
-        enableBroadcast: false,
+        enableBroadcast: true,
       );
       final portB = await bobTransport.startUdpMesh(
         port: 0,
@@ -131,7 +278,51 @@ void main() {
       expect(portA, greaterThan(0));
       expect(portB, greaterThan(0));
 
-      // P2-27: Blast unauthenticated garbage UDP packets at Alice -> peer table MUST remain 0!
+      // C-5: With UDP socket open + broadcastEnabled=true, but ZERO authenticated peers,
+      // SOS MUST say "Queued SOS", NEVER "✓ Transmitted SOS"!
+      final offlineSosSummary = await aliceTransport.broadcastTriage(
+        triageCode: 1,
+        headline: 'No peers online yet',
+      );
+      expect(offlineSosSummary, startsWith('Queued SOS:'));
+      expect(offlineSosSummary.contains('Transmitted'), isFalse);
+      expect(aliceTransport.pendingDtnWireHex.length, equals(1));
+
+      // C-4 FIRST-CONTACT MITM TEST (before Alice has ever discovered Bob!):
+      // Malicious relay sends `mesh_state` claiming Bob's real `destHex` with Mallory's `x25519Hex`!
+      expect(aliceTransport.contacts, isEmpty);
+      aliceTransport.injectRelayWsJsonForTest(jsonEncode(<String, dynamic>{
+        'type': 'mesh_state',
+        'demoMode': false,
+        'rfLinkAttached': true,
+        'channelUtilPct': 4,
+        'activeRepeaters': 1,
+        'peers': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'destHex': bobBridge.localNode.destinationId,
+            'ed25519Hex': malloryBridge.localNode.ed25519PubHex,
+            'x25519Hex': malloryBridge.localNode.x25519PubHex,
+            'alias': 'First-Contact MITM Bob',
+            'hops': 1,
+            'snrDb': 10,
+          },
+          <String, dynamic>{
+            'destHex': bobBridge.localNode.destinationId,
+            // Missing ed25519Hex on first contact must also be rejected!
+            'x25519Hex': bobBridge.localNode.x25519PubHex,
+            'alias': 'Unbound Bob',
+            'hops': 1,
+            'snrDb': 10,
+          },
+        ],
+      }));
+      expect(
+        aliceTransport.contacts,
+        isEmpty,
+        reason: 'C-4: First-contact relay MITM key substitution must be rejected!',
+      );
+
+      // H-7a: Blast unauthenticated garbage AND a corrupted self-echo (Alice's own source ID) over UDP -> peer count stays 0!
       attackerSock =
           await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
       attackerSock.send(
@@ -139,10 +330,21 @@ void main() {
         InternetAddress.loopbackIPv4,
         portA,
       );
-      await Future<void>.delayed(const Duration(milliseconds: 60));
+      final aliceOwnAnnHex = aliceBridge.buildAnnounceHex(alias: 'Alice');
+      final aliceCorruptSelfBytes = <int>[
+        for (int i = 0; i < aliceOwnAnnHex.length; i += 2)
+          int.parse(aliceOwnAnnHex.substring(i, i + 2), radix: 16),
+      ];
+      aliceCorruptSelfBytes[aliceCorruptSelfBytes.length - 1] ^= 0xFF;
+      attackerSock.send(
+        aliceCorruptSelfBytes,
+        InternetAddress.loopbackIPv4,
+        portA,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 70));
       expect(aliceTransport.authenticatedUdpPeerCount, equals(0));
 
-      // Valid signed + 16-bit PoW Announce from Bob authenticates and inserts Bob into Alice's peer table & contacts!
+      // Valid signed + 16-bit PoW Announce from Bob authenticates and inserts Bob into Alice's peer table & persisted pins!
       final bobAnnHex = bobBridge.buildAnnounceHex(alias: 'Bob Peer');
       final bobAnnBytes = <int>[
         for (int i = 0; i < bobAnnHex.length; i += 2)
@@ -153,11 +355,30 @@ void main() {
       expect(aliceTransport.authenticatedUdpPeerCount, equals(1));
       expect(aliceTransport.contacts.length, equals(1));
       expect(
-        aliceTransport.contacts.first.x25519Hex,
-        equals(bobBridge.localNode.x25519PubHex.toLowerCase()),
+        aliceTransport.contacts.first.ed25519Hex,
+        equals(bobBridge.localNode.ed25519PubHex.toLowerCase()),
       );
 
-      // P2-10: Compromised relay pushes `mesh_state` attempting to overwrite Bob's `x25519Hex` with Mallory's key!
+      // C-4 pin persistence proof: Bob's verified binding is persisted to disk!
+      final reloadedPins = MeshLocalStore.loadPinnedContacts(pinFile, aliceBridge);
+      expect(reloadedPins.length, equals(1));
+      expect(reloadedPins.first.destHex,
+          equals(bobBridge.localNode.destinationId.toLowerCase()));
+
+      // H-7b: Second attacker socket sends a corrupted duplicate reusing Bob's already-seen `(source, packet_id)` -> MUST NOT add attackerSock2!
+      attackerSock2 =
+          await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final corruptDupBytes = List<int>.from(bobAnnBytes);
+      corruptDupBytes[corruptDupBytes.length - 1] ^= 0x55;
+      attackerSock2.send(corruptDupBytes, InternetAddress.loopbackIPv4, portA);
+      await Future<void>.delayed(const Duration(milliseconds: 70));
+      expect(
+        aliceTransport.authenticatedUdpPeerCount,
+        equals(1),
+        reason: 'H-7: Corrupted duplicate packet must return valid:false and never add UDP peer!',
+      );
+
+      // Subsequent overwrite attempt via relay `mesh_state` is also blocked!
       aliceTransport.injectRelayWsJsonForTest(jsonEncode(<String, dynamic>{
         'type': 'mesh_state',
         'demoMode': false,
@@ -166,6 +387,7 @@ void main() {
         'peers': <Map<String, dynamic>>[
           <String, dynamic>{
             'destHex': bobBridge.localNode.destinationId,
+            'ed25519Hex': malloryBridge.localNode.ed25519PubHex,
             'x25519Hex': malloryBridge.localNode.x25519PubHex,
             'alias': 'MITM Bob',
             'hops': 1,
@@ -177,64 +399,71 @@ void main() {
         aliceTransport.contacts.first.x25519Hex,
         equals(bobBridge.localNode.x25519PubHex.toLowerCase()),
       );
-      expect(
-        aliceTransport.operatorLog
-            .any((l) => l.contains('Blocked X25519 key-substitution')),
-        isTrue,
-      );
 
-      // Connect bidirectional loopback UDP peers so Bob receives Alice's DM and returns a signed DeliveryAckReceipt!
-      aliceTransport.addExplicitUdpPeer(InternetAddress.loopbackIPv4, portB);
-      bobTransport.addExplicitUdpPeer(InternetAddress.loopbackIPv4, portA);
-
-      // Seed Alice into Bob's contacts so Bob knows Alice's pinned X25519/Ed25519 identity
+      // Seed Alice into Bob's contacts so Bob knows Alice's pinned Ed25519 + X25519 identity
       bobTransport.handleInboundWireHex(
         aliceBridge.buildAnnounceHex(alias: 'Alice Peer'),
       );
 
-      // First pause Bob's return path by stopping Bob's UDP socket so we observe ACK-gated outbox retention (P2-09)!
+      // H-10: Unsigned `sealDirectMessage` injected at Bob MUST be rejected!
+      final unsignedAttackHex = aliceBridge.sealDirectMessage(
+        recipientDestHex: bobBridge.localNode.destinationId,
+        recipientX25519Hex: bobBridge.localNode.x25519PubHex,
+        plaintext: 'Unsigned KCI downgrade attempt',
+      );
+      expect(bobTransport.handleInboundWireHex(unsignedAttackHex), isFalse);
+      expect(
+        bobTransport.messages
+            .any((m) => m.contains('Unsigned KCI downgrade attempt')),
+        isFalse,
+      );
+
+      // Clear the earlier offline SOS from Alice's outbox test by checking DM custody independently:
       await bobTransport.stopUdpMesh();
+      final preOutboxCount = aliceTransport.pendingDtnWireHex.length;
       await aliceTransport.sendDirectMessage(
         peer: aliceTransport.contacts.first,
-        rawText: 'Hold in DTN until Bob signs DeliveryAckReceipt',
+        rawText: 'Hold in DTN until Bob signs 152B ACK',
         seniorMode: false,
       );
-      // Even though UDP transmitted >0 bytes, pendingDtnWireHex MUST remain populated until signed ACK!
-      expect(aliceTransport.pendingDtnWireHex.length, equals(1));
-      final storedWireHex = aliceTransport.pendingDtnWireHex.first;
+      expect(aliceTransport.pendingDtnWireHex.length,
+          equals(preOutboxCount + 1));
+      final storedWireHex = aliceTransport.pendingDtnWireHex.last;
+      expect(storedWireHex.length ~/ 2, lessThanOrEqualTo(220));
       final pktId =
           CellFallMeshBridge.extractPacketIdFromWireHex(storedWireHex)!;
 
-      // Forged relay `delivery_ack` from Mallory MUST be rejected and NOT release Alice's outbox!
-      final forgedInspect = malloryBridge.inspectFrame(
-        wireFrameHex: storedWireHex,
-        knownSenderX25519Hex: aliceBridge.localNode.x25519PubHex,
-      );
-      expect(forgedInspect['isForMe'], isFalse);
+      // Forged 148B or 152B relay `delivery_ack` from Mallory MUST be rejected!
       aliceTransport.injectRelayWsJsonForTest(jsonEncode(<String, dynamic>{
         'type': 'delivery_ack',
         'packetId': pktId,
         'recipientHex': bobBridge.localNode.destinationId,
-        'receiptHex': '00' * 148,
+        'receiptHex': '00' * 152,
         'hops': 2,
         'toaMs': 41,
       }));
-      expect(aliceTransport.pendingDtnWireHex.length, equals(1));
+      expect(aliceTransport.pendingDtnWireHex.length,
+          equals(preOutboxCount + 1));
 
-      // Now Bob processes the frame -> FFI produces Bob's real 148B Ed25519 DeliveryAckReceipt -> releases Alice's outbox!
-      final bobInspect = bobBridge.inspectFrame(
+      // Bob processes Alice's KCI-signed DM -> emits genuine 152B (304-hex) DeliveryAckReceipt -> releases Alice's DM!
+      final bobInspect = bobBridge.inspectSignedFrame(
         wireFrameHex: storedWireHex,
+        knownSenderEd25519Hex: aliceBridge.localNode.ed25519PubHex,
         knownSenderX25519Hex: aliceBridge.localNode.x25519PubHex,
       );
-      expect(bobInspect['decryptedUtf8'],
-          equals('Hold in DTN until Bob signs DeliveryAckReceipt'));
+      expect(bobInspect['valid'], isTrue);
+      expect(
+        bobInspect['decryptedUtf8'],
+        equals('Hold in DTN until Bob signs 152B ACK'),
+      );
       final ackWireHex = bobInspect['ackWireHex'] as String;
       expect(ackWireHex, isNotEmpty);
 
       aliceTransport.handleInboundWireHex(ackWireHex, transportLabel: 'UDP');
-      expect(aliceTransport.pendingDtnWireHex, isEmpty);
+      expect(aliceTransport.pendingDtnWireHex.length, equals(preOutboxCount));
     } finally {
       attackerSock?.close();
+      attackerSock2?.close();
       await aliceTransport.stopUdpMesh();
       await bobTransport.stopUdpMesh();
       aliceTransport.dispose();
@@ -242,11 +471,12 @@ void main() {
       aliceBridge.dispose();
       bobBridge.dispose();
       malloryBridge.dispose();
+      tmpDir.deleteSync(recursive: true);
     }
   });
 
   testWidgets(
-      'Production Citizen UI boots clean with zero fake demo contacts (F-13), fails closed on corrupt vault (P2-25), and demoMode labels [DEMO] peers',
+      'Production Citizen UI boots clean with zero fake demo contacts (F-13), fails closed on corrupt vault (M-05), and demoMode uses bound [DEMO] peers (C-4)',
       (WidgetTester tester) async {
     await tester.pumpWidget(const CellFallApp());
 
@@ -254,7 +484,7 @@ void main() {
     expect(find.byKey(const Key('empty-contacts-card')), findsOneWidget);
     expect(find.textContaining('Maya Lin'), findsNothing);
 
-    // Triage while offline honestly reports Queued in local DTN outbox (F-02)
+    // Triage while offline honestly reports Queued in local DTN outbox (C-5)
     await tester.tap(find.byKey(const Key('btn-pub-safe')));
     await tester.pump();
     expect(
@@ -262,14 +492,14 @@ void main() {
       findsAtLeastNWidgets(1),
     );
 
-    // P2-25: Corrupt vault surfaces fail-closed recovery screen instead of silent identity wipe
+    // M-05: Corrupt vault surfaces fail-closed 24-word recovery screen instead of silent identity wipe
     await tester.pumpWidget(const CellFallApp(
       initialVaultError: 'Simulated corrupt vault header',
     ));
     await tester.pump();
     expect(find.byKey(const Key('corrupt-vault-title')), findsOneWidget);
 
-    // Demo mode explicitly labels synthetic contacts with [DEMO]
+    // Demo mode explicitly labels synthetic contacts with [DEMO] and cryptographically bound keys
     await tester.pumpWidget(const CellFallApp(demoMode: true));
     await tester.pump();
     expect(find.text('[DEMO] Maya Lin (Family — Verified)'), findsOneWidget);

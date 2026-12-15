@@ -22,6 +22,40 @@ fn first_tx(v: Vec<RouterAction>) -> WireFrame {
         .expect("expected a Transmit action")
 }
 
+fn deliver_1hop_announce(
+    origin: &mut MeshRouter,
+    neighbor: &mut MeshRouter,
+    snr_db: i8,
+    ann: WireFrame,
+    t_ms: u64,
+) -> Vec<RouterAction> {
+    let chal = neighbor
+        .handle_incoming(InterfaceId(0), None, snr_db, ann, Millis(t_ms))
+        .into_iter()
+        .find_map(|a| match a {
+            RouterAction::Transmit { frame, .. }
+                if frame.header.frame_type == FrameType::NeighborChallenge =>
+            {
+                Some(frame)
+            }
+            _ => None,
+        })
+        .expect("1-hop Announce must elicit NeighborChallenge before route promotion (C-1)");
+    let resp = origin
+        .handle_incoming(InterfaceId(0), None, snr_db, chal, Millis(t_ms + 15))
+        .into_iter()
+        .find_map(|a| match a {
+            RouterAction::Transmit { frame, .. }
+                if frame.header.frame_type == FrameType::NeighborResponse =>
+            {
+                Some(frame)
+            }
+            _ => None,
+        })
+        .expect("genuine neighbor must answer NeighborChallenge with signed NeighborResponse");
+    neighbor.handle_incoming(InterfaceId(0), None, snr_db, resp, Millis(t_ms + 35))
+}
+
 fn node(seed: u8, caps: u8) -> MeshRouter {
     let mut r = MeshRouter::new(IdentityKeypair::from_seed([seed; 32]), "n", caps, 65_536, 128);
     r.pow_difficulty_bits = 0;
@@ -36,7 +70,7 @@ const REP: u8 = AnnouncePayload::CAP_REPEATER | AnnouncePayload::CAP_DTN_MAILBOX
 fn redteam_b01_multi_hop_unicast_with_unknown_prev_hop_is_forwarded_and_delivered() {
     let (mut a, mut r, mut b) = (node(1, 0), node(2, REP), node(3, 0));
     let ann = first_tx(b.originate_announce(100));
-    let reb = first_tx(r.handle_incoming(InterfaceId(0), None, 5, ann, Millis(100_000)));
+    let reb = first_tx(deliver_1hop_announce(&mut b, &mut r, 5, ann, 100_000));
     a.handle_incoming(InterfaceId(0), None, 5, reb, Millis(100_100));
     let dm = first_tx(
         a.originate_frame(
@@ -66,7 +100,7 @@ fn redteam_b01_multi_hop_unicast_with_unknown_prev_hop_is_forwarded_and_delivere
         node(15, 0),
     );
     let ann0 = first_tx(b4.originate_announce(200));
-    let ann1 = first_tx(r3.handle_incoming(InterfaceId(0), None, 6, ann0, Millis(200_000)));
+    let ann1 = first_tx(deliver_1hop_announce(&mut b4, &mut r3, 6, ann0, 200_000));
     let ann2 = first_tx(r2.handle_incoming(InterfaceId(0), None, 6, ann1, Millis(200_100)));
     let ann3 = first_tx(r1.handle_incoming(InterfaceId(0), None, 6, ann2, Millis(200_200)));
     a4.handle_incoming(InterfaceId(0), None, 6, ann3, Millis(200_300));
@@ -92,7 +126,7 @@ fn redteam_b01_multi_hop_unicast_with_unknown_prev_hop_is_forwarded_and_delivere
     )));
 }
 
-/// B-03 & EV-9 & P2-15: A full 148-byte Ed25519-signed `DeliveryAckReceipt` forged under an attacker's own keypair
+/// B-03 & EV-9 & P2-15: A full 152-byte Ed25519-signed `DeliveryAckReceipt` forged under an attacker's own keypair
 /// must NOT release DTN custody AND must NOT cancel a pending backup repeater fallback!
 #[test]
 fn redteam_b03_p2_15_forged_148b_delivery_ack_neither_deletes_custody_nor_cancels_fallback() {
@@ -116,7 +150,7 @@ fn redteam_b03_p2_15_forged_148b_delivery_ack_neither_deletes_custody_nor_cancel
     r.handle_incoming(InterfaceId(0), None, 0, sos.clone(), Millis(1_000));
     assert_eq!(r.dtn.len(), 1, "precondition: designated no-route frame held in custody");
 
-    // Craft a REAL 148-byte Ed25519-signed DeliveryAckReceipt under attacker_kp (`EV-9` / `PoC S5`)!
+    // Craft a REAL 152-byte Ed25519-signed DeliveryAckReceipt under attacker_kp (`EV-9` / `PoC S5`)!
     let mut attacker_frame = sos.clone();
     attacker_frame.header.destination = attacker_kp.destination_id();
     let attacker_receipt = DeliveryAckReceipt::sign_for_frame(&attacker_kp, &attacker_frame);
@@ -138,10 +172,10 @@ fn redteam_b03_p2_15_forged_148b_delivery_ack_neither_deletes_custody_nor_cancel
     assert_eq!(
         r.dtn.len(),
         1,
-        "148B attacker-signed DeliveryAckReceipt must NOT release victim's DTN custody"
+        "attacker-signed DeliveryAckReceipt must NOT release victim's DTN custody"
     );
 
-    // Control: the legitimate recipient's 148-byte receipt DOES release custody.
+    // Control: the legitimate recipient's receipt DOES release custody.
     let legit_receipt = DeliveryAckReceipt::sign_for_frame(&dest_kp, &sos);
     let legit_ack = WireFrame::new(
         QoSClass::P1Verified,
@@ -275,8 +309,8 @@ fn redteam_b04_b07_b08_p2_15_p2_16_control_plane_defenses_hold() {
     let (mut a, mut r_pri, mut r_bak, mut b) =
         (node(1, 0), node(2, REP), node(3, REP), node(4, 0));
     let ann = first_tx(b.originate_announce(100));
-    let reb1 = first_tx(r_pri.handle_incoming(InterfaceId(0), None, 8, ann.clone(), Millis(100_000)));
-    let reb2 = first_tx(r_bak.handle_incoming(InterfaceId(0), None, -3, ann, Millis(100_000)));
+    let reb1 = first_tx(deliver_1hop_announce(&mut b, &mut r_pri, 8, ann.clone(), 100_000));
+    let reb2 = first_tx(deliver_1hop_announce(&mut b, &mut r_bak, -3, ann, 100_010));
     a.handle_incoming(InterfaceId(0), None, -3, reb2, Millis(100_100));
     a.handle_incoming(InterfaceId(0), None, 8, reb1, Millis(100_150));
 
@@ -308,7 +342,7 @@ fn redteam_b04_b07_b08_p2_15_p2_16_control_plane_defenses_hold() {
     wrong_hint_replay.header.prev_hop_hint = 0xDEAD_BEEF;
     r_bak.handle_incoming(InterfaceId(0), None, 5, wrong_hint_replay, Millis(105_030));
 
-    // 2. PoC S5 (P2-15): Attacker sends a valid 148B DeliveryAckReceipt signed under attacker's OWN key targeting `(a, dm.packet_id)`!
+    // 2. PoC S5 (P2-15): Attacker sends a valid 152B DeliveryAckReceipt signed under attacker's OWN key targeting `(a, dm.packet_id)`!
     let attacker_kp = IdentityKeypair::from_seed([99; 32]);
     let mut fake_stored = dm.clone();
     fake_stored.header.destination = attacker_kp.destination_id();
@@ -371,12 +405,12 @@ fn redteam_b04_b07_b08_p2_15_p2_16_control_plane_defenses_hold() {
         }
     )));
 
-    // B-08: Flood 200 Sybil announces into `a` (across multiple minutes) -> VerifiedDirect route to `b` NEVER evicted!
+    // B-08: Flood 200 Sybil announces (even completing 1-hop challenge-response!) into `a` -> VerifiedDirect route to `b` NEVER evicted!
     for s in 50..250u8 {
         let mut sybil = node(s, 0);
         let t_s = 300 + (s as u64) * 3;
         let s_ann = first_tx(sybil.originate_announce(t_s));
-        a.handle_incoming(InterfaceId(0), None, 9, s_ann, Millis(t_s * 1000));
+        deliver_1hop_announce(&mut sybil, &mut a, 9, s_ann, t_s * 1000);
     }
     assert!(
         a.lookup_route(&b.local_id(), 1_050).is_some(),
@@ -389,7 +423,7 @@ fn redteam_b04_b07_b08_p2_15_p2_16_control_plane_defenses_hold() {
 /// install zero routes/neighbors.
 #[test]
 fn redteam_pass2_p2_01_02_03_14_routing_and_hop_chain_proofs() {
-    // 1. P2-01: Phone Announce with 12-bit HAS_POW suffix must install a route on repeater!
+    // 1. P2-01: Phone Announce with 10-bit HAS_POW suffix + C-1 1-hop challenge/response must install a route on repeater!
     let mut phone = MeshRouter::new(IdentityKeypair::from_seed([41; 32]), "mom-phone", 0, 8192, 32);
     phone.pow_difficulty_bits = 10;
     phone.add_interface(InterfaceId(0), TransportClass::SubGhzNarrow);
@@ -408,7 +442,7 @@ fn redteam_pass2_p2_01_02_03_14_routing_and_hop_chain_proofs() {
 
     let phone_ann = first_tx(phone.originate_announce(1_000));
     assert!(phone_ann.header.flags.contains(FrameFlags::HAS_POW));
-    let hop1_ann = first_tx(rep1.handle_incoming(InterfaceId(0), None, 6, phone_ann, Millis(1_000_000)));
+    let hop1_ann = first_tx(deliver_1hop_announce(&mut phone, &mut rep1, 6, phone_ann, 1_000_000));
     assert!(rep1.lookup_route(&phone.local_id(), 1_000).is_some(), "P2-01: repeater failed to learn route to PoW-bearing phone");
 
     let hop2_ann = first_tx(rep2.handle_incoming(InterfaceId(0), None, 4, hop1_ann, Millis(1_000_200)));
@@ -442,13 +476,13 @@ fn redteam_pass2_p2_01_02_03_14_routing_and_hop_chain_proofs() {
     solar_a.set_announce_seq_floor(2879);
     let pre_reboot = first_tx(solar_a.originate_announce(1_000));
     assert_eq!(solar_a.announce_seq(), 2880);
-    peer_b.handle_incoming(InterfaceId(0), None, 5, pre_reboot, Millis(1_000_000));
+    deliver_1hop_announce(&mut solar_a, &mut peer_b, 5, pre_reboot, 1_000_000);
     assert_eq!(peer_b.lookup_route(&solar_a.local_id(), 1_000).unwrap().last_announce_seq, 2880);
 
     // Simulated brownout reboot with NO NVS (worst case: restarts at seq=1); after 6h route expiry it MUST re-admit!
     let mut solar_a_rebooted = node(51, REP);
     let post_expiry_ann = first_tx(solar_a_rebooted.originate_announce(23_000));
-    peer_b.handle_incoming(InterfaceId(0), None, 5, post_expiry_ann, Millis(23_000_000));
+    deliver_1hop_announce(&mut solar_a_rebooted, &mut peer_b, 5, post_expiry_ann, 23_000_000);
     assert_eq!(
         peer_b.lookup_route(&solar_a_rebooted.local_id(), 23_000).unwrap().last_announce_seq,
         1,
@@ -456,7 +490,7 @@ fn redteam_pass2_p2_01_02_03_14_routing_and_hop_chain_proofs() {
     );
 
     // 4. P2-03: PoW-free Sybil announces install 0 routes on `rep1` (`pow_difficulty_bits = 10`), and RouteEntry stays compact.
-    assert!(core::mem::size_of::<RouteEntry>() <= 176);
+    assert!(core::mem::size_of::<RouteEntry>() <= 184);
     let before_routes = rep1.routes().len();
     for s in 100..220u8 {
         let mut sybil_no_pow = node(s, 0); // pow_difficulty_bits = 0
@@ -771,3 +805,789 @@ fn redteam_f09_triage_note_truncation_keeps_raw_wire_utf8_exact() {
         assert_eq!(dec.note, strict_utf8);
     }
 }
+
+/// Pass-3 C-1 (§ 112(a) #3): An unmodified `hop_count = 0` `Announce` replayed by a non-neighbor
+/// (same-distance replay) MUST remain Tentative — never creating a 1-hop route, neighbor entry, or
+/// rebroadcast without a valid signed `NeighborResponse`, and an unverified route never displaces
+/// a working route that has an ACK credit.
+#[test]
+fn redteam_pass3_c1_same_distance_hop0_replay_blocked_and_ack_credited_route_protected() {
+    let (mut origin, mut r1, mut r2, mut victim) =
+        (node(101, 0), node(102, REP), node(103, REP), node(104, REP));
+
+    // Legitimate 3-hop path: origin <-> r1 <-> r2 <-> victim, where victim also verifies r2 as a 1-hop neighbor.
+    let r2_ann = first_tx(r2.originate_announce(1_765_750_000));
+    deliver_1hop_announce(&mut r2, &mut victim, 7, r2_ann, 1_765_750_000_000);
+    assert!(victim.is_verified_1hop_neighbor(&r2.local_id(), 1_765_750_001));
+
+    let origin_ann_1 = first_tx(origin.originate_announce(1_765_750_010));
+    let hop1 = first_tx(deliver_1hop_announce(
+        &mut origin,
+        &mut r1,
+        8,
+        origin_ann_1.clone(),
+        1_765_750_010_000,
+    ));
+    let hop2 = first_tx(r2.handle_incoming(
+        InterfaceId(0),
+        None,
+        7,
+        hop1,
+        Millis(1_765_750_010_200),
+    ));
+    victim.handle_incoming(InterfaceId(0), None, 6, hop2, Millis(1_765_750_010_400));
+    assert_eq!(
+        victim.lookup_route(&origin.local_id(), 1_765_750_011).unwrap().hops,
+        3
+    );
+
+    // Victim sends REQ_ACK message to origin and receives a genuine DeliveryAckReceipt -> route gains ack_credits = 1!
+    let msg = first_tx(
+        victim
+            .originate_frame(
+                QoSClass::P1Verified,
+                FrameType::UnicastData,
+                FrameFlags(FrameFlags::REQ_ACK),
+                origin.local_id(),
+                b"ping".to_vec(),
+                1_765_750_015,
+            )
+            .unwrap(),
+    );
+    let receipt = DeliveryAckReceipt::sign_for_frame_at(origin.identity(), &msg, 1_765_750_016);
+    let ack = WireFrame::new(
+        QoSClass::P1Verified,
+        FrameType::DeliveryAck,
+        5,
+        FrameFlags::NONE,
+        victim.local_id().next_hop_hint(),
+        victim.local_id(),
+        origin.local_id(),
+        900,
+        receipt.encode(),
+    )
+    .unwrap();
+    victim.handle_incoming(InterfaceId(0), None, 6, ack, Millis(1_765_750_016_000));
+    assert_eq!(
+        victim
+            .lookup_route(&origin.local_id(), 1_765_750_017)
+            .unwrap()
+            .ack_credits,
+        1
+    );
+
+    // Attack 1: Distant attacker captures a brand-new unmodified `hop_count = 0` Announce (`seq = 2`)
+    // from `origin` and replays it verbatim right next to `victim` at +15 dB SNR!
+    let captured_hop0 = first_tx(origin.originate_announce(1_765_750_020));
+    assert_eq!(captured_hop0.header.hop_count, 0);
+    let actions = victim.handle_incoming(
+        InterfaceId(0),
+        None,
+        15,
+        captured_hop0,
+        Millis(1_765_750_020_500),
+    );
+    // Victim ONLY emits a 1-hop NeighborChallenge — ZERO Announce rebroadcasts, and route remains 3-hop via r2!
+    assert!(actions
+        .iter()
+        .all(|a| matches!(a, RouterAction::Transmit { frame, .. } if frame.header.frame_type == FrameType::NeighborChallenge)));
+    assert_eq!(victim.tentative_neighbor_count(), 1);
+    assert!(!victim.is_verified_1hop_neighbor(&origin.local_id(), 1_765_750_021));
+    let route_after = victim.lookup_route(&origin.local_id(), 1_765_750_021).unwrap();
+    assert_eq!(route_after.hops, 3, "C-1: same-distance hop=0 replay hijacked 3-hop route!");
+    assert_eq!(route_after.next_hop_hint, r2.local_id().next_hop_hint());
+
+    // Attack 2: Even an attacker forging aNeighborResponse under its OWN key is rejected!
+    let mut attacker = node(199, 0);
+    let chal_frame = first_tx(actions);
+    // Attacker tries to answer challenge destined for `origin` (will be dropped because destination != attacker.local_id)
+    assert!(attacker
+        .handle_incoming(InterfaceId(0), None, 10, chal_frame, Millis(1_765_750_020_600))
+        .iter()
+        .all(|a| matches!(a, RouterAction::Dropped { .. })));
+
+    // Attack 3: Unverified multi-hop next-hop (`hop_count = 1` claiming 2 hops through an unverified relay)
+    // must NOT displace the live ACK-credited 3-hop route!
+    let mut hop1_unverified = first_tx(origin.originate_announce(1_765_750_030));
+    assert!(AnnouncePayload::advance_wire_hop_token(
+        &mut hop1_unverified,
+        origin.local_id(),
+        3
+    ));
+    hop1_unverified.header.hop_count = 1;
+    hop1_unverified.header.hop_limit = 11;
+    hop1_unverified.header.prev_hop_hint = attacker.local_id().next_hop_hint();
+    victim.handle_incoming(
+        InterfaceId(0),
+        None,
+        15,
+        hop1_unverified,
+        Millis(1_765_750_030_500),
+    );
+    let still_protected = victim.lookup_route(&origin.local_id(), 1_765_750_031).unwrap();
+    assert_eq!(still_protected.hops, 3);
+    assert_eq!(still_protected.next_hop_hint, r2.local_id().next_hop_hint());
+}
+
+/// Pass-3 C-2: Spoofing the 32-bit public `prev_hop_hint` (or setting `FALLBACK_ROUTE` or zero hint)
+/// can at most defer an implicit-ARQ backup once (`+8.5s`) — it MUST NOT cancel the backup permanently!
+/// Only an onward downstream forward (`hop_count >= expected + 1`) or verified `DeliveryAck` cancels it.
+#[test]
+fn redteam_pass3_c2_public_hint_or_fallback_flag_spoof_only_defers_once_never_cancels() {
+    let (mut a, mut r_pri, mut r_bak, mut b) =
+        (node(111, 0), node(112, REP), node(113, REP), node(114, 0));
+    let ann = first_tx(b.originate_announce(100));
+    let reb1 = first_tx(deliver_1hop_announce(&mut b, &mut r_pri, 8, ann.clone(), 100_000));
+    let reb2 = first_tx(deliver_1hop_announce(&mut b, &mut r_bak, -3, ann, 100_010));
+    a.handle_incoming(InterfaceId(0), None, -3, reb2, Millis(100_100));
+    a.handle_incoming(InterfaceId(0), None, 8, reb1, Millis(100_150));
+
+    let dm = first_tx(
+        a.originate_frame(
+            QoSClass::P0Sos,
+            FrameType::UnicastData,
+            FrameFlags(FrameFlags::REQ_ACK),
+            b.local_id(),
+            b"SOS trapped in basement".to_vec(),
+            105,
+        )
+        .unwrap(),
+    );
+    // r_pri dies before forwarding; r_bak overhears `dm` and arms backup fallback!
+    assert!(r_bak
+        .handle_incoming(InterfaceId(0), None, -3, dm.clone(), Millis(105_000))
+        .is_empty());
+
+    // Attacker spoofs `r_pri`'s public 32-bit `prev_hop_hint` AND sets `FALLBACK_ROUTE` flag at `hop_count = 1`!
+    let mut spoof = dm.clone();
+    spoof.header.hop_count = 1;
+    spoof.header.hop_limit -= 1;
+    spoof.header.prev_hop_hint = r_pri.local_id().next_hop_hint();
+    spoof.header.flags = spoof.header.flags.with(FrameFlags::FALLBACK_ROUTE);
+    r_bak.handle_incoming(InterfaceId(0), None, 9, spoof.clone(), Millis(105_100));
+
+    // Attacker tries repeatedly re-sending the spoof at +4s and +8s to infinitely defer the backup!
+    r_bak.handle_incoming(InterfaceId(0), None, 9, spoof.clone(), Millis(109_000));
+    r_bak.handle_incoming(InterfaceId(0), None, 9, spoof, Millis(113_000));
+
+    // After the single `+8,500 ms` deferral expires (at `<= 115_000 ms`), `r_bak` MUST still fire the backup!
+    let fired = r_bak.poll_timers(Millis(115_000));
+    assert_eq!(
+        fired.len(),
+        1,
+        "C-2: 32-bit prev_hop_hint / FALLBACK_ROUTE spoof permanently suppressed backup repeater!"
+    );
+}
+
+/// Pass-3 C-3: Saturating the 2,048-bit Bloom filter with 5,000 distinct `P2Public` frames triggers
+/// the Bloom saturation alarm (`bloom_saturation_alarms() >= 1`), while 100% of fresh `P0Sos` unicasts,
+/// `P1Verified` unicasts, `SosBroadcast`s, and `DeliveryAck`s STILL deliver with ZERO false-positive drops!
+#[test]
+fn redteam_pass3_c3_bloom_saturation_triggers_alarm_without_dropping_p0_or_p1() {
+    let mut recipient = node(121, REP);
+
+    for i in 0..5_000u32 {
+        let mut seed = [0u8; 32];
+        seed[0..4].copy_from_slice(&i.to_be_bytes());
+        seed[31] = 0x5A;
+        let src = IdentityKeypair::from_seed(seed).destination_id();
+        let p2 = WireFrame::new(
+            QoSClass::P2Public,
+            FrameType::UnicastData,
+            4,
+            FrameFlags::NONE,
+            0,
+            recipient.local_id(),
+            src,
+            i.wrapping_mul(17) | 1,
+            b"p2-flood".to_vec(),
+        )
+        .unwrap();
+        recipient.handle_incoming(
+            InterfaceId(0),
+            None,
+            5,
+            p2,
+            Millis(1_000_000 + (i as u64) * 5),
+        );
+    }
+
+    assert!(
+        recipient.bloom_fill_ratio_pct() >= 95,
+        "precondition: P2 Bloom filter must be saturated (got {}%)",
+        recipient.bloom_fill_ratio_pct()
+    );
+    assert!(recipient.is_bloom_saturated());
+    assert!(
+        recipient.bloom_saturation_alarms() >= 1,
+        "C-3: Bloom saturation alarm counter must fire past 50% fill"
+    );
+
+    // Probe 40 brand-new P0Sos unicasts, 40 P1Verified unicasts, and 20 signed SosBroadcasts -> 100% MUST deliver!
+    for k in 0..40u32 {
+        let kp = IdentityKeypair::from_seed([(k as u8).wrapping_add(1); 32]);
+        let p0 = WireFrame::new(
+            QoSClass::P0Sos,
+            FrameType::UnicastData,
+            5,
+            FrameFlags::NONE,
+            0,
+            recipient.local_id(),
+            kp.destination_id(),
+            90_000 + k,
+            b"LIVE P0 SOS".to_vec(),
+        )
+        .unwrap();
+        let acts = recipient.handle_incoming(
+            InterfaceId(0),
+            None,
+            6,
+            p0,
+            Millis(2_000_000 + (k as u64) * 20),
+        );
+        assert!(
+            acts.iter().any(|a| matches!(a, RouterAction::DeliverLocal { .. })),
+            "C-3: Saturated P2 Bloom filter falsely dropped fresh P0Sos packet #{k}!"
+        );
+
+        let p1 = WireFrame::new(
+            QoSClass::P1Verified,
+            FrameType::UnicastData,
+            5,
+            FrameFlags::NONE,
+            0,
+            recipient.local_id(),
+            kp.destination_id(),
+            190_000 + k,
+            b"LIVE P1 DM".to_vec(),
+        )
+        .unwrap();
+        let acts1 = recipient.handle_incoming(
+            InterfaceId(0),
+            None,
+            6,
+            p1,
+            Millis(2_100_000 + (k as u64) * 20),
+        );
+        assert!(
+            acts1.iter().any(|a| matches!(a, RouterAction::DeliverLocal { .. })),
+            "C-3: Saturated P2 Bloom filter falsely dropped fresh P1Verified packet #{k}!"
+        );
+    }
+
+    for k in 0..20u32 {
+        let kp = IdentityKeypair::from_seed([(k as u8).wrapping_add(80); 32]);
+        let checkin = TriageCheckIn::new_signed(
+            &kp,
+            TriageCode::NeedMedical,
+            45_500_000,
+            -122_600_000,
+            2_200,
+            44,
+            "Roof rescue",
+            TriageCheckIn::MAX_SIGNED_LORA_NOTE_BYTES,
+        );
+        let bcast = WireFrame::new(
+            QoSClass::P0Sos,
+            FrameType::SosBroadcast,
+            4,
+            FrameFlags::NONE,
+            0,
+            DestinationId::BROADCAST,
+            kp.destination_id(),
+            290_000 + k,
+            checkin.encode(),
+        )
+        .unwrap();
+        let acts_b = recipient.handle_incoming(
+            InterfaceId(0),
+            None,
+            6,
+            bcast,
+            Millis(2_200_000 + (k as u64) * 20),
+        );
+        assert!(
+            acts_b.iter().any(|a| matches!(a, RouterAction::DeliverLocal { .. })),
+            "C-3: Saturated P2 Bloom filter falsely dropped fresh SosBroadcast #{k}!"
+        );
+    }
+}
+
+/// Pass-3 M-01, M-02, M-03, M-04, L-03, L-04, L-07:
+/// - Disjoint 5-bit `FrameFlags` layout & `aead_aad()` transit-flag masking (`M-01`, `§ 112(a) #6`)
+/// - Control/ANSI/Unicode-Bidi rejection in `AnnouncePayload` & `TriageCheckIn` (`M-02`)
+/// - Lossless 24-word (`2,048`-word dictionary) 256-bit + 8-bit BLAKE3 checksum seed recovery (`M-03`, `§ 112(a) #8`)
+/// - Signed `SosBroadcast` content-digest replay cache across new `packet_id`s (`M-04`)
+/// - Unverified LoRa `CustodySync` 2-packet cap (`L-03`), `seen_delivery_acks` replay drop (`L-04`), and receipt `timestamp_s` sanity (`L-07`)
+#[test]
+fn redteam_pass3_m01_m02_m03_m04_l03_l04_l07_wire_crypto_and_dedup_invariants() {
+    // 1. M-01: All 5 FrameFlags bits MUST be strictly non-zero and pairwise disjoint!
+    let flags = [
+        FrameFlags::REQ_ACK,
+        FrameFlags::WORMHOLE_TRANSIT,
+        FrameFlags::HAS_POW,
+        FrameFlags::FALLBACK_ROUTE,
+        FrameFlags::CODEC2_VOICE,
+    ];
+    for i in 0..flags.len() {
+        assert_eq!(flags[i].count_ones(), 1);
+        for j in (i + 1)..flags.len() {
+            assert_eq!(
+                flags[i] & flags[j],
+                0,
+                "M-01: FrameFlags collision between index {i} ({:#04x}) and {j} ({:#04x})",
+                flags[i],
+                flags[j]
+            );
+        }
+    }
+
+    // 2. M-02: Control chars, ANSI escapes, and Unicode Bidi overrides rejected in Announce & TriageCheckIn decode!
+    let kp = IdentityKeypair::from_seed([0x44; 32]);
+    let mut ann_raw = AnnouncePayload::sign_new(&kp, 0, 1, 1000, "CleanAlias").encode();
+    // Corrupt alias byte ('C' at index 82) with ESC (`0x1B`)
+    ann_raw[82] = 0x1B;
+    assert!(AnnouncePayload::decode(&ann_raw).is_err(), "M-02: ANSI escape accepted in Announce alias");
+
+    let mut sos_raw = TriageCheckIn::new_unsigned(TriageCode::Safe, 0, 0, 1000, 90, "SafeHome".into()).encode();
+    // Corrupt first note byte (index 15) with NUL (`0x00`)
+    sos_raw[15] = 0x00;
+    assert!(TriageCheckIn::decode(&sos_raw).is_err(), "M-02: NUL byte accepted in TriageCheckIn note");
+
+    // Verify Unicode Bidi override U+202E is stripped by constructors
+    let sanitized_sos = TriageCheckIn::new_unsigned(
+        TriageCode::NeedMedical,
+        0,
+        0,
+        1000,
+        80,
+        "Help\u{202E}Spoof\x1b[31m".into(),
+    );
+    assert!(!sanitized_sos.note.contains('\u{202E}'));
+    assert!(!sanitized_sos.note.contains('\x1b'));
+
+    // 3. M-03 (§ 112(a) #8): 2,048-word dictionary invariants + lossless 24-word 1:1 seed roundtrip + checksum tamper reject!
+    let wl = &mesh_core::wordlist2048::RECOVERY_WORDLIST_2048;
+    assert_eq!(wl.len(), 2048);
+    for w_idx in 0..wl.len() {
+        assert!(wl[w_idx].chars().all(|c| c.is_ascii_lowercase()));
+        if w_idx > 0 {
+            assert!(wl[w_idx - 1] < wl[w_idx], "RECOVERY_WORDLIST_2048 must be strictly sorted & unique");
+        }
+    }
+    let arbitrary_seed: [u8; 32] = [
+        0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA,
+        0x98, 0x76, 0x54, 0x32, 0x10, 0xF0, 0x0D, 0xCA, 0xFE, 0x13, 0x57, 0x9B, 0xDF, 0x24, 0x68,
+        0xAC, 0xE0,
+    ];
+    let orig_id = IdentityKeypair::from_seed(arbitrary_seed);
+    let phrase24 = orig_id.to_recovery_phrase_24();
+    assert_eq!(phrase24.split('-').count(), 24);
+    let restored_id = IdentityKeypair::from_recovery_phrase_24(&phrase24).expect("24-word recovery must succeed");
+    assert_eq!(
+        restored_id.master_seed(),
+        orig_id.master_seed(),
+        "M-03: 24-word recovery phrase must restore exact 256-bit seed 1:1"
+    );
+    assert_eq!(restored_id.destination_id(), orig_id.destination_id());
+    let space_joined = phrase24.replace('-', " ");
+    assert_eq!(
+        IdentityKeypair::from_recovery_phrase_24(&space_joined)
+            .unwrap()
+            .master_seed(),
+        orig_id.master_seed()
+    );
+
+    let mut words: Vec<&str> = phrase24.split('-').collect();
+    words[5] = if words[5] == wl[0] { wl[1] } else { wl[0] };
+    let tampered_phrase = words.join(" ");
+    assert!(
+        IdentityKeypair::from_recovery_phrase_24(&tampered_phrase).is_err(),
+        "M-03: 8-bit BLAKE3 checksum must reject 1-word corruption in 24-word phrase"
+    );
+
+    // 4. M-04: Replaying a validly signed SosBroadcast with a BRAND-NEW `packet_id` and fresh PoW is dropped!
+    let mut relay = node(131, REP);
+    relay.pow_difficulty_bits = 8;
+    let signed_checkin = TriageCheckIn::new_signed(
+        &kp,
+        TriageCode::NeedMedical,
+        45_512_000,
+        -122_650_000,
+        1_765_750_100,
+        61,
+        "Attic flooded",
+        TriageCheckIn::MAX_SIGNED_LORA_NOTE_BYTES,
+    );
+    let mut sos1 = WireFrame::new(
+        QoSClass::P0Sos,
+        FrameType::SosBroadcast,
+        4,
+        FrameFlags::NONE,
+        0,
+        DestinationId::BROADCAST,
+        kp.destination_id(),
+        10,
+        signed_checkin.encode(),
+    )
+    .unwrap();
+    sos1.attach_micro_pow(8).unwrap();
+    let r1 = relay.handle_incoming(InterfaceId(0), None, 6, sos1, Millis(1_765_750_105_000));
+    assert!(r1.iter().any(|a| matches!(a, RouterAction::DeliverLocal { .. })));
+
+    let mut sos_replayed_new_pid = WireFrame::new(
+        QoSClass::P0Sos,
+        FrameType::SosBroadcast,
+        4,
+        FrameFlags::NONE,
+        0,
+        DestinationId::BROADCAST,
+        kp.destination_id(),
+        999, // brand-new outer packet_id!
+        signed_checkin.encode(),
+    )
+    .unwrap();
+    sos_replayed_new_pid.attach_micro_pow(8).unwrap();
+    let r2 = relay.handle_incoming(
+        InterfaceId(0),
+        None,
+        6,
+        sos_replayed_new_pid,
+        Millis(1_765_750_120_000),
+    );
+    assert!(
+        r2.iter().any(|a| matches!(
+            a,
+            RouterAction::Dropped {
+                reason: DropReason::Duplicate,
+                ..
+            }
+        )),
+        "M-04: Replayed signed SosBroadcast with new packet_id was not blocked by seen_sos_digests!"
+    );
+
+    // 5. L-03: Unverified SubGhzNarrow CustodySync pull is capped at 2 responses (vs 4 when verified/high-BW).
+    let requester = IdentityKeypair::from_seed([0x77; 32]);
+    for idx in 0..4u32 {
+        let f = WireFrame::new(
+            QoSClass::P1Verified,
+            FrameType::UnicastData,
+            5,
+            FrameFlags::NONE,
+            0,
+            requester.destination_id(),
+            kp.destination_id(),
+            500 + idx,
+            b"stored".to_vec(),
+        )
+        .unwrap();
+        relay.dtn.store(f, 1_765_750_100, 3600);
+    }
+    let pull = CustodySyncRequest::sign_pull(&requester, 1_765_750_130, &[], 4);
+    let pull_frame = pull.to_wire_frame(2).unwrap();
+    relay.pow_difficulty_bits = 0;
+    let pull_out = relay.handle_incoming(
+        InterfaceId(0),
+        None,
+        6,
+        pull_frame,
+        Millis(1_765_750_130_000),
+    );
+    let tx_count = pull_out
+        .iter()
+        .filter(|a| matches!(a, RouterAction::Transmit { .. }))
+        .count();
+    assert_eq!(tx_count, 2, "L-03: unverified LoRa CustodySync must cap responses at 2");
+
+    // 6. L-04 & L-07: Replayed DeliveryAckReceipt with new outer packet_id is dropped as Duplicate,
+    // and future-dated DeliveryAckReceipt (`now + 3600s`) is rejected!
+    let mut sender_node = node(141, 0);
+    let mut relay_node = node(142, REP);
+    let mut dest_node = node(143, 0);
+    let d_ann = first_tx(dest_node.originate_announce(1_765_750_200));
+    let d_reb = first_tx(deliver_1hop_announce(
+        &mut dest_node,
+        &mut relay_node,
+        8,
+        d_ann,
+        1_765_750_200_000,
+    ));
+    sender_node.handle_incoming(InterfaceId(0), None, 8, d_reb, Millis(1_765_750_200_200));
+    let s_ann = first_tx(sender_node.originate_announce(1_765_750_201));
+    deliver_1hop_announce(&mut sender_node, &mut relay_node, 8, s_ann, 1_765_750_201_000);
+
+    let req_msg = first_tx(
+        sender_node
+            .originate_frame(
+                QoSClass::P1Verified,
+                FrameType::UnicastData,
+                FrameFlags(FrameFlags::REQ_ACK),
+                dest_node.local_id(),
+                b"need ack".to_vec(),
+                1_765_750_205,
+            )
+            .unwrap(),
+    );
+    let fwd_msg = first_tx(relay_node.handle_incoming(
+        InterfaceId(0),
+        None,
+        8,
+        req_msg.clone(),
+        Millis(1_765_750_205_000),
+    ));
+
+    // L-07: Future-dated receipt (`+3600s`) rejected!
+    let future_rec =
+        DeliveryAckReceipt::sign_for_frame_at(dest_node.identity(), &fwd_msg, 1_765_753_900);
+    let future_ack = WireFrame::new(
+        QoSClass::P1Verified,
+        FrameType::DeliveryAck,
+        5,
+        FrameFlags::NONE,
+        relay_node.local_id().next_hop_hint(),
+        sender_node.local_id(),
+        dest_node.local_id(),
+        801,
+        future_rec.encode(),
+    )
+    .unwrap();
+    let fut_res = relay_node.handle_incoming(
+        InterfaceId(0),
+        None,
+        8,
+        future_ack,
+        Millis(1_765_750_206_000),
+    );
+    assert!(fut_res.iter().any(|a| matches!(
+        a,
+        RouterAction::Dropped {
+            reason: DropReason::UnauthenticatedControlFrame,
+            ..
+        }
+    )));
+
+    // Valid receipt accepted once, then replayed with new outer `packet_id` -> dropped by `seen_delivery_acks` (`L-04`)!
+    let valid_rec =
+        DeliveryAckReceipt::sign_for_frame_at(dest_node.identity(), &fwd_msg, 1_765_750_206);
+    let ack1 = WireFrame::new(
+        QoSClass::P1Verified,
+        FrameType::DeliveryAck,
+        5,
+        FrameFlags::NONE,
+        relay_node.local_id().next_hop_hint(),
+        sender_node.local_id(),
+        dest_node.local_id(),
+        802,
+        valid_rec.encode(),
+    )
+    .unwrap();
+    let ack1_out = relay_node.handle_incoming(
+        InterfaceId(0),
+        None,
+        8,
+        ack1,
+        Millis(1_765_750_206_500),
+    );
+    assert!(ack1_out.iter().any(|a| matches!(a, RouterAction::Transmit { .. })));
+
+    let ack_replayed_new_pid = WireFrame::new(
+        QoSClass::P1Verified,
+        FrameType::DeliveryAck,
+        5,
+        FrameFlags::NONE,
+        relay_node.local_id().next_hop_hint(),
+        sender_node.local_id(),
+        dest_node.local_id(),
+        899, // new outer packet_id!
+        valid_rec.encode(),
+    )
+    .unwrap();
+    let ack2_out = relay_node.handle_incoming(
+        InterfaceId(0),
+        None,
+        8,
+        ack_replayed_new_pid,
+        Millis(1_765_750_207_000),
+    );
+    assert!(
+        ack2_out.iter().any(|a| matches!(
+            a,
+            RouterAction::Dropped {
+                reason: DropReason::Duplicate,
+                ..
+            }
+        )),
+        "L-04: Replayed DeliveryAckReceipt with new packet_id was not blocked by seen_delivery_acks!"
+    );
+}
+
+/// Multi-hop audible-skip regression: when a 2-hop downstream repeater (`r2`) weakly overhears an upstream
+/// transmission (`sender -> r1`) not designated for `r2`, `r2` must NOT poison its `seen_priority_packets`,
+/// `seen_delivery_acks`, or `forwarded_req_acks` state before `r1 -> r2` (or return `DeliveryAck` `dest -> r2 -> r1`) arrives.
+#[test]
+fn redteam_pass3_bystander_overhear_never_poisons_downstream_unicast_or_delivery_ack() {
+    let mut sender = node(61, 0);
+    let mut r1 = node(62, REP);
+    let mut r2 = node(63, REP);
+    let mut dest = node(64, 0);
+
+    // Establish 3-hop chain `sender <-> r1 <-> r2 <-> dest` via verified 1-hop C-1 handshakes
+    // spaced across 65s rolling airtime windows so `r2` stays within the 2.0% LoRa Announce cap.
+    let d_ann = first_tx(dest.originate_announce(1_765_750_300));
+    let r2_reb = first_tx(deliver_1hop_announce(
+        &mut dest,
+        &mut r2,
+        10,
+        d_ann,
+        1_765_750_300_000,
+    ));
+    let r2_own_ann = first_tx(r2.originate_announce(1_765_750_365));
+    let _ = deliver_1hop_announce(&mut r2, &mut r1, 10, r2_own_ann, 1_765_750_365_000);
+    let r1_reb = first_tx(r1.handle_incoming(
+        InterfaceId(0),
+        None,
+        10,
+        r2_reb,
+        Millis(1_765_750_365_500),
+    ));
+    let r1_own_ann = first_tx(r1.originate_announce(1_765_750_430));
+    let _ = deliver_1hop_announce(&mut r1, &mut sender, 10, r1_own_ann, 1_765_750_430_000);
+    sender.handle_incoming(InterfaceId(0), None, 10, r1_reb, Millis(1_765_750_430_500));
+
+    // Reverse path `sender -> r1 -> r2 -> dest` for DeliveryAck return routing:
+    let s_ann = first_tx(sender.originate_announce(1_765_750_500));
+    let s_r1_reb = first_tx(deliver_1hop_announce(
+        &mut sender,
+        &mut r1,
+        10,
+        s_ann,
+        1_765_750_500_000,
+    ));
+    let s_r2_reb = first_tx(r2.handle_incoming(
+        InterfaceId(0),
+        None,
+        10,
+        s_r1_reb,
+        Millis(1_765_750_500_500),
+    ));
+    let r2_own_ann2 = first_tx(r2.originate_announce(1_765_750_565));
+    let _ = deliver_1hop_announce(&mut r2, &mut dest, 10, r2_own_ann2, 1_765_750_565_000);
+    dest.handle_incoming(
+        InterfaceId(0),
+        None,
+        10,
+        s_r2_reb,
+        Millis(1_765_750_565_500),
+    );
+
+    // 1. `sender` transmits a `REQ_ACK` P1Verified unicast designated for `r1`.
+    let hop0 = first_tx(
+        sender
+            .originate_frame(
+                QoSClass::P1Verified,
+                FrameType::UnicastData,
+                FrameFlags(FrameFlags::REQ_ACK),
+                dest.local_id(),
+                b"two-hop audible skip".to_vec(),
+                1_765_750_600,
+            )
+            .unwrap(),
+    );
+    assert_eq!(hop0.header.next_hop_hint, r1.local_id().next_hop_hint());
+
+    // `r2` (2 hops downstream) weakly overhears `sender -> r1` BEFORE `r1` forwards!
+    let r2_overhear = r2.handle_incoming(
+        InterfaceId(0),
+        None,
+        -2,
+        hop0.clone(),
+        Millis(1_765_750_600_050),
+    );
+    assert!(
+        !r2_overhear
+            .iter()
+            .any(|a| matches!(a, RouterAction::Transmit { .. })),
+        "non-designated downstream repeater must not transmit immediately"
+    );
+
+    // `r1` forwards designated for `r2`; `r2` MUST forward immediately (NOT drop as Duplicate!).
+    let hop1 = first_tx(r1.handle_incoming(
+        InterfaceId(0),
+        None,
+        10,
+        hop0,
+        Millis(1_765_750_600_100),
+    ));
+    assert_eq!(hop1.header.next_hop_hint, r2.local_id().next_hop_hint());
+    let hop2 = first_tx(r2.handle_incoming(
+        InterfaceId(0),
+        None,
+        10,
+        hop1,
+        Millis(1_765_750_600_250),
+    ));
+
+    // `dest` delivers payload and emits signed `152 B` `DeliveryAck` designated for `r2`.
+    let dest_acts = dest.handle_incoming(
+        InterfaceId(0),
+        None,
+        10,
+        hop2,
+        Millis(1_765_750_600_400),
+    );
+    assert!(dest_acts
+        .iter()
+        .any(|a| matches!(a, RouterAction::DeliverLocal { .. })));
+    let ack0 = dest_acts
+        .into_iter()
+        .find_map(|a| match a {
+            RouterAction::Transmit { frame, .. }
+                if frame.header.frame_type == FrameType::DeliveryAck =>
+            {
+                Some(frame)
+            }
+            _ => None,
+        })
+        .expect("dest emits DeliveryAck");
+    assert_eq!(ack0.header.next_hop_hint, r2.local_id().next_hop_hint());
+
+    // `r1` (2 hops upstream) weakly overhears `dest -> r2`'s `DeliveryAck` BEFORE `r2` relays it!
+    let _ = r1.handle_incoming(
+        InterfaceId(0),
+        None,
+        -2,
+        ack0.clone(),
+        Millis(1_765_750_600_450),
+    );
+
+    // `r2` relays `DeliveryAck` designated for `r1`; `r1` MUST still relay it back to `sender`!
+    let ack1 = first_tx(r2.handle_incoming(
+        InterfaceId(0),
+        None,
+        10,
+        ack0,
+        Millis(1_765_750_600_500),
+    ));
+    let ack2 = first_tx(r1.handle_incoming(
+        InterfaceId(0),
+        None,
+        10,
+        ack1,
+        Millis(1_765_750_600_650),
+    ));
+    let sender_ack = sender.handle_incoming(
+        InterfaceId(0),
+        None,
+        10,
+        ack2,
+        Millis(1_765_750_600_800),
+    );
+    assert!(
+        sender_ack
+            .iter()
+            .any(|a| matches!(a, RouterAction::DeliverLocal { frame_type: FrameType::DeliveryAck, .. })),
+        "originating sender must receive end-to-end DeliveryAck even after 2-hop bystander overhearing"
+    );
+    assert_eq!(sender.dtn.len(), 0, "verified DeliveryAck must release sender DTN custody");
+}
+

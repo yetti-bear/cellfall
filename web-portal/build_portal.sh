@@ -13,7 +13,8 @@ cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" \
   --target wasm32-unknown-unknown \
   --profile wasm-release
 
-cp "${ROOT_DIR}/target/wasm32-unknown-unknown/wasm-release/mesh_wasm.wasm" "${DIST_DIR}/mesh_wasm.wasm"
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
+cp "${TARGET_DIR}/wasm32-unknown-unknown/wasm-release/mesh_wasm.wasm" "${DIST_DIR}/mesh_wasm.wasm"
 cp "${ROOT_DIR}/web-portal/index.html" "${DIST_DIR}/index.html"
 cp "${ROOT_DIR}/web-portal/styles.css" "${DIST_DIR}/styles.css"
 cp "${ROOT_DIR}/web-portal/app.js" "${DIST_DIR}/app.js"

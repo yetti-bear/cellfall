@@ -88,6 +88,24 @@ typedef _InspectFrameNative = ffi.Pointer<Utf8> Function(
   ffi.Pointer<Utf8>,
 );
 
+typedef _InspectSignedFrameNative = ffi.Pointer<Utf8> Function(
+  ffi.Pointer<ffi.Void>,
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+);
+
+typedef _VerifyPeerBindingNative = ffi.Int32 Function(
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+);
+typedef _VerifyPeerBindingDart = int Function(
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+);
+
 typedef _SignSmsRelayNative = ffi.Pointer<Utf8> Function(
   ffi.Pointer<ffi.Void>,
   ffi.Pointer<Utf8>,
@@ -112,6 +130,8 @@ const String kDefaultBleWriteCharUuid = 'cf110002-9150-4e58-8e2e-ce11fa110001';
 const String kDefaultBleNotifyCharUuid = 'cf110003-9150-4e58-8e2e-ce11fa110001';
 const int kDefaultWifiP2pPort = 19150;
 const String kDefaultRelayHost = '192.168.4.1';
+/// Maximum UTF-8 plaintext bytes per KCI-signed single LoRa frame (`48B hdr + 116B signed AEAD + 4B PoW + 52B = 220B`).
+const int kMaxSignedLoraPlaintextBytes = 52;
 
 class NodeIdentityInfo {
   final String brandName;
@@ -165,6 +185,8 @@ class CellFallMeshBridge {
   _BuildSosDart? _buildSos;
   _BuildCustodySyncNative? _buildCustodySync;
   _InspectFrameNative? _inspectFrame;
+  _InspectSignedFrameNative? _inspectSignedFrame;
+  _VerifyPeerBindingDart? _verifyPeerBinding;
   _SignSmsRelayNative? _signSmsRelay;
   _VerifyBulletinNative? _verifyBulletin;
   _VerifyDeliveryAckNative? _verifyDeliveryAck;
@@ -238,6 +260,10 @@ class CellFallMeshBridge {
         _BuildCustodySyncNative>('cellfall_build_custody_sync_hex');
     _inspectFrame = _lib!.lookupFunction<_InspectFrameNative, _InspectFrameNative>(
         'cellfall_inspect_frame_json');
+    _inspectSignedFrame = _lib!.lookupFunction<_InspectSignedFrameNative,
+        _InspectSignedFrameNative>('cellfall_inspect_signed_frame_json');
+    _verifyPeerBinding = _lib!.lookupFunction<_VerifyPeerBindingNative,
+        _VerifyPeerBindingDart>('cellfall_verify_peer_binding');
     _signSmsRelay = _lib!.lookupFunction<_SignSmsRelayNative, _SignSmsRelayNative>(
         'cellfall_sign_sms_relay_json');
     _verifyBulletin = _lib!.lookupFunction<_VerifyBulletinNative,
@@ -252,7 +278,9 @@ class CellFallMeshBridge {
       final restored = nodeFromPhrase(pPtr);
       calloc.free(pPtr);
       if (restored.address == 0) {
-        throw ArgumentError('Invalid 12-word transfer phrase passed to CellFallMeshBridge');
+        throw ArgumentError(
+          'Invalid 24-word recovery phrase or 12-word transfer phrase passed to CellFallMeshBridge',
+        );
       }
       _handle = restored;
     } else if (seedHex != null && seedHex.trim().isNotEmpty) {
@@ -296,8 +324,9 @@ class CellFallMeshBridge {
       ed25519PubHex: map['ed25519PubHex'] as String,
       x25519PubHex: map['x25519PubHex'] as String,
       seedHex: map['seedHex'] as String,
-      transferPhrase:
-          (map['transferPhrase'] as String?) ?? (map['quickPhrase'] as String? ?? ''),
+      transferPhrase: (map['transferPhrase'] as String?) ??
+          (map['recoveryPhrase24'] as String?) ??
+          (map['quickPhrase'] as String? ?? ''),
       announceSeq: (map['announceSeq'] as num?)?.toInt() ?? 1,
       bleServiceUuid:
           (map['bleServiceUuid'] as String?) ?? kDefaultBleServiceUuid,
@@ -335,6 +364,51 @@ class CellFallMeshBridge {
     final b3 = int.tryParse(wireHex.substring(14, 16), radix: 16);
     if (b0 == null || b1 == null || b2 == null || b3 == null) return null;
     return (((b0 << 24) | (b1 << 16) | (b2 << 8) | b3).toUnsigned(32));
+  }
+
+  /// Splits UTF-8 text cleanly on codepoint boundaries so every KCI-signed DM frame stays `<= 220 B` (`H-10`, `H-1`).
+  static List<String> splitUtf8ByByteCap(
+    String text, {
+    int maxBytes = kMaxSignedLoraPlaintextBytes,
+  }) {
+    if (utf8.encode(text).length <= maxBytes) {
+      return <String>[text];
+    }
+    final chunks = <String>[];
+    final current = StringBuffer();
+    int currentBytes = 0;
+    for (final rune in text.runes) {
+      final ch = String.fromCharCode(rune);
+      final chLen = utf8.encode(ch).length;
+      if (currentBytes + chLen > maxBytes && currentBytes > 0) {
+        chunks.add(current.toString());
+        current.clear();
+        currentBytes = 0;
+      }
+      current.write(ch);
+      currentBytes += chLen;
+    }
+    if (currentBytes > 0) {
+      chunks.add(current.toString());
+    }
+    return chunks;
+  }
+
+  /// Verifies `Truncated128(BLAKE3("cellfall.dest.v1" || ed25519 || x25519)) == destHex` (`C-4`, `P2-10`, `P2-28`).
+  bool verifyPeerBinding({
+    required String destHex,
+    required String ed25519Hex,
+    required String x25519Hex,
+  }) {
+    _ensureActive();
+    final dstPtr = destHex.trim().toNativeUtf8();
+    final edPtr = ed25519Hex.trim().toNativeUtf8();
+    final xPtr = x25519Hex.trim().toNativeUtf8();
+    final ok = _verifyPeerBinding!(dstPtr, edPtr, xPtr);
+    calloc.free(dstPtr);
+    calloc.free(edPtr);
+    calloc.free(xPtr);
+    return ok == 1;
   }
 
   String sealDirectMessage({
@@ -381,34 +455,30 @@ class CellFallMeshBridge {
     return hex;
   }
 
+  /// Strictly opens and verifies a KCI-resistant inner-Ed25519-signed DM (`H-10`, `P2-42`).
+  /// Rejects unsigned or forged-sender frames.
   String openDirectMessage({
     required String senderX25519Hex,
-    String? senderEd25519Hex,
+    required String senderEd25519Hex,
     required String wireFrameHex,
   }) {
     _ensureActive();
-    if (senderEd25519Hex != null && senderEd25519Hex.isNotEmpty) {
-      final sedPtr = senderEd25519Hex.toNativeUtf8();
-      final sxPtr = senderX25519Hex.toNativeUtf8();
-      final wfPtr = wireFrameHex.toNativeUtf8();
-      final outPtr = _openSignedDm!(_handle!, sedPtr, sxPtr, wfPtr);
-      final pt = outPtr.toDartString();
-      _strFree!(outPtr);
-      calloc.free(sedPtr);
-      calloc.free(sxPtr);
-      calloc.free(wfPtr);
-      if (pt.isEmpty) {
-        throw StateError('KCI-signed AEAD verification or Ed25519 inner signature failed');
-      }
-      return pt;
+    if (senderEd25519Hex.trim().isEmpty) {
+      throw StateError('H-10: senderEd25519Hex is required for KCI-signed DM verification');
     }
+    final _ = _openDm;
+    final sedPtr = senderEd25519Hex.toNativeUtf8();
     final sxPtr = senderX25519Hex.toNativeUtf8();
     final wfPtr = wireFrameHex.toNativeUtf8();
-    final outPtr = _openDm!(_handle!, sxPtr, wfPtr);
+    final outPtr = _openSignedDm!(_handle!, sedPtr, sxPtr, wfPtr);
     final pt = outPtr.toDartString();
     _strFree!(outPtr);
+    calloc.free(sedPtr);
     calloc.free(sxPtr);
     calloc.free(wfPtr);
+    if (pt.isEmpty) {
+      throw StateError('KCI-signed AEAD verification, DestinationId binding, or Ed25519 inner signature failed');
+    }
     return pt;
   }
 
@@ -496,7 +566,7 @@ class CellFallMeshBridge {
     return null;
   }
 
-  /// Cryptographically verifies a 148-byte `DeliveryAckReceipt` against a stored outbound `WireFrame` (`P2-09`, `P2-12`).
+  /// Cryptographically verifies a 152-byte timestamped `DeliveryAckReceipt` (`L-07`) against a stored outbound `WireFrame`.
   int? verifyDeliveryAck({
     required String receiptHex,
     required String expectedRecipientDestHex,
@@ -519,11 +589,41 @@ class CellFallMeshBridge {
     return null;
   }
 
-  /// Decodes, verifies PoW/signature, deduplicates post-validation across split rings, and decrypts inbound `WireFrame`s.
-  Map<String, dynamic> inspectFrame({
+  /// KCI-hardened frame inspector enforcing cryptographic verification BEFORE dedup/self-echo (`H-7`)
+  /// and `DestinationId` binding + inner Ed25519 signature on inbound DMs (`C-4`, `H-10`, `P2-42`).
+  Map<String, dynamic> inspectSignedFrame({
     required String wireFrameHex,
+    String knownSenderEd25519Hex = '',
     String knownSenderX25519Hex = '',
   }) {
+    _ensureActive();
+    final wfPtr = wireFrameHex.toNativeUtf8();
+    final sedPtr = knownSenderEd25519Hex.toNativeUtf8();
+    final sxPtr = knownSenderX25519Hex.toNativeUtf8();
+    final outPtr = _inspectSignedFrame!(_handle!, wfPtr, sedPtr, sxPtr);
+    final rawJson = outPtr.toDartString();
+    _strFree!(outPtr);
+    calloc.free(wfPtr);
+    calloc.free(sedPtr);
+    calloc.free(sxPtr);
+    return jsonDecode(rawJson) as Map<String, dynamic>;
+  }
+
+  /// Decodes, verifies PoW/signature BEFORE dedup/self-echo (`H-7`), and decrypts inbound `WireFrame`s.
+  /// When `knownSenderEd25519Hex` is supplied (or `requireKciSigned` is true), enforces KCI-signed DMs (`H-10`).
+  Map<String, dynamic> inspectFrame({
+    required String wireFrameHex,
+    String knownSenderEd25519Hex = '',
+    String knownSenderX25519Hex = '',
+    bool requireKciSigned = false,
+  }) {
+    if (requireKciSigned || knownSenderEd25519Hex.isNotEmpty) {
+      return inspectSignedFrame(
+        wireFrameHex: wireFrameHex,
+        knownSenderEd25519Hex: knownSenderEd25519Hex,
+        knownSenderX25519Hex: knownSenderX25519Hex,
+      );
+    }
     _ensureActive();
     final wfPtr = wireFrameHex.toNativeUtf8();
     final sxPtr = knownSenderX25519Hex.toNativeUtf8();

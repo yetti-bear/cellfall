@@ -339,13 +339,50 @@ fn oracle_free_directed_routing_implicit_ack_signed_delivery_ack_and_dtn_mailbox
         r.add_interface(iface, TransportClass::SubGhzNarrow);
     }
 
-    // Bob announces -> every handle_incoming call passes `None` (zero oracle previous-hop knowledge, B-01!).
+    let deliver_1hop_announce = |origin: &mut MeshRouter,
+                                 neighbor: &mut MeshRouter,
+                                 snr_db: i8,
+                                 ann: WireFrame,
+                                 t_ms: u64|
+     -> Vec<RouterAction> {
+        let step1 = neighbor.handle_incoming(iface, None, snr_db, ann, Millis(t_ms));
+        let chal = step1
+            .into_iter()
+            .find_map(|a| match a {
+                RouterAction::Transmit { frame, .. }
+                    if frame.header.frame_type == FrameType::NeighborChallenge =>
+                {
+                    Some(frame)
+                }
+                _ => None,
+            })
+            .expect("1-hop neighbor must issue NeighborChallenge before trusting Announce (C-1)");
+        assert!(
+            neighbor.lookup_route(&origin.local_id(), t_ms / 1000).is_none(),
+            "C-1: 1-hop route must remain Tentative until signed NeighborResponse verifies"
+        );
+        let step2 = origin.handle_incoming(iface, None, snr_db, chal, Millis(t_ms + 20));
+        let resp = step2
+            .into_iter()
+            .find_map(|a| match a {
+                RouterAction::Transmit { frame, .. }
+                    if frame.header.frame_type == FrameType::NeighborResponse =>
+                {
+                    Some(frame)
+                }
+                _ => None,
+            })
+            .expect("origin must answer 1-hop NeighborChallenge with signed NeighborResponse");
+        neighbor.handle_incoming(iface, None, snr_db, resp, Millis(t_ms + 45))
+    };
+
+    // Bob announces -> every handle_incoming call passes `None` (zero oracle previous-hop knowledge, B-01 & C-1!).
     let bob_ann = match &bob.originate_announce(100)[0] {
         RouterAction::Transmit { frame, .. } => frame.clone(),
         _ => panic!("expected announce tx"),
     };
-    let rep1_reb = rep_primary.handle_incoming(iface, None, 8, bob_ann.clone(), Millis(100_000));
-    let rep2_reb = rep_backup.handle_incoming(iface, None, -5, bob_ann, Millis(100_000));
+    let rep1_reb = deliver_1hop_announce(&mut bob, &mut rep_primary, 8, bob_ann.clone(), 100_000);
+    let rep2_reb = deliver_1hop_announce(&mut bob, &mut rep_backup, -5, bob_ann, 100_010);
 
     let rep1_ann = rep1_reb
         .into_iter()
@@ -353,14 +390,14 @@ fn oracle_free_directed_routing_implicit_ack_signed_delivery_ack_and_dtn_mailbox
             RouterAction::Transmit { frame, .. } => Some(frame),
             _ => None,
         })
-        .expect("rep_primary rebroadcasts Bob announce");
+        .expect("rep_primary rebroadcasts Bob announce after C-1 verification");
     let rep2_ann = rep2_reb
         .into_iter()
         .find_map(|a| match a {
             RouterAction::Transmit { frame, .. } => Some(frame),
             _ => None,
         })
-        .expect("rep_backup rebroadcasts Bob announce");
+        .expect("rep_backup rebroadcasts Bob announce after C-1 verification");
 
     // Alice hears both repeaters with `prev_hop = None`; selects rep_primary via `prev_hop_hint`!
     alice.handle_incoming(iface, None, -4, rep2_ann, Millis(100_200));
@@ -370,7 +407,8 @@ fn oracle_free_directed_routing_implicit_ack_signed_delivery_ack_and_dtn_mailbox
         rep_primary.local_id().next_hop_hint()
     );
 
-    // Case 1: Primary repeater forwards -> Backup repeater overhears forward (Implicit ACK) and cancels fallback!
+    // Case 1: Primary repeater forwards -> Backup repeater overhears forward (C-2 single deferral)
+    // and then permanently cancels once Bob's signed DeliveryAckReceipt is heard!
     let tx_frame = match &alice
         .originate_frame(
             QoSClass::P2Public,
@@ -398,13 +436,13 @@ fn oracle_free_directed_routing_implicit_ack_signed_delivery_ack_and_dtn_mailbox
     };
 
     rep_backup.handle_incoming(iface, None, 5, forwarded.clone(), Millis(105_050));
-    // Poll well past the [106_432..108_300] ms fallback deadline so assertion is strictly non-vacuous (EV-9)!
+    // Poll past the initial [106_432..108_300] ms fallback deadline: single deferral holds backup quiet while awaiting ACK (C-2)!
     assert!(
         rep_backup.poll_timers(Millis(110_000)).is_empty(),
-        "implicit overhearing ACK matching expected_primary_prev_hint must cancel backup retransmission"
+        "implicit overhearing matching expected_primary_prev_hint defers backup once during ACK flight"
     );
 
-    // Bob receives message cleanly and emits a signed DeliveryAckReceipt!
+    // Bob receives message cleanly and emits a signed 152B DeliveryAckReceipt!
     let bob_acts = bob.handle_incoming(iface, None, 8, forwarded, Millis(105_100));
     assert!(bob_acts.iter().any(|a| matches!(
         a,
@@ -419,9 +457,14 @@ fn oracle_free_directed_routing_implicit_ack_signed_delivery_ack_and_dtn_mailbox
         .expect("Bob emits signed DeliveryAckReceipt");
     assert!(signed_ack.wire_len() <= LORA_MAX_FRAME_LEN);
 
-    // rep_primary verifies Bob's Ed25519 DeliveryAckReceipt and releases DTN custody!
-    rep_primary.handle_incoming(iface, None, 8, signed_ack, Millis(105_150));
+    // rep_primary and rep_backup verify Bob's Ed25519 DeliveryAckReceipt, releasing DTN custody and permanently cancelling backup!
+    rep_primary.handle_incoming(iface, None, 8, signed_ack.clone(), Millis(105_150));
+    rep_backup.handle_incoming(iface, None, 5, signed_ack, Millis(105_150));
     assert_eq!(rep_primary.dtn.len(), 0, "signed DeliveryAckReceipt released custody");
+    assert!(
+        rep_backup.poll_timers(Millis(120_000)).is_empty(),
+        "verified DeliveryAckReceipt permanently cancels deferred backup"
+    );
 
     // Case 2: Primary repeater loses power! Backup repeater steps in after fallback timeout!
     let tx2 = match &alice

@@ -20,8 +20,8 @@ pub const IFACE_BLE_NUS: InterfaceId = InterfaceId(1);
 
 /// Bounded in-SRAM DTN mailbox footprint (`16 KiB` << `232 KiB` nRF52840 app SRAM, `D-03`, `P2-17`).
 pub const NRF52_SRAM_DTN_BUDGET_BYTES: usize = 16 * 1024;
-/// Exact nRF52840 route-table capacity (`192` routes, matching `FIRMWARE_NRF52_MAX_ROUTES` in `mesh-sim`, `P2-03`, `EV-3`).
-pub const NRF52_MAX_ROUTES: usize = 192;
+/// Exact nRF52840 route-table capacity (`256` routes, matching `FIRMWARE_NRF52_MAX_ROUTES` in `mesh-sim`, `P2-03`, `EV-3`, `E6`).
+pub const NRF52_MAX_ROUTES: usize = 256;
 /// Maximum queued LoRa egress frames awaiting `delay_ms` contention timers or CAD backoff (`P2-21`).
 pub const MAX_SCHEDULED_LORA_TX: usize = 24;
 /// Periodic repeater route-announcement interval (`15 minutes`, well within 2.0% LoRa announce cap, `B-02`).
@@ -67,7 +67,10 @@ struct ScheduledLoRaTx {
     raw: Vec<u8>,
 }
 
-/// Hardware-independent async repeater & bounded `16 KiB` SRAM DTN mailbox task for `RAK4631 (nRF52840 + SX1262)`.
+/// Maximum consecutive SX1262 `DeviceFault` / SPI / PLL-lock errors before starving hardware WDT (`M-15`).
+pub const MAX_CONSECUTIVE_RADIO_FAULTS: u8 = 5;
+
+/// Hardware-independent async repeater & bounded `16 KiB` SRAM + `32 KiB` NOR-flash DTN mailbox task for `RAK4631 (nRF52840 + SX1262)`.
 pub struct SolarRepeaterDaemon<SPI, NRST, BUSY, DIO1, DELAY> {
     pub radio: Sx1262Radio<SPI, NRST, BUSY, DIO1, DELAY>,
     pub router: MeshRouter,
@@ -75,6 +78,8 @@ pub struct SolarRepeaterDaemon<SPI, NRST, BUSY, DIO1, DELAY> {
     tx_queue: Vec<ScheduledLoRaTx>,
     next_announce_due_ms: u64,
     prng_state: u64,
+    consecutive_radio_faults: u8,
+    persisted_dtn_keys: Vec<(mesh_core::wire::DestinationId, u32)>,
 }
 
 impl<SPI, NRST, BUSY, DIO1, DELAY, SpiE, PinE>
@@ -86,10 +91,10 @@ where
     DIO1: Wait<Error = PinE>,
     DELAY: DelayNs,
 {
-    /// Constructs a `16 KiB` SRAM DTN solar repeater synchronized on FCC Part 15.247 `500 kHz` DTS
+    /// Constructs a `16 KiB` SRAM + `QspiDtnRing`-capable DTN solar repeater synchronized on FCC Part 15.247 `500 kHz` DTS
     /// (`DTS_SF9_500K` on US915/AU915, `URBAN_SF9_250K` with `10%` ETSI `g3` duty cap on EU868).
     pub fn new_with_delay(
-        device_hw_seed: [u8; 32],
+        mut device_hw_seed: [u8; 32],
         alias: &str,
         spi: SPI,
         nrst: NRST,
@@ -98,7 +103,13 @@ where
         delay: DELAY,
         region: RfRegion,
     ) -> Self {
+        use zeroize::Zeroize;
+        // L-15 / L-09: Derive a domain-separated PRNG subkey instead of reusing raw identity seed bytes,
+        // and zeroize all stack copies of secret seed material after constructing `IdentityKeypair`!
+        let mut prng_key = blake3::derive_key("cellfall.nrf52840.prng.v2", &device_hw_seed);
         let id = IdentityKeypair::from_seed(device_hw_seed);
+        device_hw_seed.zeroize();
+
         let caps = AnnouncePayload::CAP_REPEATER | AnnouncePayload::CAP_DTN_MAILBOX;
         let mut router = MeshRouter::new(
             id,
@@ -118,15 +129,16 @@ where
         router.airtime.region = region.regulatory_region();
 
         let mut seed_u64 = u64::from_le_bytes([
-            device_hw_seed[0],
-            device_hw_seed[1],
-            device_hw_seed[2],
-            device_hw_seed[3],
-            device_hw_seed[4],
-            device_hw_seed[5],
-            device_hw_seed[6],
-            device_hw_seed[7],
-        ]) ^ 0x9E37_79B9_7F4A_7C15;
+            prng_key[0],
+            prng_key[1],
+            prng_key[2],
+            prng_key[3],
+            prng_key[4],
+            prng_key[5],
+            prng_key[6],
+            prng_key[7],
+        ]);
+        prng_key.zeroize();
         if seed_u64 == 0 {
             seed_u64 = 0xA5A5_5A5A_F00D_CAFE;
         }
@@ -141,11 +153,122 @@ where
             tx_queue: Vec::with_capacity(8),
             next_announce_due_ms: boot_jitter_ms,
             prng_state: seed_u64,
+            consecutive_radio_faults: 0,
+            persisted_dtn_keys: Vec::with_capacity(32),
         }
     }
 
     pub async fn boot(&mut self, default_channel_slot: u8) -> Result<(), RadioError<SpiE, PinE>> {
-        self.radio.init(default_channel_slot).await
+        match self.radio.init(default_channel_slot).await {
+            Ok(()) => {
+                self.consecutive_radio_faults = 0;
+                Ok(())
+            }
+            Err(e) => {
+                self.consecutive_radio_faults = MAX_CONSECUTIVE_RADIO_FAULTS;
+                Err(e)
+            }
+        }
+    }
+
+    /// Returns `true` while the SX1262 transceiver has fewer than `MAX_CONSECUTIVE_RADIO_FAULTS`
+    /// consecutive `OpError` / SPI / timeout lockups (`M-15`: `rak4631_solar` starves WDT when `false`!).
+    pub const fn radio_healthy(&self) -> bool {
+        self.consecutive_radio_faults < MAX_CONSECUTIVE_RADIO_FAULTS
+    }
+
+    pub const fn consecutive_radio_faults(&self) -> u8 {
+        self.consecutive_radio_faults
+    }
+
+    /// Polls SX1262 `GetDeviceErrors` (`0x17`) for fatal `XOSC_START_ERR` (`1<<5`), `PLL_LOCK_ERR` (`1<<6`),
+    /// or `PA_RAMP_ERR` (`1<<8`), recording a fault if any persists so WDT can reset a wedged transceiver (`M-15`).
+    pub async fn poll_radio_health(&mut self) -> bool {
+        const FATAL_ERR_MASK: u16 = (1 << 5) | (1 << 6) | (1 << 8);
+        match self.radio.get_device_errors().await {
+            Ok(flags) if (flags & FATAL_ERR_MASK) == 0 => {
+                self.consecutive_radio_faults = 0;
+                true
+            }
+            Ok(_bad_flags) => {
+                let _ = self.radio.clear_device_errors().await;
+                self.consecutive_radio_faults = self.consecutive_radio_faults.saturating_add(1);
+                self.radio_healthy()
+            }
+            Err(_) => {
+                self.consecutive_radio_faults = self.consecutive_radio_faults.saturating_add(1);
+                self.radio_healthy()
+            }
+        }
+    }
+
+    /// Restores `CRC-32C`-verified DTN custody frames from non-volatile NOR flash (`QspiDtnRing`) into
+    /// `self.router.dtn` in ascending `generation` order after a watchdog reset or brownout (`M-16`, `P2-31`).
+    pub fn recover_dtn_from_flash<B: board_rak4631::NorFlashBackend>(
+        &mut self,
+        ring: &board_rak4631::QspiDtnRing<B>,
+        now_s: u64,
+    ) -> usize {
+        let mut restored = 0usize;
+        for (_gen, _qos, raw) in ring.recover_valid_frames(now_s as u32) {
+            if let Ok(frame) = WireFrame::decode(&raw) {
+                let key = (frame.header.source, frame.header.packet_id);
+                if self
+                    .router
+                    .dtn
+                    .store(frame, now_s, mesh_core::dtn::DEFAULT_TTL_SECONDS)
+                {
+                    if !self.persisted_dtn_keys.contains(&key) && self.persisted_dtn_keys.len() < 128
+                    {
+                        self.persisted_dtn_keys.push(key);
+                    }
+                    restored += 1;
+                }
+            }
+        }
+        restored
+    }
+
+    /// Flushes `qspi_spill_queue` evictions AND newly stored `P0Sos`/`P1Verified` custody frames
+    /// into non-volatile `QspiDtnRing` flash so life-safety packets survive resets/brownouts (`M-16`, `P2-31`).
+    pub fn sync_dtn_to_flash<B: board_rak4631::NorFlashBackend>(
+        &mut self,
+        ring: &mut board_rak4631::QspiDtnRing<B>,
+        now_s: u64,
+    ) -> usize {
+        let mut written = 0usize;
+        let expires_s = (now_s.saturating_add(mesh_core::dtn::DEFAULT_TTL_SECONDS))
+            .min(u32::MAX as u64) as u32;
+
+        while let Some(spilled) = self.router.qspi_spill_queue.pop_front() {
+            self.spilled_dtn_evictions = self.spilled_dtn_evictions.saturating_add(1);
+            if let Ok(raw) = spilled.encode() {
+                if ring.append_frame(spilled.header.qos as u8, expires_s, &raw) {
+                    written += 1;
+                }
+            }
+        }
+
+        let pull_all = mesh_core::dtn::CustodySyncRequest::local_for_destination(
+            mesh_core::wire::DestinationId::BROADCAST,
+        );
+        let _ = pull_all;
+        for entry_frame in self.router.dtn.snapshot_priority_frames(32) {
+            let key = (entry_frame.header.source, entry_frame.header.packet_id);
+            if self.persisted_dtn_keys.contains(&key) {
+                continue;
+            }
+            if let Ok(raw) = entry_frame.encode() {
+                if ring.append_frame(entry_frame.header.qos as u8, expires_s, &raw) {
+                    if self.persisted_dtn_keys.len() >= 128 {
+                        self.persisted_dtn_keys.remove(0);
+                    }
+                    self.persisted_dtn_keys.push(key);
+                    written += 1;
+                }
+            }
+        }
+        written
     }
 
     pub fn pending_lora_tx_count(&self) -> usize {
@@ -163,12 +286,6 @@ where
             }
         }
         earliest.min(LORA_RX_SLICE_TIMEOUT_MS as u64) as u32
-    }
-
-    fn drain_eviction_telemetry(&mut self) {
-        while self.router.qspi_spill_queue.pop_front().is_some() {
-            self.spilled_dtn_evictions = self.spilled_dtn_evictions.saturating_add(1);
-        }
     }
 
     fn enqueue_lora_tx(&mut self, due_ms: u64, qos: QoSClass, raw: Vec<u8>) {
@@ -213,6 +330,7 @@ where
             }
             match self.radio.transmit_frame(&item.raw).await {
                 Ok(()) => {
+                    self.consecutive_radio_faults = 0;
                     sent += 1;
                 }
                 Err(RadioError::ChannelBusyCadDetected) => {
@@ -224,8 +342,12 @@ where
                         remaining.push(item);
                     }
                 }
-                Err(RadioError::Timeout) | Err(RadioError::FrameTooLarge) | Err(RadioError::CrcError) => {}
+                Err(RadioError::FrameTooLarge) | Err(RadioError::CrcError) => {}
+                Err(RadioError::Timeout) => {
+                    self.consecutive_radio_faults = self.consecutive_radio_faults.saturating_add(1);
+                }
                 Err(e) => {
+                    self.consecutive_radio_faults = self.consecutive_radio_faults.saturating_add(1);
                     self.tx_queue = remaining;
                     return Err(e);
                 }
@@ -256,7 +378,6 @@ where
             self.stage_actions(now_ms, ann_actions, ble_egress);
         }
 
-        self.drain_eviction_telemetry();
         let _ = self.flush_due_lora_tx(now_ms).await?;
         Ok(())
     }
@@ -286,7 +407,7 @@ where
         }
     }
 
-    /// Processes one low-power LoRa receive + timer/announce tick (`B-02`, `D-08`, `P2-21`, `P2-41`):
+    /// Processes one low-power LoRa receive + timer/announce tick (`B-02`, `D-08`, `P2-21`, `P2-41`, `M-15`):
     /// - Uses Semtech AN1200.36 `receive_duty_cycle` (`6 ms RX / 6 ms Sleep`) when no delayed TX is pending,
     ///   paired with `RTC0`/`DIO1`-woken MCU `WFE` sleep on `nRF52840`.
     /// - Uses `receive_bounded(next_rx_slice_ms)` when a contention-delayed TX or CAD retry is queued.
@@ -309,6 +430,7 @@ where
 
         match rx_res {
             Ok(meta) => {
+                self.consecutive_radio_faults = 0;
                 if let Ok(frame) = WireFrame::decode(&rx_buf[..meta.len]) {
                     if !(telemetry.critical_reserve_mode()
                         && frame.header.qos != QoSClass::P0Sos)
@@ -321,15 +443,33 @@ where
                             Millis::from_ms(now_ms),
                         );
                         self.stage_actions(now_ms, actions, &mut ble_egress);
-                        self.drain_eviction_telemetry();
                         let _ = self.flush_due_lora_tx(now_ms).await?;
                     }
                 }
                 Ok(ble_egress)
             }
-            Err(RadioError::Timeout) | Err(RadioError::CrcError) => Ok(ble_egress),
-            Err(e) => Err(e),
+            Err(RadioError::Timeout) | Err(RadioError::CrcError) => {
+                let _ = self.poll_radio_health().await;
+                Ok(ble_egress)
+            }
+            Err(e) => {
+                self.consecutive_radio_faults = self.consecutive_radio_faults.saturating_add(1);
+                Err(e)
+            }
         }
+    }
+
+    /// Runs `step_lora_cycle` and immediately journals any new `P0Sos`/`P1Verified` custody or
+    /// `qspi_spill_queue` evictions into non-volatile `QspiDtnRing` flash (`M-16`, `P2-31`).
+    pub async fn step_lora_cycle_with_flash<B: board_rak4631::NorFlashBackend>(
+        &mut self,
+        now_ms: u64,
+        telemetry: SolarTelemetry,
+        ring: &mut board_rak4631::QspiDtnRing<B>,
+    ) -> Result<Vec<WireFrame>, RadioError<SpiE, PinE>> {
+        let res = self.step_lora_cycle(now_ms, telemetry).await;
+        let _ = self.sync_dtn_to_flash(ring, now_ms / 1000);
+        res
     }
 }
 
@@ -352,6 +492,7 @@ mod tests {
     use core::convert::Infallible;
     use embedded_hal_async::spi::Operation;
     use hal_sx1262::{opcodes, IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_TX_DONE};
+    use mesh_core::wire::{FrameFlags, FrameType};
 
     #[derive(Default, Clone, Copy)]
     struct MockDelay;
@@ -398,6 +539,7 @@ mod tests {
         cad_busy_calls_remaining: usize,
         last_cmd: u8,
         tx_sent: usize,
+        device_errors: u16,
     }
     impl embedded_hal_async::spi::ErrorType for CadMockSpi {
         type Error = Infallible;
@@ -418,6 +560,13 @@ mod tests {
                         }
                     }
                     Operation::TransferInPlace(buf) => {
+                        if buf.first().copied() == Some(opcodes::GET_DEVICE_ERRORS)
+                            && buf.len() >= 4
+                        {
+                            let b = self.device_errors.to_be_bytes();
+                            buf[2] = b[0];
+                            buf[3] = b[1];
+                        }
                         if buf.first().copied() == Some(opcodes::GET_IRQ_STATUS) && buf.len() >= 4 {
                             let irq = if self.last_cmd == opcodes::SET_CAD {
                                 if self.cad_busy_calls_remaining > 0 {
@@ -443,14 +592,68 @@ mod tests {
         }
     }
 
+    struct MockNorFlash {
+        bytes: Vec<u8>,
+    }
+    impl MockNorFlash {
+        fn new(sectors: usize) -> Self {
+            Self {
+                bytes: alloc::vec![0xFFu8; sectors * QspiDtnSlot::SECTOR_BYTES],
+            }
+        }
+    }
+    impl NorFlashBackend for MockNorFlash {
+        fn sector_count(&self) -> usize {
+            self.bytes.len() / QspiDtnSlot::SECTOR_BYTES
+        }
+        fn read_slot(&self, slot_idx: usize, out: &mut [u8; QspiDtnSlot::SLOT_BYTES]) -> bool {
+            let off = slot_idx * QspiDtnSlot::SLOT_BYTES;
+            if off + QspiDtnSlot::SLOT_BYTES > self.bytes.len() {
+                return false;
+            }
+            out.copy_from_slice(&self.bytes[off..off + QspiDtnSlot::SLOT_BYTES]);
+            true
+        }
+        fn erase_sector(&mut self, sector_idx: usize) -> bool {
+            let off = sector_idx * QspiDtnSlot::SECTOR_BYTES;
+            if off + QspiDtnSlot::SECTOR_BYTES > self.bytes.len() {
+                return false;
+            }
+            self.bytes[off..off + QspiDtnSlot::SECTOR_BYTES].fill(0xFF);
+            true
+        }
+        fn program_slot(
+            &mut self,
+            slot_idx: usize,
+            data: &[u8; QspiDtnSlot::SLOT_BYTES],
+        ) -> bool {
+            let off = slot_idx * QspiDtnSlot::SLOT_BYTES;
+            if off + QspiDtnSlot::SLOT_BYTES > self.bytes.len() {
+                return false;
+            }
+            // Real NOR flash physics: programming can ONLY clear bits (`&= data[i]`)!
+            for i in 0..QspiDtnSlot::SLOT_BYTES {
+                self.bytes[off + i] &= data[i];
+            }
+            true
+        }
+    }
+
     #[test]
-    fn rak4631_fail_closed_jeita_charger_upper_45c_cutoff_and_uf2_work() {
+    fn rak4631_fail_closed_jeita_charger_upper_45c_cutoff_qspi_pins_and_uf2_work() {
+        // L-12: Verify WisCore_RAK4631_Board QSPI IO-slot pins match official schematic (`P0.03/26/30/29/28/02`),
+        // NOT Nordic nRF52840-DK pins (`P0.19/17/20..23`)!
+        assert_eq!(pins::QSPI_SCK, 3);
+        assert_eq!(pins::QSPI_CSN, 26);
+        assert_eq!(pins::QSPI_IO0, 30);
+        assert_eq!(pins::QSPI_IO1, 29);
+        assert_eq!(pins::QSPI_IO2, 28);
+        assert_eq!(pins::QSPI_IO3, 2);
+
         let mut rails = Rak4631PowerRails::new(MockPin::default(), MockPin::default());
         rails.enable_rf_switch().unwrap();
         assert!(rails.ant_sw_pwr.high);
 
-        // 0. P2-08: Missing/faulted SAADC (`lifepo4_mv: None`) MUST fail closed (inhibit charging),
-        // without falsely entering critical_reserve_mode on USB bench!
         let faulted = SolarTelemetry {
             lifepo4_mv: None,
             solar_input_mv: 5100,
@@ -461,7 +664,6 @@ mod tests {
         assert!(!rails.apply_solar_charge_policy(faulted).unwrap());
         assert!(!rails.charge_enable_gate.high);
 
-        // 1. Schmitt-trigger cold-charge hysteresis: +2C from cold start stays OFF until >= +3C!
         let chilly = SolarTelemetry {
             lifepo4_mv: Some(3300),
             solar_input_mv: 5100,
@@ -470,7 +672,6 @@ mod tests {
         assert!(!rails.apply_solar_charge_policy(chilly).unwrap());
         assert!(!rails.charge_enable_gate.high);
 
-        // 2. Upper thermal guard (`P2-08`): +42C from cold start refuses to start charging (> +40C)!
         let hot_start = SolarTelemetry {
             lifepo4_mv: Some(3300),
             solar_input_mv: 5100,
@@ -478,7 +679,6 @@ mod tests {
         };
         assert!(!rails.apply_solar_charge_policy(hot_start).unwrap());
 
-        // 3. >= +3C and <= +40C enables charging:
         let warm_enough = SolarTelemetry {
             lifepo4_mv: Some(3320),
             solar_input_mv: 5100,
@@ -487,7 +687,6 @@ mod tests {
         assert!(rails.apply_solar_charge_policy(warm_enough).unwrap());
         assert!(rails.charge_enable_gate.high);
 
-        // 4. Once charging is ON, +2C and +44C hold without chatter, while > +45C or < +1C or None cuts off!
         assert!(rails.apply_solar_charge_policy(chilly).unwrap());
         let warm_hold = SolarTelemetry {
             lifepo4_mv: Some(3350),
@@ -503,7 +702,6 @@ mod tests {
         assert!(!rails.apply_solar_charge_policy(overtemp).unwrap());
         assert!(!rails.charge_enable_gate.high);
 
-        // SAADC 12-bit voltage divider & NOR slot checksum
         let mv = saadc_12bit_to_lifepo4_mv(2635);
         assert!((3320..=3360).contains(&mv));
 
@@ -511,10 +709,10 @@ mod tests {
         assert!(QspiDtnSlot::encode_slot(0, 1_900_000_000, &[0x42; 72], &mut slot));
         let (qos, exp, body) = QspiDtnSlot::decode_slot(&slot).unwrap();
         assert_eq!((qos, exp, body.len()), (0, 1_900_000_000, 72));
-        slot[18] ^= 0xFF;
+        // Metadata tamper (`expires_epoch_s` byte 9) MUST also fail CRC-32C (`M-16`, `P2-31`)!
+        slot[9] ^= 0x01;
         assert!(QspiDtnSlot::decode_slot(&slot).is_none());
 
-        // UF2 block framing
         let mut uf2_blk = [0u8; 512];
         uf2::encode_uf2_block(uf2::RAK4631_APP_FLASH_BASE, 0, 1, b"CELLFALL", &mut uf2_blk);
         assert_eq!(&uf2_blk[0..4], &0x0A32_4655u32.to_le_bytes());
@@ -523,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_tx_queue_respects_delay_ms_and_retries_cad_busy_with_backoff() {
+    fn scheduled_tx_queue_non_vacuous_counter_radio_wdt_health_and_qspi_dtn_brownout_recovery() {
         fn block_on_sync<F: core::future::Future>(fut: F) -> F::Output {
             let waker = core::task::Waker::noop();
             let mut ctx = core::task::Context::from_waker(waker);
@@ -538,6 +736,7 @@ mod tests {
             cad_busy_calls_remaining: 2,
             last_cmd: 0,
             tx_sent: 0,
+            device_errors: 0,
         };
         let mut daemon = SolarRepeaterDaemon::new_with_delay(
             [0x33; 32],
@@ -549,35 +748,102 @@ mod tests {
             MockDelay,
             RfRegion::Eu868,
         );
+        // Verify non-vacuous `radio_tx_count_for_test` starts at 0 even when `tx_queue` IS empty!
+        assert_eq!(daemon.radio_tx_count_for_test(), 0);
         assert_eq!(
             daemon.router.airtime.region,
             mesh_core::airtime::RegulatoryRegion::Eu868EtsiG3
         );
         assert!((500..=8_500).contains(&daemon.next_announce_due_ms));
 
-        // Enqueue a contention-delayed P0 frame due at t = 180 ms (`P2-21`).
         daemon.enqueue_lora_tx(180, QoSClass::P0Sos, alloc::vec![0xAA; 64]);
         assert_eq!(block_on_sync(daemon.flush_due_lora_tx(100)).unwrap(), 0);
         assert_eq!(daemon.radio_tx_count_for_test(), 0);
 
-        // At t = 180 ms, first CAD attempt sees BUSY -> backs off 50..=400 ms instead of dropping!
         assert_eq!(block_on_sync(daemon.flush_due_lora_tx(180)).unwrap(), 0);
         assert_eq!(daemon.pending_lora_tx_count(), 1);
+        assert_eq!(daemon.radio_tx_count_for_test(), 0);
 
-        // Second CAD attempt at t = 650 ms also sees BUSY -> backs off again!
         assert_eq!(block_on_sync(daemon.flush_due_lora_tx(650)).unwrap(), 0);
         assert_eq!(daemon.pending_lora_tx_count(), 1);
 
-        // Third CAD attempt at t = 1,200 ms sees clear channel and transmits!
         assert_eq!(block_on_sync(daemon.flush_due_lora_tx(1_200)).unwrap(), 1);
         assert_eq!(daemon.pending_lora_tx_count(), 0);
         assert_eq!(daemon.radio_tx_count_for_test(), 1);
+
+        // M-15: Simulate wedged SX1262 PLL (`PLL_LOCK_ERR = 1 << 6`) -> after 5 polls, `radio_healthy()` turns FALSE so WDT resets!
+        assert!(daemon.radio_healthy());
+        let mut wedged_daemon = SolarRepeaterDaemon::new_with_delay(
+            [0x44; 32],
+            "WEDGED-TEST",
+            CadMockSpi {
+                cad_busy_calls_remaining: 0,
+                last_cmd: 0,
+                tx_sent: 0,
+                device_errors: 1 << 6, // Persistent PLL_LOCK_ERR
+            },
+            MockPin::default(),
+            MockPin::default(),
+            MockPin::default(),
+            MockDelay,
+            RfRegion::Us915,
+        );
+        for step in 0..MAX_CONSECUTIVE_RADIO_FAULTS {
+            let healthy = block_on_sync(wedged_daemon.poll_radio_health());
+            if step + 1 < MAX_CONSECUTIVE_RADIO_FAULTS {
+                assert!(healthy);
+            } else {
+                assert!(!healthy, "M-15: 5th consecutive SX1262 DeviceFault must mark radio unhealthy to starve WDT");
+            }
+        }
+        assert!(!wedged_daemon.radio_healthy());
+
+        // M-16 / P2-31: Store P0Sos custody frame, journal to QspiDtnRing NOR flash, simulate torn power-loss write
+        // in the next slot, reboot a fresh SolarRepeaterDaemon from empty SRAM, and prove P0Sos is recovered intact!
+        let mut ring = QspiDtnRing::mount(MockNorFlash::new(2)); // 2 x 4KiB sectors = 32 slots
+        let dst = IdentityKeypair::from_seed([0x77; 32]).destination_id();
+        let _ = daemon.router.originate_frame(
+            QoSClass::P0Sos,
+            FrameType::UnicastData,
+            FrameFlags(FrameFlags::REQ_ACK),
+            dst,
+            b"BROWNOUT SURVIVING P0 SOS".to_vec(),
+            1_800_000_000,
+        );
+        assert_eq!(daemon.sync_dtn_to_flash(&mut ring, 1_800_000_000), 1);
+
+        // Simulate brownout mid-write on slot 1 (corrupted partial bytes)
+        let mut torn = [0xFFu8; QspiDtnSlot::SLOT_BYTES];
+        torn[0..6].copy_from_slice(&[0xCF, 0xD8, 40, 0, 0, 0]);
+        assert!(ring.backend.program_slot(1, &torn));
+
+        // Simulate MCU reset: remount flash ring & boot brand-new repeater with empty SRAM DTN mailbox!
+        let remounted_ring = QspiDtnRing::mount(ring.backend);
+        assert_eq!(remounted_ring.next_generation(), 2);
+        let mut rebooted = SolarRepeaterDaemon::new_with_delay(
+            [0x33; 32],
+            "SOLAR-TEST",
+            CadMockSpi {
+                cad_busy_calls_remaining: 0,
+                last_cmd: 0,
+                tx_sent: 0,
+                device_errors: 0,
+            },
+            MockPin::default(),
+            MockPin::default(),
+            MockPin::default(),
+            MockDelay,
+            RfRegion::Us915,
+        );
+        assert_eq!(rebooted.router.dtn.len(), 0);
+        let restored = rebooted.recover_dtn_from_flash(&remounted_ring, 1_800_000_120);
+        assert_eq!(restored, 1, "M-16: P0Sos custody must survive MCU brownout/reset via QspiDtnRing");
+        assert_eq!(rebooted.router.dtn.len(), 1);
     }
 
-    impl<DELAY> SolarRepeaterDaemon<CadMockSpi, MockPin, MockPin, MockPin, DELAY> {
+    impl<DELAY: DelayNs> SolarRepeaterDaemon<CadMockSpi, MockPin, MockPin, MockPin, DELAY> {
         fn radio_tx_count_for_test(&self) -> usize {
-            // Inspect via pending queue test helper; `tx_sent` verified through flush return count
-            if self.tx_queue.is_empty() { 1 } else { 0 }
+            self.radio.spi().tx_sent
         }
     }
 }

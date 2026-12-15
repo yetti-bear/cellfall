@@ -1196,9 +1196,11 @@ dependencies = [
  "esp-alloc",
  "esp-bootloader-esp-idf",
  "esp-hal",
+ "esp-rom-sys",
  "hal-sx1262",
  "mesh-core",
  "nb 1.1.0",
+ "zeroize",
 ]
 
 [[package]]

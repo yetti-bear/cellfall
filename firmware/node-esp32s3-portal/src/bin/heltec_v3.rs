@@ -38,6 +38,7 @@ use esp_hal::{
     gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
     i2c::master::{Config as I2cConfig, I2c},
     main,
+    rng::{Rng, TrngSource},
     spi::{
         master::{Config as SpiConfig, Spi},
         Mode as SpiMode,
@@ -47,9 +48,16 @@ use esp_hal::{
     uart::{Config as UartConfig, Uart},
     usb::usb_serial_jtag::{Config as UsbSerialConfig, UsbSerialJtag},
 };
+use esp_rom_sys::rom::spiflash::{
+    esp_rom_spiflash_erase_sector, esp_rom_spiflash_read, esp_rom_spiflash_unlock,
+    esp_rom_spiflash_write, ESP_ROM_SPIFLASH_RESULT_OK,
+};
 use hal_sx1262::RfRegion;
-use node_esp32s3_portal::board_heltec_v3::HeltecV3BoardNode;
+use mesh_core::crypto::IdentityKeypair;
+use node_esp32s3_portal::board_heltec_v3::{crc32c, select_heltec_vbat_adc_mv, HeltecV3BoardNode};
 use node_esp32s3_portal::slip::{self, SlipDecoder};
+use node_esp32s3_portal::UNKNOWN_COORD_E6;
+use zeroize::Zeroize;
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
@@ -120,7 +128,6 @@ fn block_on<F: Future>(mut fut: F) -> F::Output {
 
     let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
     let mut cx = Context::from_waker(&waker);
-    // SAFETY: `fut` stays pinned on this stack frame until `Poll::Ready` is returned.
     let mut pinned = unsafe { Pin::new_unchecked(&mut fut) };
     loop {
         if let Poll::Ready(val) = pinned.as_mut().poll(&mut cx) {
@@ -130,15 +137,97 @@ fn block_on<F: Future>(mut fut: F) -> F::Output {
     }
 }
 
-fn derive_hardware_identity_seed() -> ([u8; 32], alloc::string::String) {
+/// Dedicated 4 KiB SPI Flash identity/epoch sector (`0x003F_E000`, sector `#1022` inside 4 MB / 8 MB ESP32-S3FN8 flash).
+const HELTEC_ID_FLASH_SECTOR: u32 = 0x003F_E000 / 4096;
+const HELTEC_ID_FLASH_ADDR: u32 = HELTEC_ID_FLASH_SECTOR * 4096;
+const HELTEC_ID_MAGIC: u32 = 0xCF53_3302;
+
+/// Provisions (once on first boot from ESP32-S3 SAR-ADC hardware `TrngSource`) and persists a
+/// 256-bit cryptographic random device key in dedicated SPI flash (`CRC-32C`-checked), mixes with
+/// eFuse silicon identity, derives the public alias from `DestinationId` (NEVER from the Wi-Fi MAC!),
+/// advances the reboot epoch, and zeroizes all temporary buffers (`C-6`, `L-09`, `P2-02`)!
+fn provision_or_load_hardware_identity(
+    mut fresh_trng_entropy: [u8; 32],
+) -> ([u8; 32], alloc::string::String, u32) {
+    let mut words = [0xFFFF_FFFFu32; 11]; // [Magic (1w) | BootEpoch (1w) | Salt (8w = 32B) | Crc32c (1w)]
+    let read_ok = unsafe {
+        esp_rom_spiflash_read(
+            HELTEC_ID_FLASH_ADDR,
+            words.as_mut_ptr() as *const u32,
+            (words.len() * 4) as u32,
+        ) == ESP_ROM_SPIFLASH_RESULT_OK
+    };
+
+    let mut persisted_salt = [0u8; 32];
+    let mut boot_epoch: u32 = 1;
+    let mut loaded_valid = false;
+
+    if read_ok && words[0] == HELTEC_ID_MAGIC {
+        let ep = words[1];
+        for i in 0..8 {
+            persisted_salt[i * 4..i * 4 + 4].copy_from_slice(&words[2 + i].to_le_bytes());
+        }
+        let mut crc_input = [0u8; 40];
+        crc_input[0..4].copy_from_slice(&words[0].to_le_bytes());
+        crc_input[4..8].copy_from_slice(&ep.to_le_bytes());
+        crc_input[8..40].copy_from_slice(&persisted_salt);
+        if crc32c(&crc_input) == words[10] {
+            loaded_valid = true;
+            boot_epoch = ep.saturating_add(1).min(0x00FF_FFFE);
+        }
+        crc_input.zeroize();
+    }
+
+    if !loaded_valid {
+        persisted_salt.copy_from_slice(&fresh_trng_entropy);
+        boot_epoch = 1;
+    }
+    fresh_trng_entropy.zeroize();
+
+    // Persist updated `(HELTEC_ID_MAGIC, boot_epoch, persisted_salt, crc32c)` record to SPI flash.
+    let mut write_words = [0u32; 11];
+    write_words[0] = HELTEC_ID_MAGIC;
+    write_words[1] = boot_epoch;
+    for i in 0..8 {
+        write_words[2 + i] = u32::from_le_bytes([
+            persisted_salt[i * 4],
+            persisted_salt[i * 4 + 1],
+            persisted_salt[i * 4 + 2],
+            persisted_salt[i * 4 + 3],
+        ]);
+    }
+    let mut crc_input = [0u8; 40];
+    crc_input[0..4].copy_from_slice(&HELTEC_ID_MAGIC.to_le_bytes());
+    crc_input[4..8].copy_from_slice(&boot_epoch.to_le_bytes());
+    crc_input[8..40].copy_from_slice(&persisted_salt);
+    write_words[10] = crc32c(&crc_input);
+    crc_input.zeroize();
+
+    unsafe {
+        let _ = esp_rom_spiflash_unlock();
+        if esp_rom_spiflash_erase_sector(HELTEC_ID_FLASH_SECTOR) == ESP_ROM_SPIFLASH_RESULT_OK {
+            let _ = esp_rom_spiflash_write(
+                HELTEC_ID_FLASH_ADDR,
+                write_words.as_ptr(),
+                (write_words.len() * 4) as u32,
+            );
+        }
+    }
+    write_words.zeroize();
+    words.zeroize();
+
     let mac = efuse::interface_mac_address(InterfaceMacAddress::Station);
-    let mac_bytes = mac.as_bytes();
-    let mut hasher = blake3::Hasher::new_derive_key("cellfall.heltec-v3.efuse-identity.v1");
-    hasher.update(mac_bytes);
+    let mut hasher = blake3::Hasher::new_derive_key("cellfall.heltec-v3.trng-identity.v2");
+    hasher.update(&persisted_salt);
+    hasher.update(mac.as_bytes());
     let mut seed = [0u8; 32];
     seed.copy_from_slice(hasher.finalize().as_bytes());
-    let label = alloc::format!("Heltec-{:02X}{:02X}", mac_bytes[4], mac_bytes[5]);
-    (seed, label)
+    persisted_salt.zeroize();
+
+    // C-6: Derive the human-visible relay alias strictly from `DestinationId`, NEVER from Wi-Fi MAC!
+    let dest = IdentityKeypair::from_seed(seed).destination_id();
+    let label = alloc::format!("Relay-{:02X}{:02X}", dest.0[0], dest.0[1]);
+    (seed, label, boot_epoch)
 }
 
 #[inline]
@@ -148,10 +237,11 @@ fn uptime_ms() -> u64 {
 
 #[main]
 fn main() -> ! {
-    // 160 KiB internal DRAM heap (`48 KiB` DTN mailbox + `384` routes + `64 KiB` Balloon KDF scratch).
-    esp_alloc::heap_allocator!(size: 160 * 1024);
+    // 172 KiB internal DRAM heap (`48 KiB` DTN mailbox + `384` routes + `64 KiB` Balloon KDF scratch).
+    esp_alloc::heap_allocator!(size: 172 * 1024);
 
-    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    let mut peripherals =
+        esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
 
     // 1. Hardware Watchdog Timer (15s timeout, fed every superloop cycle so SPI/brownout stalls self-heal).
     let timg0 = TimerGroup::new(peripherals.TIMG0);
@@ -160,8 +250,14 @@ fn main() -> ! {
     wdt.enable();
     wdt.feed();
 
-    // 2. Deterministic per-device identity derived from factory-burned ESP32-S3 eFuse MAC.
-    let (efuse_seed, node_label) = derive_hardware_identity_seed();
+    // 2. Cryptographic hardware TRNG seed provisioned once to SPI flash (`C-6`, `L-09`) — never MAC-recoverable!
+    let trng_entropy = {
+        let _trng_src = TrngSource::new(peripherals.RNG, peripherals.ADC1.reborrow());
+        let mut buf = [0u8; 32];
+        Rng::new().read(&mut buf);
+        buf
+    };
+    let (mut hw_seed, node_label, boot_epoch) = provision_or_load_hardware_identity(trng_entropy);
 
     // 3. Semtech SX1262 915 MHz LoRa radio on SPI2 (`GPIO8..14`, 4 MHz Mode 0).
     let spi_bus = Spi::new(
@@ -204,10 +300,9 @@ fn main() -> ! {
     let mut adc1_cfg = AdcConfig::new();
     let mut vbat_adc_pin = adc1_cfg.enable_pin(peripherals.GPIO1, Attenuation::_11dB);
     let mut adc1 = Adc::new(peripherals.ADC1, adc1_cfg).expect("ADC1 config valid");
+    let mut adc_delay = Delay::new();
 
-    // 6. Dual SLIP (`0xC0`) host serial bridges:
-    //    - UART0 (`GPIO43=TX`, `GPIO44=RX` @ 115200 baud) -> Heltec V3 onboard CP2102 USB-C port (`/dev/ttyUSB0`)
-    //    - UsbSerialJtag (`USB_DEVICE`, `D+=GPIO20`, `D-=GPIO19`) -> Native ESP32-S3 USB-Serial (`/dev/ttyACM0`)
+    // 6. Dual SLIP (`0xC0` + `CRC-16/CCITT-FALSE`) host serial bridges:
     let mut uart0 = Uart::new(
         peripherals.UART0,
         UartConfig::default().with_baudrate(115_200),
@@ -225,9 +320,9 @@ fn main() -> ! {
     let mut uart_slip = SlipDecoder::new();
     let mut usb_slip = SlipDecoder::new();
 
-    // 7. Construct & boot integrated Heltec V3 CellFall™ Mesh Node (`US915` default slot 0).
+    // 7. Construct & boot integrated Heltec V3 / V3.2 CellFall™ Mesh Node (`US915` default slot 0).
     let mut node = HeltecV3BoardNode::new_with_delay(
-        efuse_seed,
+        hw_seed,
         &node_label,
         RfRegion::Us915,
         lora_spi,
@@ -239,14 +334,33 @@ fn main() -> ! {
         oled_rst,
         vext_active_low,
     );
+    hw_seed.zeroize();
+    node.controller
+        .router
+        .set_announce_seq_floor(boot_epoch.saturating_mul(4096));
 
-    let mut last_adc_pin_mv: u16 = 816; // ~4.00 V nominal initial fallback before first ADC sample
-    if let Ok(raw) = nb::block!(adc1.read_oneshot(&mut vbat_adc_pin)) {
-        let mv = ((raw as u32 * 3100) / 4095) as u16;
-        if (400..=1100).contains(&mv) {
-            last_adc_pin_mv = mv;
+    // M-plus: Sample BOTH Heltec V3 (`GPIO37 = LOW`) and Heltec V3.2 (`GPIO37 = HIGH`) divider polarities
+    // so both hardware revisions report accurate LiPo voltage and USB-only boards report `None` (`USB / N/A`)!
+    let mut sample_dual_polarity_vbat = || -> Option<u16> {
+        let _ = adc_ctrl.set_low();
+        adc_delay.delay_ms(2);
+        let mv_low = nb::block!(adc1.read_oneshot(&mut vbat_adc_pin))
+            .map(|raw| ((raw as u32 * 3100) / 4095) as u16)
+            .unwrap_or(0);
+        let _ = adc_ctrl.set_high();
+        adc_delay.delay_ms(2);
+        let mv_high = nb::block!(adc1.read_oneshot(&mut vbat_adc_pin))
+            .map(|raw| ((raw as u32 * 3100) / 4095) as u16)
+            .unwrap_or(0);
+        if mv_low > mv_high {
+            let _ = adc_ctrl.set_high();
+        } else {
+            let _ = adc_ctrl.set_low();
         }
-    }
+        select_heltec_vbat_adc_mv(mv_low, mv_high)
+    };
+
+    let mut last_adc_pin_mv: Option<u16> = sample_dual_polarity_vbat();
 
     let boot_now_ms = uptime_ms();
     let _ = block_on(node.boot(0, 5000, last_adc_pin_mv, boot_now_ms));
@@ -259,19 +373,13 @@ fn main() -> ! {
         wdt.feed();
         let now_ms = uptime_ms();
 
-        // Periodically sample LiPo battery divider every 10 seconds (`GPIO37` + `GPIO1`).
+        // Periodically sample LiPo battery divider every 10 seconds across both V3 & V3.2 polarities (`M-plus`).
         if now_ms.saturating_sub(last_adc_sample_ms) >= 10_000 {
             last_adc_sample_ms = now_ms;
-            let _ = adc_ctrl.set_low();
-            if let Ok(raw) = nb::block!(adc1.read_oneshot(&mut vbat_adc_pin)) {
-                let mv = ((raw as u32 * 3100) / 4095) as u16;
-                if (400..=1100).contains(&mv) {
-                    last_adc_pin_mv = mv;
-                }
-            }
+            last_adc_pin_mv = sample_dual_polarity_vbat();
         }
 
-        // A. Drain inbound SLIP frames from `mesh-gateway --lora-serial` over UART0 (CP2102 USB-C).
+        // A. Drain inbound SLIP (`CRC-16/CCITT-FALSE`) frames from `mesh-gateway --lora-serial` over UART0.
         let mut serial_budget = 512usize;
         while serial_budget > 0 && uart0.read_ready() {
             serial_budget -= 1;
@@ -288,7 +396,7 @@ fn main() -> ! {
             }
         }
 
-        // B. Drain inbound SLIP frames over native UsbSerialJtag if attached.
+        // B. Drain inbound SLIP (`CRC-16/CCITT-FALSE`) frames over native UsbSerialJtag if attached.
         let mut usb_budget = 512usize;
         while usb_budget > 0 && usb_jtag.read_ready() {
             usb_budget -= 1;
@@ -305,19 +413,19 @@ fn main() -> ! {
             }
         }
 
-        // C. Sample physical `GPIO0` `"I'M OKAY"` button & flush scheduled LoRa TX queue (`P2-05`, `P2-21`).
+        // C. Sample physical `GPIO0` `"I'M OKAY"` button & flush scheduled LoRa TX queue (`C-5`, `L-16`).
         let gpio0_low = user_btn.is_low();
         let _ = block_on(node.poll_button_and_power(
             gpio0_low,
             5000,
             last_adc_pin_mv,
             0,
-            0,
-            0,
+            UNKNOWN_COORD_E6,
+            UNKNOWN_COORD_E6,
             uptime_ms(),
         ));
 
-        // D. Run one bounded SX1262 LoRa RX slice + router timers + jittered 15-min announce (`B-02`, `P2-05`).
+        // D. Run one bounded SX1262 LoRa RX slice + router timers + jittered 15-min announce (`B-02`, `M-12`).
         if let Ok(host_frames) = block_on(node.step_lora_rx(uptime_ms())) {
             if !host_frames.is_empty() {
                 let _ = white_led.set_high();
@@ -330,8 +438,28 @@ fn main() -> ! {
                             Ok(n) => off += n,
                         }
                     }
+                    // M-12: Stream full >64 B SLIP frames across USB-Serial-JTAG 64-byte EP FIFO chunks + flush!
                     if usb_jtag.write_ready() {
-                        let _ = usb_jtag.write(&encoded);
+                        let mut usb_off = 0usize;
+                        let mut usb_spins = 0u16;
+                        while usb_off < encoded.len() && usb_spins < 512 {
+                            if !usb_jtag.write_ready() {
+                                let _ = usb_jtag.flush();
+                                usb_spins += 1;
+                                continue;
+                            }
+                            match usb_jtag.write(&encoded[usb_off..]) {
+                                Ok(0) => {
+                                    let _ = usb_jtag.flush();
+                                    usb_spins += 1;
+                                }
+                                Ok(n) => {
+                                    usb_off += n;
+                                    let _ = usb_jtag.flush();
+                                }
+                                Err(_) => break,
+                            }
+                        }
                     }
                 }
                 let _ = white_led.set_low();

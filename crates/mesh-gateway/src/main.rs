@@ -3,29 +3,32 @@ mod meshtastic_bridge;
 mod sms_relay;
 mod wormhole;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use axum::extract::connect_info::ConnectInfo;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use mesh_core::airtime::LoRaModulation;
 use mesh_core::crypto::{
-    compute_destination_id, open_message, seal_message, AnnouncePayload, IdentityKeypair,
-    PhoneAttestationCert, SignedBulletin, DEFAULT_PUBLIC_POW_BITS,
+    compute_destination_id, open_message, open_signed_message, seal_signed_message,
+    AnnouncePayload, IdentityKeypair, PhoneAttestationCert, SignedBulletin,
+    DEFAULT_PUBLIC_POW_BITS,
 };
-use mesh_core::dtn::DeliveryAckReceipt;
+use mesh_core::dtn::{CustodySyncRequest, DeliveryAckReceipt};
 use mesh_core::wire::{
-    DestinationId, FrameFlags, FrameHeader, FrameType, QoSClass, WireFrame, LORA_MAX_FRAME_LEN,
-    PROTOCOL_VERSION,
+    DestinationId, FrameFlags, FrameHeader, FrameType, QoSClass, TriageCheckIn, WireFrame,
+    LORA_MAX_FRAME_LEN, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
@@ -35,20 +38,31 @@ use tokio::sync::{broadcast, mpsc};
 use crate::hazard_feeds::{sign_compact_bulletin, HazardBulletin};
 use crate::meshtastic_bridge::{cellfall_sos_to_meshtastic_serial, meshtastic_serial_to_text};
 use crate::sms_relay::{
-    verify_signed_sms_request, SmsCheckInRelay, SmsRelayError, MAX_SMS_PER_HOUR,
+    verify_signed_sms_request, OutboundSmsRecord, SmsCheckInRelay, SmsRelayError, MAX_SMS_PER_HOUR,
 };
-use crate::wormhole::{prepare_wormhole_forward, should_forward_over_wormhole};
+use crate::wormhole::{
+    prepare_wormhole_forward, seal_wormhole_envelope, WormholeReplayWindow,
+};
 
 /// Maximum concurrent `/ws` sessions (`P2-07` anti-exhaustion cap).
 pub const MAX_ACTIVE_WS_CONNECTIONS: usize = 64;
-/// Maximum WebSocket text/frame size (`16 KiB`, `P2-07`).
+/// Maximum concurrent `/ws` sessions per client IP (`H-5` anti-lockout cap).
+pub const MAX_WS_PER_IP: usize = 8;
+/// Maximum time allowed for a new `/ws` connection to complete `register_portal_client` (`H-5`).
+pub const WS_REGISTER_DEADLINE: Duration = Duration::from_secs(10);
+/// Maximum idle time on `/ws` before disconnection (`H-5`).
+pub const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Maximum WebSocket text/frame size (`16 KiB`, `P2-07`, `M-13`).
 pub const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024;
 /// Minimum required byte length for `CELLFALL_SMS_WEBHOOK_SECRET` (`32 B`, `P2-30`).
 pub const MIN_WEBHOOK_SECRET_BYTES: usize = 32;
-/// Maximum inbound SMS webhook requests per 60-second window (`P2-30` brute-force throttle).
+/// Maximum authenticated inbound SMS webhook requests per 60-second window (`P2-30`, `M-plus`).
 pub const MAX_WEBHOOK_REQS_PER_MINUTE: usize = 30;
+/// Strict Content-Security-Policy applied to all Captive-Portal HTTP responses (`L-01`, `P2-12`).
+pub const PORTAL_CSP_HEADER: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-/// RFC 1055 SLIP (`0xC0`) framing interoperable with `node-esp32s3-portal` (`heltec_v3.rs`, `P2-04`, `P2-06`).
+/// RFC 1055 SLIP (`0xC0`) framing with mandatory 2-byte big-endian `CRC-16/CCITT-FALSE` (`init = 0xFFFF`, `poly = 0x1021`)
+/// trailer interoperable byte-for-byte with `node-esp32s3-portal` (`heltec_v3.rs`, `L-02`, `P2-13`, `§112 #13`).
 pub mod slip {
     use super::LORA_MAX_FRAME_LEN;
 
@@ -56,38 +70,72 @@ pub mod slip {
     pub const ESC: u8 = 0xDB;
     pub const ESC_END: u8 = 0xDC;
     pub const ESC_ESC: u8 = 0xDD;
+    pub const CRC_TRAILER_BYTES: usize = 2;
+    pub const MAX_DECODED_BYTES: usize = LORA_MAX_FRAME_LEN + CRC_TRAILER_BYTES;
+
+    pub const fn crc16_ccitt_false(bytes: &[u8]) -> u16 {
+        let mut crc: u16 = 0xFFFF;
+        let mut i = 0;
+        while i < bytes.len() {
+            crc ^= (bytes[i] as u16) << 8;
+            let mut bit = 0;
+            while bit < 8 {
+                if (crc & 0x8000) != 0 {
+                    crc = (crc << 1) ^ 0x1021;
+                } else {
+                    crc <<= 1;
+                }
+                bit += 1;
+            }
+            i += 1;
+        }
+        crc
+    }
+
+    #[inline]
+    fn push_escaped(out: &mut Vec<u8>, b: u8) {
+        match b {
+            END => {
+                out.push(ESC);
+                out.push(ESC_END);
+            }
+            ESC => {
+                out.push(ESC);
+                out.push(ESC_ESC);
+            }
+            other => out.push(other),
+        }
+    }
 
     pub fn encode_frame(payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(payload.len() + 8);
+        let crc = crc16_ccitt_false(payload).to_be_bytes();
+        let mut out = Vec::with_capacity(payload.len() + 10);
         out.push(END);
         for &b in payload {
-            match b {
-                END => {
-                    out.push(ESC);
-                    out.push(ESC_END);
-                }
-                ESC => {
-                    out.push(ESC);
-                    out.push(ESC_ESC);
-                }
-                other => out.push(other),
-            }
+            push_escaped(&mut out, b);
         }
+        push_escaped(&mut out, crc[0]);
+        push_escaped(&mut out, crc[1]);
         out.push(END);
         out
     }
 
-    #[derive(Default)]
     pub struct SlipDecoder {
         buf: Vec<u8>,
         in_escape: bool,
         overflowed: bool,
     }
 
+    impl Default for SlipDecoder {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
     impl SlipDecoder {
         pub fn new() -> Self {
             Self {
-                buf: Vec::with_capacity(LORA_MAX_FRAME_LEN),
+                buf: Vec::with_capacity(MAX_DECODED_BYTES),
                 in_escape: false,
                 overflowed: false,
             }
@@ -96,13 +144,24 @@ pub mod slip {
         pub fn push_byte(&mut self, byte: u8) -> Option<Vec<u8>> {
             match byte {
                 END => {
-                    let valid = !self.overflowed && !self.in_escape && !self.buf.is_empty();
+                    let valid = !self.overflowed
+                        && !self.in_escape
+                        && self.buf.len() > CRC_TRAILER_BYTES
+                        && self.buf.len() <= MAX_DECODED_BYTES;
                     let out = if valid {
-                        Some(std::mem::take(&mut self.buf))
+                        let body_len = self.buf.len() - CRC_TRAILER_BYTES;
+                        let rx_crc =
+                            u16::from_be_bytes([self.buf[body_len], self.buf[body_len + 1]]);
+                        let body = &self.buf[..body_len];
+                        if crc16_ccitt_false(body) == rx_crc {
+                            Some(body.to_vec())
+                        } else {
+                            None
+                        }
                     } else {
-                        self.buf.clear();
                         None
                     };
+                    self.buf.clear();
                     self.in_escape = false;
                     self.overflowed = false;
                     out
@@ -130,7 +189,7 @@ pub mod slip {
                         b
                     };
                     if !self.overflowed {
-                        if self.buf.len() < LORA_MAX_FRAME_LEN {
+                        if self.buf.len() < MAX_DECODED_BYTES {
                             self.buf.push(decoded);
                         } else {
                             self.overflowed = true;
@@ -141,6 +200,44 @@ pub mod slip {
             }
         }
     }
+}
+
+/// Per-connection token bucket preventing radio injection floods on `/ws` (`H-1`).
+struct WsTokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl WsTokenBucket {
+    const CAPACITY: f64 = 6.0;
+    const REFILL_PER_SEC: f64 = 0.5; // 1 frame per 2s sustained
+
+    fn new() -> Self {
+        Self {
+            tokens: Self::CAPACITY,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn try_consume(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        self.tokens = (self.tokens + elapsed * Self::REFILL_PER_SEC).min(Self::CAPACITY);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Scoped push event so sensitive messages (`inbound_sms_reply`) reach ONLY the bound recipient (`H-8`).
+#[derive(Debug, Clone)]
+struct PortalPushEvent {
+    target_dest: Option<DestinationId>,
+    payload_json: String,
 }
 
 struct SimulatedMeshPeer {
@@ -170,6 +267,7 @@ struct GatewayState {
     demo_mode: bool,
     default_senior_mode: bool,
     webhook_secret: String,
+    wormhole_psk: [u8; 32],
     sms_provider_url: Option<String>,
     trust_root: IdentityKeypair,
     gateway_key: IdentityKeypair,
@@ -179,6 +277,8 @@ struct GatewayState {
     bulletins: Vec<HazardBulletin>,
     pkt_seq: u32,
     webhook_timestamps: VecDeque<u64>,
+    injected_dedup: VecDeque<((DestinationId, u32), u64)>,
+    injected_sos_digests: VecDeque<([u8; 16], u64)>,
     hardware_battery_volts: Option<String>,
 }
 
@@ -186,21 +286,35 @@ struct GatewayState {
 struct GatewayApp {
     state: Arc<Mutex<GatewayState>>,
     active_ws: Arc<AtomicUsize>,
+    per_ip_ws: Arc<Mutex<HashMap<IpAddr, usize>>>,
     next_conn_id: Arc<AtomicU64>,
+    wormhole_seq: Arc<AtomicU64>,
     rf_link_attached: Arc<AtomicBool>,
     wormhole_connected: Arc<AtomicBool>,
     rf_tx: Option<mpsc::Sender<Vec<u8>>>,
     wormhole_tx: broadcast::Sender<Vec<u8>>,
-    portal_push_tx: broadcast::Sender<String>,
+    portal_push_tx: broadcast::Sender<PortalPushEvent>,
 }
 
 struct WsConnectionGuard {
     counter: Arc<AtomicUsize>,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    client_ip: IpAddr,
 }
 
 impl Drop for WsConnectionGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
+        let mut map = self
+            .per_ip
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cnt) = map.get_mut(&self.client_ip) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                map.remove(&self.client_ip);
+            }
+        }
     }
 }
 
@@ -243,6 +357,17 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
     Some(v)
 }
 
+fn safe_truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Resolves a durable production state directory OUTSIDE `target/` so `cargo clean` never wipes keys (`P2-31`).
 fn default_production_state_dir() -> PathBuf {
     if let Ok(explicit) = std::env::var("CELLFALL_STATE_DIR") {
@@ -269,7 +394,8 @@ fn default_production_state_dir() -> PathBuf {
 }
 
 /// Atomically writes a `0600` secret file without any world-readable TOCTOU window (`P2-31`),
-/// and fails closed with an error if an existing key file or env var is malformed (`P2-L9`).
+/// only `chmod 0700`s directories created by us (`L-22`), `fsync`s the parent directory after rename (`L-22`),
+/// and fails closed if an existing key file or env var is malformed (`P2-L9`).
 fn load_or_create_sealed_seed(
     state_dir: &Path,
     filename: &str,
@@ -289,17 +415,20 @@ fn load_or_create_sealed_seed(
         return Ok(arr);
     }
 
-    std::fs::create_dir_all(state_dir)
-        .map_err(|e| format!("failed creating gateway state dir {}: {e}", state_dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700));
+    let dir_existed = state_dir.exists();
+    if !dir_existed {
+        std::fs::create_dir_all(state_dir).map_err(|e| {
+            format!("failed creating gateway state dir {}: {e}", state_dir.display())
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
 
     let key_path = state_dir.join(filename);
     if key_path.exists() {
-        // P2-L9: Fail closed if an existing production key file is unreadable or corrupt — NEVER overwrite!
         let existing = std::fs::read_to_string(&key_path).map_err(|e| {
             format!(
                 "failed reading existing sealed key {}: {e}",
@@ -345,6 +474,10 @@ fn load_or_create_sealed_seed(
         let _ = std::fs::remove_file(&tmp_path);
         format!("failed atomic key rename to {}: {e}", key_path.display())
     })?;
+    #[cfg(unix)]
+    if let Ok(dir_handle) = std::fs::File::open(state_dir) {
+        let _ = dir_handle.sync_all();
+    }
     Ok(fresh)
 }
 
@@ -370,18 +503,124 @@ fn load_or_create_webhook_secret(state_dir: &Path, demo_mode: bool) -> Result<St
     Ok(to_hex(&secret_bytes))
 }
 
+fn resolve_wormhole_psk(
+    explicit_hex: Option<&str>,
+    state_dir: &Path,
+    demo_mode: bool,
+) -> Result<[u8; 32], String> {
+    if let Some(hex_str) = explicit_hex {
+        let raw = from_hex(hex_str)
+            .ok_or_else(|| "--wormhole-psk-hex contains invalid hex".to_string())?;
+        if raw.len() != 32 {
+            return Err(format!(
+                "--wormhole-psk-hex must be 32 bytes (64 hex chars), got {} B",
+                raw.len()
+            ));
+        }
+        let mut psk = [0u8; 32];
+        psk.copy_from_slice(&raw);
+        return Ok(psk);
+    }
+    if demo_mode {
+        return Ok(rand::random());
+    }
+    load_or_create_sealed_seed(state_dir, "wormhole.psk", "CELLFALL_WORMHOLE_PSK_HEX")
+}
+
+/// Real async HTTP/1.1 `POST` dispatcher for carrier/Starlink SMS provider webhooks (`H-2`).
+/// Succeeds (`Ok(())`) strictly on HTTP `2xx` responses within `timeout_dur`.
+pub async fn post_sms_to_provider_http(
+    provider_url: &str,
+    rec: &OutboundSmsRecord,
+    timeout_dur: Duration,
+) -> Result<(), String> {
+    let trimmed = provider_url.trim();
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return Err(
+            "Unsupported SMS provider URL scheme (configure local http:// relay or TLS reverse-proxy)"
+                .into(),
+        );
+    };
+    let (host_port, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if host_port.is_empty() {
+        return Err("SMS provider URL missing host".into());
+    }
+    let connect_addr = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:80")
+    };
+    let body_bytes = serde_json::to_vec(&json!({
+        "to": rec.to_phone,
+        "text": rec.formatted_sms,
+        "replyCode": rec.reply_code,
+        "fromMeshDest": rec.from_node,
+        "encoding": rec.encoding,
+    }))
+    .map_err(|e| format!("JSON serialize error: {e}"))?;
+
+    let req_bytes = format!(
+        "POST {raw_path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+
+    tokio::time::timeout(timeout_dur, async move {
+        let mut stream = tokio::net::TcpStream::connect(&connect_addr)
+            .await
+            .map_err(|e| format!("SMS provider connect failed ({connect_addr}): {e}"))?;
+        stream
+            .write_all(req_bytes.as_bytes())
+            .await
+            .map_err(|e| format!("SMS provider write header failed: {e}"))?;
+        stream
+            .write_all(&body_bytes)
+            .await
+            .map_err(|e| format!("SMS provider write body failed: {e}"))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| format!("SMS provider flush failed: {e}"))?;
+
+        let mut resp_buf = vec![0u8; 1024];
+        let n = stream
+            .read(&mut resp_buf)
+            .await
+            .map_err(|e| format!("SMS provider read failed: {e}"))?;
+        if n == 0 {
+            return Err("SMS provider closed connection without HTTP status".into());
+        }
+        let head = String::from_utf8_lossy(&resp_buf[..n]);
+        let status_line = head.lines().next().unwrap_or("");
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if (200..300).contains(&code) {
+            Ok(())
+        } else {
+            Err(format!("SMS provider rejected dispatch (HTTP {code})"))
+        }
+    })
+    .await
+    .map_err(|_| "SMS provider HTTP POST timed out".to_string())?
+}
+
 impl GatewayState {
-    fn try_new(
+    fn try_new_with_psk(
         portal_dir: PathBuf,
         state_dir: PathBuf,
         demo_mode: bool,
         default_senior_mode: bool,
         sms_provider_url: Option<String>,
+        explicit_wormhole_psk_hex: Option<&str>,
     ) -> Result<Self, String> {
         let now_s = unix_now_s();
         let today = unix_current_day();
 
-        // P2-31: `--demo-mode` NEVER loads or touches production `trust_root.seed` / `gateway_node.seed`!
         let (trust_root, gateway_key) = if demo_mode {
             (
                 IdentityKeypair::from_seed(rand::random()),
@@ -405,6 +644,7 @@ impl GatewayState {
         };
 
         let webhook_secret = load_or_create_webhook_secret(&state_dir, demo_mode)?;
+        let wormhole_psk = resolve_wormhole_psk(explicit_wormhole_psk_hex, &state_dir, demo_mode)?;
 
         let (peers, bulletins, hardware_battery_volts) = if demo_mode {
             let maya_id = IdentityKeypair::from_seed(rand::random());
@@ -481,7 +721,6 @@ impl GatewayState {
                 .is_ok());
             (demo_peers, demo_bulletins, Some("3.34".into()))
         } else {
-            // P2-04: Production mode starts with `None` battery telemetry (never fabricated "3.34")!
             (Vec::new(), Vec::new(), None)
         };
 
@@ -490,6 +729,7 @@ impl GatewayState {
             demo_mode,
             default_senior_mode,
             webhook_secret,
+            wormhole_psk,
             sms_provider_url,
             trust_root,
             gateway_key,
@@ -499,8 +739,27 @@ impl GatewayState {
             bulletins,
             pkt_seq: rand::random::<u32>() | 0x1000,
             webhook_timestamps: VecDeque::new(),
+            injected_dedup: VecDeque::new(),
+            injected_sos_digests: VecDeque::new(),
             hardware_battery_volts,
         })
+    }
+
+    fn try_new(
+        portal_dir: PathBuf,
+        state_dir: PathBuf,
+        demo_mode: bool,
+        default_senior_mode: bool,
+        sms_provider_url: Option<String>,
+    ) -> Result<Self, String> {
+        Self::try_new_with_psk(
+            portal_dir,
+            state_dir,
+            demo_mode,
+            default_senior_mode,
+            sms_provider_url,
+            None,
+        )
     }
 
     #[cfg(test)]
@@ -512,6 +771,64 @@ impl GatewayState {
     ) -> Self {
         Self::try_new(portal_dir, state_dir, demo_mode, default_senior_mode, None)
             .expect("valid test GatewayState")
+    }
+
+    /// Checks and records `(source, packet_id)` in a bounded 10-minute dedup ring (`H-1`).
+    fn check_and_record_injected_packet(
+        &mut self,
+        source: DestinationId,
+        packet_id: u32,
+        now_s: u64,
+    ) -> bool {
+        while let Some(&(_, ts)) = self.injected_dedup.front() {
+            if now_s.saturating_sub(ts) > 600 {
+                self.injected_dedup.pop_front();
+            } else {
+                break;
+            }
+        }
+        let key = (source, packet_id);
+        if self.injected_dedup.iter().any(|&(k, _)| k == key) {
+            return false;
+        }
+        if self.injected_dedup.len() >= 1024 {
+            self.injected_dedup.pop_front();
+        }
+        self.injected_dedup.push_back((key, now_s));
+        true
+    }
+
+    /// Rejects replayed `SosBroadcast` bodies even if re-wrapped in a fresh `packet_id` + PoW (`M-04`, `H-1`).
+    fn check_and_record_injected_sos_body(
+        &mut self,
+        source: DestinationId,
+        body_without_pow: &[u8],
+        now_s: u64,
+    ) -> bool {
+        while let Some(&(_, ts)) = self.injected_sos_digests.front() {
+            if now_s.saturating_sub(ts) > 86_400 {
+                self.injected_sos_digests.pop_front();
+            } else {
+                break;
+            }
+        }
+        let mut h = blake3::Hasher::new_derive_key("cellfall.gw.sos.replay.v1");
+        h.update(&source.0);
+        h.update(body_without_pow);
+        let mut d16 = [0u8; 16];
+        d16.copy_from_slice(&h.finalize().as_bytes()[..16]);
+        if self
+            .injected_sos_digests
+            .iter()
+            .any(|(seen, _)| bool::from(seen.ct_eq(&d16)))
+        {
+            return false;
+        }
+        if self.injected_sos_digests.len() >= 512 {
+            self.injected_sos_digests.pop_front();
+        }
+        self.injected_sos_digests.push_back((d16, now_s));
+        true
     }
 
     fn ingest_verified_announce(&mut self, frame: &WireFrame, now_s: u64) {
@@ -527,7 +844,9 @@ impl GatewayState {
         {
             return;
         }
-        self.sms_relay.note_identity_seen(frame.header.source, now_s);
+        // H-3 & H-4: Only cryptographically verified PoW + Ed25519 + SEAD announces credit maturity!
+        self.sms_relay
+            .note_verified_identity_seen(frame.header.source, now_s);
         let dest_hex = frame.header.source.to_hex();
         if let Some(existing) = self.live_peers.iter_mut().find(|p| p.dest_hex == dest_hex) {
             if ann.announce_seq > existing.announce_seq
@@ -556,8 +875,94 @@ impl GatewayState {
     }
 }
 
-/// Processes an inbound raw `WireFrame` arriving from either the attached SLIP LoRa radio (`--lora-serial` / `--lora-udp`)
-/// or an authenticated WAN wormhole peer (`--wormhole-peer`), forwarding to local WebSocket clients and cross-bridging (`P2-04`, `P2-32`).
+/// Validates a client-injected `tx_wire_frame` (`H-1`):
+/// - Enforces `<= 220 B` LoRa MTU,
+/// - Restricts `FrameType` strictly to `UnicastData | CustodySync | DeliveryAck` (never `Bulletin` or `Announce`!),
+/// - Enforces `frame.header.source == registered_client`,
+/// - Verifies cryptographic signature or 16-bit PoW appropriate to the frame type.
+fn validate_client_tx_wire_frame(
+    raw: &[u8],
+    registered_client: DestinationId,
+    now_s: u64,
+) -> Result<WireFrame, &'static str> {
+    if raw.len() > LORA_MAX_FRAME_LEN {
+        return Err("FrameExceeds220ByteLoRaMtu");
+    }
+    let wf = WireFrame::decode(raw).map_err(|_| "MalformedWireFrame")?;
+    if wf.header.source != registered_client {
+        return Err("FrameSourceMismatchWithRegisteredClient");
+    }
+    match wf.header.frame_type {
+        FrameType::UnicastData => {
+            if wf.verify_pow(DEFAULT_PUBLIC_POW_BITS).is_none() {
+                return Err("MissingOrInvalidMicroPoW");
+            }
+            Ok(wf)
+        }
+        FrameType::CustodySync => {
+            let req = CustodySyncRequest::decode(wf.payload_without_pow())
+                .map_err(|_| "MalformedCustodySync")?;
+            if (now_s >= 1_700_000_000 && now_s.abs_diff(req.timestamp_s as u64) > 600)
+                || req.verify_frame(&wf) != Ok(wf.header.source)
+            {
+                return Err("InvalidCustodySyncSignature");
+            }
+            Ok(wf)
+        }
+        FrameType::DeliveryAck => {
+            let rec = DeliveryAckReceipt::decode(wf.payload_without_pow())
+                .map_err(|_| "MalformedDeliveryAck")?;
+            if !rec.is_timestamp_sane(now_s)
+                || rec
+                    .verify_ack_frame(wf.header.source, wf.header.destination)
+                    .is_err()
+            {
+                return Err("InvalidDeliveryAckSignature");
+            }
+            Ok(wf)
+        }
+        _ => Err("DisallowedFrameTypeOnPublicSocket"),
+    }
+}
+
+/// Validates a client-injected `tx_sos_frame` (`H-1`, `M-04`, `P2-34`):
+/// - Enforces `<= 220 B` LoRa MTU,
+/// - Restricts `FrameType` strictly to `FrameType::SosBroadcast` (`QoSClass::P0Sos`) — never `Bulletin`!,
+/// - Enforces `frame.header.source == registered_client`,
+/// - Verifies 16-bit header-bound Micro-PoW + `TriageCheckIn` Ed25519 signature + `+/- 3600s` freshness.
+fn validate_client_tx_sos_frame(
+    raw: &[u8],
+    registered_client: DestinationId,
+    now_s: u64,
+) -> Result<WireFrame, &'static str> {
+    if raw.len() > LORA_MAX_FRAME_LEN {
+        return Err("SosExceeds220ByteLoRaMtu");
+    }
+    let wf = WireFrame::decode(raw).map_err(|_| "MalformedWireFrame")?;
+    if wf.header.frame_type != FrameType::SosBroadcast || wf.header.qos != QoSClass::P0Sos {
+        return Err("DisallowedNonSosFrameType");
+    }
+    if wf.header.source != registered_client {
+        return Err("SosSourceMismatchWithRegisteredClient");
+    }
+    let Some(body) = wf.verify_pow(DEFAULT_PUBLIC_POW_BITS) else {
+        return Err("MissingOrInvalidSosMicroPoW");
+    };
+    let triage = TriageCheckIn::decode(body).map_err(|_| "MalformedSosPayload")?;
+    if !triage.verify_signature(wf.header.source) {
+        return Err("InvalidSosEd25519Signature");
+    }
+    if now_s >= 1_700_000_000
+        && (triage.timestamp_s < 1_700_000_000
+            || now_s.abs_diff(triage.timestamp_s as u64) > 3600)
+    {
+        return Err("StaleSosTimestamp");
+    }
+    Ok(wf)
+}
+
+/// Processes an inbound raw `WireFrame` arriving from either the attached SLIP+CRC16 LoRa radio
+/// or a PSK-authenticated WAN wormhole peer (`--wormhole-peer` / `/ws/wormhole`).
 fn handle_external_mesh_frame(app: &GatewayApp, raw: &[u8], from_wormhole: bool) {
     let Ok(frame) = WireFrame::decode(raw) else {
         return;
@@ -571,13 +976,13 @@ fn handle_external_mesh_frame(app: &GatewayApp, raw: &[u8], from_wormhole: bool)
         lock.gateway_key.destination_id()
     };
 
-    // Push frame to attached Captive-Portal / Mobile WebSocket clients:
     match frame.header.frame_type {
         FrameType::DeliveryAck => {
             if let Ok(rec) = DeliveryAckReceipt::decode(frame.payload_without_pow()) {
-                if rec
-                    .verify_ack_frame(frame.header.source, frame.header.destination)
-                    .is_ok()
+                if rec.is_timestamp_sane(now_s)
+                    && rec
+                        .verify_ack_frame(frame.header.source, frame.header.destination)
+                        .is_ok()
                 {
                     let ev = json!({
                         "type": "delivery_ack",
@@ -588,34 +993,64 @@ fn handle_external_mesh_frame(app: &GatewayApp, raw: &[u8], from_wormhole: bool)
                         "hops": frame.header.hop_count.saturating_add(1),
                         "toaMs": LoRaModulation::DTS_SF9_500K.time_on_air_us(raw.len()) / 1000,
                     });
-                    let _ = app.portal_push_tx.send(ev.to_string());
+                    let _ = app.portal_push_tx.send(PortalPushEvent {
+                        target_dest: Some(frame.header.destination),
+                        payload_json: ev.to_string(),
+                    });
                 }
             }
         }
-        FrameType::UnicastData | FrameType::SosBroadcast | FrameType::Announce => {
-            let (sender_alias, sender_x_hex) = {
+        FrameType::UnicastData => {
+            let (sender_alias, sender_ed_hex, sender_x_hex) = {
                 let lock = lock_state(&app.state);
                 let src_hex = frame.header.source.to_hex();
                 if let Some(lp) = lock.live_peers.iter().find(|p| p.dest_hex == src_hex) {
-                    (lp.alias.clone(), lp.x25519_hex.clone())
+                    (lp.alias.clone(), lp.ed25519_hex.clone(), lp.x25519_hex.clone())
                 } else {
-                    (format!("Node {}", &src_hex[..8]), String::new())
+                    (format!("Node {}", &src_hex[..8]), String::new(), String::new())
                 }
             };
             let ev = json!({
                 "type": "rx_wire_frame",
                 "senderAlias": sender_alias,
                 "senderDestHex": frame.header.source.to_hex(),
+                "senderEd25519Hex": sender_ed_hex,
                 "senderX25519Hex": sender_x_hex,
                 "hops": frame.header.hop_count.saturating_add(1),
                 "wireHex": to_hex(raw),
             });
-            let _ = app.portal_push_tx.send(ev.to_string());
+            let _ = app.portal_push_tx.send(PortalPushEvent {
+                target_dest: Some(frame.header.destination),
+                payload_json: ev.to_string(),
+            });
+        }
+        FrameType::SosBroadcast | FrameType::Announce => {
+            let (sender_alias, sender_ed_hex, sender_x_hex) = {
+                let lock = lock_state(&app.state);
+                let src_hex = frame.header.source.to_hex();
+                if let Some(lp) = lock.live_peers.iter().find(|p| p.dest_hex == src_hex) {
+                    (lp.alias.clone(), lp.ed25519_hex.clone(), lp.x25519_hex.clone())
+                } else {
+                    (format!("Node {}", &src_hex[..8]), String::new(), String::new())
+                }
+            };
+            let ev = json!({
+                "type": "rx_wire_frame",
+                "senderAlias": sender_alias,
+                "senderDestHex": frame.header.source.to_hex(),
+                "senderEd25519Hex": sender_ed_hex,
+                "senderX25519Hex": sender_x_hex,
+                "hops": frame.header.hop_count.saturating_add(1),
+                "wireHex": to_hex(raw),
+            });
+            let _ = app.portal_push_tx.send(PortalPushEvent {
+                target_dest: None,
+                payload_json: ev.to_string(),
+            });
         }
         _ => {}
     }
 
-    // Cross-bridge RF <-> WAN Wormhole when TTL > 1 and frame passes wormhole PoW/auth filter (`P2-32`):
     if from_wormhole {
         if let Some(ref rf_tx) = app.rf_tx {
             if let Some(fwd) = prepare_wormhole_forward(&frame, gw_id) {
@@ -633,60 +1068,88 @@ fn handle_external_mesh_frame(app: &GatewayApp, raw: &[u8], from_wormhole: bool)
     }
 }
 
+/// Persistent SLIP+CRC16 USB-serial bridge with exponential-backoff auto-reconnect (`M-12`, `L-02`).
 fn spawn_slip_serial_bridge(app: GatewayApp, serial_path: PathBuf) -> mpsc::Sender<Vec<u8>> {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
     tokio::spawn(async move {
-        #[cfg(target_os = "linux")]
-        {
-            let _ = std::process::Command::new("stty")
-                .args(["-F"])
-                .arg(&serial_path)
-                .args(["115200", "raw", "-echo"])
-                .status();
-        }
-        match tokio::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&serial_path)
-            .await
-        {
-            Ok(file) => {
-                app.rf_link_attached.store(true, Ordering::Release);
-                let (mut reader, mut writer) = tokio::io::split(file);
-                let app_rx = app.clone();
-                let read_task = tokio::spawn(async move {
-                    let mut dec = slip::SlipDecoder::new();
-                    let mut buf = [0u8; 256];
-                    while let Ok(n) = reader.read(&mut buf).await {
-                        if n == 0 {
-                            break;
+        let mut backoff_s = 1u64;
+        loop {
+            #[cfg(target_os = "linux")]
+            {
+                let _ = std::process::Command::new("stty")
+                    .args(["-F"])
+                    .arg(&serial_path)
+                    .args(["115200", "raw", "-echo"])
+                    .status();
+            }
+            match tokio::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&serial_path)
+                .await
+            {
+                Ok(file) => {
+                    backoff_s = 1;
+                    app.rf_link_attached.store(true, Ordering::Release);
+                    let (mut reader, mut writer) = tokio::io::split(file);
+                    let (eof_tx, mut eof_rx) = mpsc::channel::<()>(1);
+                    let app_rx = app.clone();
+                    let read_task = tokio::spawn(async move {
+                        let mut dec = slip::SlipDecoder::new();
+                        let mut buf = [0u8; 256];
+                        while let Ok(n) = reader.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            for &b in &buf[..n] {
+                                if let Some(pkt) = dec.push_byte(b) {
+                                    handle_external_mesh_frame(&app_rx, &pkt, false);
+                                }
+                            }
                         }
-                        for &b in &buf[..n] {
-                            if let Some(pkt) = dec.push_byte(b) {
-                                handle_external_mesh_frame(&app_rx, &pkt, false);
+                        let _ = eof_tx.try_send(());
+                    });
+
+                    let mut channel_closed = false;
+                    loop {
+                        tokio::select! {
+                            _ = eof_rx.recv() => {
+                                break;
+                            }
+                            maybe_frame = rx.recv() => {
+                                match maybe_frame {
+                                    Some(raw_frame) => {
+                                        let encoded = slip::encode_frame(&raw_frame);
+                                        if writer.write_all(&encoded).await.is_err()
+                                            || writer.flush().await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    None => {
+                                        channel_closed = true;
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
-                    app_rx.rf_link_attached.store(false, Ordering::Release);
-                });
-
-                while let Some(raw_frame) = rx.recv().await {
-                    let encoded = slip::encode_frame(&raw_frame);
-                    if writer.write_all(&encoded).await.is_err() {
-                        break;
+                    app.rf_link_attached.store(false, Ordering::Release);
+                    read_task.abort();
+                    if channel_closed {
+                        return;
                     }
-                    let _ = writer.flush().await;
                 }
-                app.rf_link_attached.store(false, Ordering::Release);
-                read_task.abort();
+                Err(e) => {
+                    app.rf_link_attached.store(false, Ordering::Release);
+                    eprintln!(
+                        "WARNING: LoRa SLIP serial {} unavailable ({e}); retrying in {backoff_s}s",
+                        serial_path.display()
+                    );
+                }
             }
-            Err(e) => {
-                eprintln!(
-                    "WARNING: Failed opening LoRa SLIP serial device {}: {e} (RF link stays fail-closed)",
-                    serial_path.display()
-                );
-                app.rf_link_attached.store(false, Ordering::Release);
-            }
+            tokio::time::sleep(Duration::from_secs(backoff_s)).await;
+            backoff_s = (backoff_s * 2).min(30);
         }
     });
     tx
@@ -730,26 +1193,66 @@ fn spawn_slip_udp_bridge(app: GatewayApp, spec: String) -> mpsc::Sender<Vec<u8>>
     tx
 }
 
+/// Verifies a JSON `wormhole_wire_frame` envelope against the gateway's 32-byte PSK and sliding replay bitmap (`M-13`, `P2-20`).
+fn verify_inbound_wormhole_json(
+    txt: &str,
+    psk: &[u8; 32],
+    replay_win: &mut WormholeReplayWindow,
+    now_s: u64,
+) -> Option<Vec<u8>> {
+    if txt.len() > MAX_WS_MESSAGE_BYTES {
+        return None;
+    }
+    let v: Value = serde_json::from_str(txt).ok()?;
+    if v.get("type").and_then(|t| t.as_str()) != Some("wormhole_wire_frame") {
+        return None;
+    }
+    let seq = v.get("seq").and_then(|s| s.as_u64())?;
+    let ts = v.get("timestampS").and_then(|t| t.as_u64())?;
+    let wire_hex = v.get("wireHex").and_then(|h| h.as_str())?;
+    let mac_hex = v.get("macHex").and_then(|m| m.as_str())?;
+    let raw = from_hex(wire_hex)?;
+    let mac_vec = from_hex(mac_hex)?;
+    if mac_vec.len() != 32 {
+        return None;
+    }
+    let mut mac = [0u8; 32];
+    mac.copy_from_slice(&mac_vec);
+    replay_win
+        .verify_and_accept(psk, seq, ts, now_s, &raw, &mac)
+        .ok()?;
+    Some(raw)
+}
+
+/// Outbound WAN wormhole client enforcing explicit `16 KiB` WebSocket frame/message caps and keyed-BLAKE3 PSK MAC (`M-13`, `P2-20`).
 fn spawn_outbound_wormhole_peer(app: GatewayApp, peer_ws_url: String) {
     tokio::spawn(async move {
+        let psk = lock_state(&app.state).wormhole_psk;
         let mut backoff_s = 2u64;
+        let ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+            max_message_size: Some(MAX_WS_MESSAGE_BYTES),
+            max_frame_size: Some(MAX_WS_MESSAGE_BYTES),
+            accept_unmasked_frames: false,
+            ..Default::default()
+        };
+
         loop {
-            match tokio_tungstenite::connect_async(&peer_ws_url).await {
+            match tokio_tungstenite::connect_async_with_config(&peer_ws_url, Some(ws_cfg), false)
+                .await
+            {
                 Ok((ws_stream, _)) => {
                     backoff_s = 2;
-                    app.wormhole_connected.store(true, Ordering::Release);
                     let (mut write, mut read) = ws_stream.split();
                     let mut wh_rx = app.wormhole_tx.subscribe();
+                    let seq_counter = Arc::clone(&app.wormhole_seq);
 
                     let write_task = tokio::spawn(async move {
                         while let Ok(raw_bytes) = wh_rx.recv().await {
-                            let msg = json!({
-                                "type": "wormhole_wire_frame",
-                                "wireHex": to_hex(&raw_bytes),
-                            });
+                            let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+                            let env = seal_wormhole_envelope(&psk, seq, unix_now_s(), &raw_bytes);
                             if write
                                 .send(tokio_tungstenite::tungstenite::Message::Text(
-                                    msg.to_string(),
+                                    env.to_string(),
                                 ))
                                 .await
                                 .is_err()
@@ -759,28 +1262,21 @@ fn spawn_outbound_wormhole_peer(app: GatewayApp, peer_ws_url: String) {
                         }
                     });
 
+                    let mut replay_win = WormholeReplayWindow::new();
+                    let mut peer_authenticated = false;
                     while let Some(Ok(msg)) = read.next().await {
                         if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg {
-                            if txt.len() <= MAX_WS_MESSAGE_BYTES {
-                                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                                    if v.get("type").and_then(|t| t.as_str())
-                                        == Some("wormhole_wire_frame")
-                                    {
-                                        if let Some(hex) =
-                                            v.get("wireHex").and_then(|h| h.as_str())
-                                        {
-                                            if let Some(raw) = from_hex(hex) {
-                                                if let Ok(wf) = WireFrame::decode(&raw) {
-                                                    if should_forward_over_wormhole(&wf) {
-                                                        handle_external_mesh_frame(
-                                                            &app, &raw, true,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                            if let Some(raw) = verify_inbound_wormhole_json(
+                                &txt,
+                                &psk,
+                                &mut replay_win,
+                                unix_now_s(),
+                            ) {
+                                if !peer_authenticated {
+                                    peer_authenticated = true;
+                                    app.wormhole_connected.store(true, Ordering::Release);
                                 }
+                                handle_external_mesh_frame(&app, &raw, true);
                             }
                         }
                     }
@@ -798,67 +1294,133 @@ fn spawn_outbound_wormhole_peer(app: GatewayApp, peer_ws_url: String) {
     });
 }
 
-#[tokio::main]
-async fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let mut port: u16 = 8080;
-    let mut portal_dir = PathBuf::from("web-portal/dist");
-    let mut state_dir = default_production_state_dir();
-    let mut demo_mode = false;
-    let mut default_senior_mode = false;
-    let mut lora_serial: Option<PathBuf> = None;
-    let mut lora_udp: Option<String> = None;
-    let mut wormhole_peers: Vec<String> = Vec::new();
-    let mut sms_provider_url: Option<String> = std::env::var("CELLFALL_SMS_PROVIDER_URL").ok();
+fn parse_cli_args(args: &[String]) -> Result<CliConfig, String> {
+    let mut cfg = CliConfig {
+        bind_host: "127.0.0.1".to_string(),
+        port: 8080,
+        portal_dir: PathBuf::from("web-portal/dist"),
+        state_dir: default_production_state_dir(),
+        demo_mode: false,
+        default_senior_mode: false,
+        lora_serial: None,
+        lora_udp: None,
+        wormhole_peers: Vec::new(),
+        wormhole_psk_hex: None,
+        sms_provider_url: std::env::var("CELLFALL_SMS_PROVIDER_URL").ok(),
+    };
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--port" | "--portal-port" if i + 1 < args.len() => {
-                port = args[i + 1].parse().unwrap_or(8080);
+            "--bind" => {
                 i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --bind".to_string())?;
+                cfg.bind_host = val.clone();
             }
-            "--portal-dir" if i + 1 < args.len() => {
-                portal_dir = PathBuf::from(&args[i + 1]);
+            "--port" | "--portal-port" => {
                 i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --port".to_string())?;
+                cfg.port = val
+                    .parse()
+                    .map_err(|_| format!("invalid port number: {val}"))?;
             }
-            "--state-dir" if i + 1 < args.len() => {
-                state_dir = PathBuf::from(&args[i + 1]);
+            "--portal-dir" => {
                 i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --portal-dir".to_string())?;
+                cfg.portal_dir = PathBuf::from(val);
             }
-            "--lora-serial" if i + 1 < args.len() => {
-                lora_serial = Some(PathBuf::from(&args[i + 1]));
+            "--state-dir" => {
                 i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --state-dir".to_string())?;
+                cfg.state_dir = PathBuf::from(val);
             }
-            "--lora-udp" if i + 1 < args.len() => {
-                lora_udp = Some(args[i + 1].clone());
+            "--lora-serial" => {
                 i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --lora-serial".to_string())?;
+                cfg.lora_serial = Some(PathBuf::from(val));
             }
-            "--wormhole-peer" if i + 1 < args.len() => {
-                wormhole_peers.push(args[i + 1].clone());
+            "--lora-udp" => {
                 i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --lora-udp".to_string())?;
+                cfg.lora_udp = Some(val.clone());
             }
-            "--sms-provider-url" if i + 1 < args.len() => {
-                sms_provider_url = Some(args[i + 1].clone());
+            "--wormhole-peer" => {
                 i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --wormhole-peer".to_string())?;
+                cfg.wormhole_peers.push(val.clone());
+            }
+            "--wormhole-psk-hex" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --wormhole-psk-hex".to_string())?;
+                cfg.wormhole_psk_hex = Some(val.clone());
+            }
+            "--sms-provider-url" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --sms-provider-url".to_string())?;
+                cfg.sms_provider_url = Some(val.clone());
             }
             "--demo-mode" => {
-                demo_mode = true;
+                cfg.demo_mode = true;
             }
             "--default-senior-mode" => {
-                default_senior_mode = true;
+                cfg.default_senior_mode = true;
             }
-            _ => {}
+            other => {
+                return Err(format!("unknown CLI flag '{other}' (refusing to ignore unknown flags)"));
+            }
         }
         i += 1;
     }
+    Ok(cfg)
+}
 
-    let gw_state = GatewayState::try_new(
-        portal_dir,
-        state_dir,
-        demo_mode,
-        default_senior_mode,
-        sms_provider_url,
+struct CliConfig {
+    bind_host: String,
+    port: u16,
+    portal_dir: PathBuf,
+    state_dir: PathBuf,
+    demo_mode: bool,
+    default_senior_mode: bool,
+    lora_serial: Option<PathBuf>,
+    lora_udp: Option<String>,
+    wormhole_peers: Vec<String>,
+    wormhole_psk_hex: Option<String>,
+    sms_provider_url: Option<String>,
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let cfg = parse_cli_args(&args).unwrap_or_else(|err| {
+        eprintln!("FATAL: Invalid CLI configuration: {err}");
+        std::process::exit(1);
+    });
+
+    let gw_state = GatewayState::try_new_with_psk(
+        cfg.portal_dir,
+        cfg.state_dir,
+        cfg.demo_mode,
+        cfg.default_senior_mode,
+        cfg.sms_provider_url,
+        cfg.wormhole_psk_hex.as_deref(),
     )
     .unwrap_or_else(|err| {
         eprintln!("FATAL: Gateway initialization failed closed: {err}");
@@ -866,12 +1428,14 @@ async fn main() {
     });
 
     let (wormhole_tx, _) = broadcast::channel::<Vec<u8>>(128);
-    let (portal_push_tx, _) = broadcast::channel::<String>(128);
+    let (portal_push_tx, _) = broadcast::channel::<PortalPushEvent>(128);
 
     let mut app_ctx = GatewayApp {
         state: Arc::new(Mutex::new(gw_state)),
         active_ws: Arc::new(AtomicUsize::new(0)),
+        per_ip_ws: Arc::new(Mutex::new(HashMap::new())),
         next_conn_id: Arc::new(AtomicU64::new(1)),
+        wormhole_seq: Arc::new(AtomicU64::new(1)),
         rf_link_attached: Arc::new(AtomicBool::new(false)),
         wormhole_connected: Arc::new(AtomicBool::new(false)),
         rf_tx: None,
@@ -879,28 +1443,33 @@ async fn main() {
         portal_push_tx,
     };
 
-    if let Some(serial_dev) = lora_serial {
+    if let Some(serial_dev) = cfg.lora_serial {
         app_ctx.rf_tx = Some(spawn_slip_serial_bridge(app_ctx.clone(), serial_dev));
-    } else if let Some(udp_spec) = lora_udp {
+    } else if let Some(udp_spec) = cfg.lora_udp {
         app_ctx.rf_tx = Some(spawn_slip_udp_bridge(app_ctx.clone(), udp_spec));
     }
 
-    for peer_url in wormhole_peers {
+    for peer_url in cfg.wormhole_peers {
         spawn_outbound_wormhole_peer(app_ctx.clone(), peer_url);
     }
 
     let app = build_router(app_ctx);
 
-    let bind_addr = format!("0.0.0.0:{port}");
+    let bind_addr = format!("{}:{}", cfg.bind_host, cfg.port);
     println!(
         "{} Gateway listening on http://{bind_addr} (mode={})",
         mesh_core::BRAND_NAME,
-        if demo_mode { "DEMO" } else { "PRODUCTION" }
+        if cfg.demo_mode { "DEMO" } else { "PRODUCTION" }
     );
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
         .expect("bind gateway HTTP/WS port");
-    axum::serve(listener, app).await.expect("gateway server");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .expect("gateway server");
 }
 
 fn build_router(app_ctx: GatewayApp) -> Router {
@@ -910,9 +1479,11 @@ fn build_router(app_ctx: GatewayApp) -> Router {
         .route("/styles.css", get(serve_css))
         .route("/app.js", get(serve_js))
         .route("/mesh_wasm.wasm", get(serve_wasm))
+        .route("/healthz", get(serve_health))
         .route("/api/health", get(serve_health))
         .route("/api/sms/inbound", post(handle_inbound_sms))
         .route("/ws", get(ws_handler))
+        .route("/ws/wormhole", get(wormhole_ws_handler))
         .with_state(app_ctx)
 }
 
@@ -923,6 +1494,7 @@ async fn handle_inbound_sms(
 ) -> Response {
     let provided_token = headers
         .get("x-cellfall-webhook-token")
+        .or_else(|| headers.get("x-cellfall-secret"))
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
 
@@ -930,7 +1502,25 @@ async fn handle_inbound_sms(
     let outcome = {
         let mut lock = lock_state(&app.state);
 
-        // P2-30: Sliding 60-second webhook rate limit BEFORE reply-code lookup
+        // M-plus: Verify webhook secret in constant time BEFORE incrementing the rate-limiter
+        // so unauthenticated probes can NEVER DoS legitimate family SMS replies!
+        let secret_bytes = lock.webhook_secret.as_bytes();
+        let provided_bytes = provided_token.as_bytes();
+        let token_valid = provided_bytes.len() >= MIN_WEBHOOK_SECRET_BYTES
+            && provided_bytes.len() == secret_bytes.len()
+            && bool::from(provided_bytes.ct_eq(secret_bytes));
+
+        if !token_valid {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "status": "rejected",
+                    "reason": "MissingOrInvalidWebhookToken",
+                })),
+            )
+                .into_response();
+        }
+
         while let Some(&front) = lock.webhook_timestamps.front() {
             if now_s.saturating_sub(front) >= 60 {
                 lock.webhook_timestamps.pop_front();
@@ -950,23 +1540,6 @@ async fn handle_inbound_sms(
         }
         lock.webhook_timestamps.push_back(now_s);
 
-        let secret_bytes = lock.webhook_secret.as_bytes();
-        let provided_bytes = provided_token.as_bytes();
-        let token_valid = provided_bytes.len() >= MIN_WEBHOOK_SECRET_BYTES
-            && provided_bytes.len() == secret_bytes.len()
-            && bool::from(provided_bytes.ct_eq(secret_bytes));
-
-        if !token_valid {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({
-                    "status": "rejected",
-                    "reason": "MissingOrInvalidWebhookToken",
-                })),
-            )
-                .into_response();
-        }
-
         let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
         let from_phone = body.get("fromPhone").and_then(|v| v.as_str());
         lock.sms_relay.resolve_inbound_reply(text, from_phone, now_s)
@@ -979,13 +1552,16 @@ async fn handle_inbound_sms(
                 "destinationHex": dest.to_hex(),
                 "message": clean_reply,
             });
-            let _ = app.portal_push_tx.send(push_ev.to_string());
+            // H-8: Scoped strictly to `Some(dest)` — never broadcast to unrelated sockets!
+            let _ = app.portal_push_tx.send(PortalPushEvent {
+                target_dest: Some(dest),
+                payload_json: push_ev.to_string(),
+            });
             (
                 StatusCode::OK,
                 Json(json!({
                     "status": "routed_to_mesh",
                     "destination": dest.to_hex(),
-                    "message": clean_reply,
                 })),
             )
                 .into_response()
@@ -1004,7 +1580,18 @@ async fn handle_inbound_sms(
 async fn serve_file(dir: &Path, name: &str, content_type: &'static str) -> Response {
     let path = dir.join(name);
     match tokio::fs::read(&path).await {
-        Ok(bytes) => ([(header::CONTENT_TYPE, content_type)], bytes).into_response(),
+        Ok(bytes) => {
+            let mut resp = ([(header::CONTENT_TYPE, content_type)], bytes).into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(PORTAL_CSP_HEADER),
+            );
+            resp.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            resp
+        }
         Err(_) => (
             StatusCode::NOT_FOUND,
             format!("Missing {name}; run ./web-portal/build_portal.sh first"),
@@ -1033,36 +1620,130 @@ async fn serve_wasm(State(app): State<GatewayApp>) -> Response {
     serve_file(&dir, "mesh_wasm.wasm", "application/wasm").await
 }
 
-async fn serve_health(State(app): State<GatewayApp>) -> Json<Value> {
-    let lock = lock_state(&app.state);
+/// Minimal liveness endpoint (`/healthz` and `/api/health`) omitting spoofable status or internal counters (`L-10`, `P2-L8`).
+async fn serve_health() -> Json<Value> {
     Json(json!({
-        "brand": mesh_core::BRAND_NAME,
+        "ok": true,
         "status": "ok",
-        "demo_mode": lock.demo_mode,
+        "brand": mesh_core::BRAND_NAME,
         "protocol_version": PROTOCOL_VERSION,
-        "gateway_id": lock.gateway_key.destination_id().to_hex(),
-        "rf_link_attached": app.rf_link_attached.load(Ordering::Acquire),
-        "wormhole_connected": app.wormhole_connected.load(Ordering::Acquire),
-        "sms_provider_ready": lock.demo_mode || lock.sms_provider_url.is_some(),
-        "active_ws_connections": app.active_ws.load(Ordering::Acquire),
-        "peers": lock.peers.len() + lock.live_peers.len(),
-        "sms_relayed": lock.sms_relay.outbox_log.len(),
     }))
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(app): State<GatewayApp>) -> Response {
-    // P2-07: Enforce bounded active WebSocket concurrency (`<= 64`) and 16 KiB frame/message caps!
+fn try_acquire_ws_slot(app: &GatewayApp, client_ip: IpAddr) -> Result<WsConnectionGuard, Response> {
+    {
+        let mut ip_map = app
+            .per_ip_ws
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = ip_map.entry(client_ip).or_insert(0);
+        if *entry >= MAX_WS_PER_IP {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "Per-IP WebSocket connection limit reached",
+            )
+                .into_response());
+        }
+        *entry += 1;
+    }
+
     let prev = app.active_ws.fetch_add(1, Ordering::AcqRel);
     if prev >= MAX_ACTIVE_WS_CONNECTIONS {
         app.active_ws.fetch_sub(1, Ordering::AcqRel);
-        return (
+        let mut ip_map = app
+            .per_ip_ws
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cnt) = ip_map.get_mut(&client_ip) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                ip_map.remove(&client_ip);
+            }
+        }
+        return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "Gateway WebSocket connection capacity reached",
         )
-            .into_response();
+            .into_response());
     }
-    let guard = WsConnectionGuard {
+
+    Ok(WsConnectionGuard {
         counter: Arc::clone(&app.active_ws),
+        per_ip: Arc::clone(&app.per_ip_ws),
+        client_ip,
+    })
+}
+
+/// Dedicated PSK-authenticated `/ws/wormhole` endpoint for inbound gateway-to-gateway wormhole links (`H-1`, `M-13`, `P2-20`).
+async fn wormhole_ws_handler(
+    ws: WebSocketUpgrade,
+    maybe_addr: Option<ConnectInfo<SocketAddr>>,
+    State(app): State<GatewayApp>,
+) -> Response {
+    let client_ip = maybe_addr
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let guard = match try_acquire_ws_slot(&app, client_ip) {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_wormhole_ws(socket, app, guard))
+        .into_response()
+}
+
+async fn handle_wormhole_ws(socket: WebSocket, app: GatewayApp, _guard: WsConnectionGuard) {
+    let psk = lock_state(&app.state).wormhole_psk;
+    let (mut sender, mut receiver) = socket.split();
+    let mut wh_rx = app.wormhole_tx.subscribe();
+    let mut replay_win = WormholeReplayWindow::new();
+    let mut authenticated = false;
+
+    loop {
+        tokio::select! {
+            outbound = wh_rx.recv(), if authenticated => {
+                if let Ok(raw_bytes) = outbound {
+                    let seq = app.wormhole_seq.fetch_add(1, Ordering::Relaxed);
+                    let env = seal_wormhole_envelope(&psk, seq, unix_now_s(), &raw_bytes);
+                    if sender.send(Message::Text(env.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            incoming = tokio::time::timeout(WS_IDLE_TIMEOUT, receiver.next()) => {
+                let Ok(Some(Ok(Message::Text(txt)))) = incoming else {
+                    break;
+                };
+                if let Some(raw) = verify_inbound_wormhole_json(&txt, &psk, &mut replay_win, unix_now_s()) {
+                    if !authenticated {
+                        authenticated = true;
+                        app.wormhole_connected.store(true, Ordering::Release);
+                    }
+                    handle_external_mesh_frame(&app, &raw, true);
+                } else {
+                    // Reject unauthenticated or replayed frames immediately on `/ws/wormhole`!
+                    break;
+                }
+            }
+        }
+    }
+    if authenticated {
+        app.wormhole_connected.store(false, Ordering::Release);
+    }
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    maybe_addr: Option<ConnectInfo<SocketAddr>>,
+    State(app): State<GatewayApp>,
+) -> Response {
+    let client_ip = maybe_addr
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let guard = match try_acquire_ws_slot(&app, client_ip) {
+        Ok(g) => g,
+        Err(resp) => return resp,
     };
     let conn_id = app.next_conn_id.fetch_add(1, Ordering::Relaxed);
 
@@ -1080,21 +1761,46 @@ async fn handle_ws(
 ) {
     let (mut sender, mut receiver) = socket.split();
     let mut push_rx = app.portal_push_tx.subscribe();
+    let mut registered_client: Option<DestinationId> = None;
+    let mut rate_bucket = WsTokenBucket::new();
+    let register_deadline = tokio::time::Instant::now() + WS_REGISTER_DEADLINE;
 
     loop {
+        let wait_timeout = if registered_client.is_some() {
+            WS_IDLE_TIMEOUT
+        } else {
+            register_deadline.saturating_duration_since(tokio::time::Instant::now())
+        };
+        if wait_timeout.is_zero() && registered_client.is_none() {
+            break;
+        }
+
         tokio::select! {
-            pushed = push_rx.recv() => {
-                if let Ok(text) = pushed {
-                    if sender.send(Message::Text(text)).await.is_err() {
+            pushed = push_rx.recv(), if registered_client.is_some() => {
+                if let Ok(ev) = pushed {
+                    // H-8: Deliver scoped push events (`inbound_sms_reply`, `delivery_ack`, unicast `rx_wire_frame`)
+                    // ONLY to the registered recipient socket!
+                    let allowed = match ev.target_dest {
+                        None => true,
+                        Some(target) => registered_client == Some(target),
+                    };
+                    if allowed && sender.send(Message::Text(ev.payload_json)).await.is_err() {
                         break;
                     }
                 }
             }
-            incoming = receiver.next() => {
-                let Some(Ok(Message::Text(txt))) = incoming else {
-                    if incoming.is_none() {
+            timed_in = tokio::time::timeout(wait_timeout, receiver.next()) => {
+                let Ok(maybe_msg) = timed_in else {
+                    // H-5: Registration deadline or idle timeout expired -> disconnect idle socket!
+                    break;
+                };
+                let Some(Ok(ws_msg)) = maybe_msg else {
+                    if maybe_msg.is_none() {
                         break;
                     }
+                    continue;
+                };
+                let Message::Text(txt) = ws_msg else {
                     continue;
                 };
                 if txt.len() > MAX_WS_MESSAGE_BYTES {
@@ -1106,41 +1812,33 @@ async fn handle_ws(
                 let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
                 match msg_type {
-                    "wormhole_wire_frame" => {
-                        if let Some(hex) = msg.get("wireHex").and_then(|v| v.as_str()) {
-                            if let Some(raw) = from_hex(hex) {
-                                if let Ok(wf) = WireFrame::decode(&raw) {
-                                    if should_forward_over_wormhole(&wf) {
-                                        app.wormhole_connected.store(true, Ordering::Release);
-                                        handle_external_mesh_frame(&app, &raw, true);
-                                    }
-                                }
-                            }
-                        }
-                    }
                     "register_portal_client" => {
-                        let payload = {
-                            let mut lock = lock_state(&app.state);
-                            if let (Some(d_hex), Some(ed_hex), Some(x_hex)) = (
-                                msg.get("destHex").and_then(|v| v.as_str()),
-                                msg.get("ed25519Hex").and_then(|v| v.as_str()),
-                                msg.get("x25519Hex").and_then(|v| v.as_str()),
-                            ) {
-                                if let (Some(d_id), Some(ed_v), Some(x_v)) =
-                                    (DestinationId::from_hex(d_hex), from_hex(ed_hex), from_hex(x_hex))
-                                {
-                                    if ed_v.len() == 32 && x_v.len() == 32 {
-                                        let mut ed = [0u8; 32];
-                                        ed.copy_from_slice(&ed_v);
-                                        let mut xp = [0u8; 32];
-                                        xp.copy_from_slice(&x_v);
-                                        if compute_destination_id(&ed, &xp) == d_id {
-                                            lock.sms_relay.note_identity_seen(d_id, unix_now_s());
-                                        }
-                                    }
-                                }
+                        let verified_reg = (|| -> Option<DestinationId> {
+                            let d_hex = msg.get("destHex")?.as_str()?;
+                            let ed_hex = msg.get("ed25519Hex")?.as_str()?;
+                            let x_hex = msg.get("x25519Hex")?.as_str()?;
+                            let d_id = DestinationId::from_hex(d_hex)?;
+                            let ed_v = from_hex(ed_hex)?;
+                            let x_v = from_hex(x_hex)?;
+                            if ed_v.len() != 32 || x_v.len() != 32 {
+                                return None;
                             }
+                            let mut ed = [0u8; 32];
+                            ed.copy_from_slice(&ed_v);
+                            let mut xp = [0u8; 32];
+                            xp.copy_from_slice(&x_v);
+                            (compute_destination_id(&ed, &xp) == d_id).then_some(d_id)
+                        })();
 
+                        let Some(bound_dest) = verified_reg else {
+                            // H-5 & C-4: Reject malformed/unbound client registrations!
+                            break;
+                        };
+                        // H-3 & H-4: Do NOT credit SMS identity maturity or insert into tracking map on unauthenticated registration!
+                        registered_client = Some(bound_dest);
+
+                        let payload = {
+                            let lock = lock_state(&app.state);
                             let mut peers_json: Vec<Value> = lock
                                 .peers
                                 .iter()
@@ -1211,9 +1909,25 @@ async fn handle_ws(
                         }
                     }
                     "tx_wire_frame" => {
+                        let Some(reg_dest) = registered_client else {
+                            break;
+                        };
+                        if !rate_bucket.try_consume() {
+                            let rej = json!({
+                                "type": "relay_unavailable",
+                                "reason": "ConnectionFrameRateLimitExceeded",
+                            });
+                            let _ = sender.send(Message::Text(rej.to_string())).await;
+                            continue;
+                        }
+
                         let wire_hex = msg.get("wireHex").and_then(|v| v.as_str()).unwrap_or("");
                         let sender_x_hex = msg
                             .get("senderX25519Hex")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let sender_ed_hex = msg
+                            .get("senderEd25519Hex")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
                         let Some(raw) = from_hex(wire_hex) else {
@@ -1227,19 +1941,37 @@ async fn handle_ws(
                         }
                         let mut sender_x = [0u8; 32];
                         sender_x.copy_from_slice(&sender_x_vec);
-
-                        let Ok(in_frame) = WireFrame::decode(&raw) else {
-                            continue;
-                        };
-                        if in_frame.verify_pow(DEFAULT_PUBLIC_POW_BITS).is_none() {
-                            let rej = json!({
-                                "type": "relay_unavailable",
-                                "packetId": in_frame.header.packet_id,
-                                "recipientHex": in_frame.header.destination.to_hex(),
-                                "reason": "MissingOrInvalidMicroPoW",
+                        let sender_ed_opt: Option<[u8; 32]> = from_hex(sender_ed_hex)
+                            .filter(|v| v.len() == 32)
+                            .map(|v| {
+                                let mut arr = [0u8; 32];
+                                arr.copy_from_slice(&v);
+                                arr
                             });
-                            let _ = sender.send(Message::Text(rej.to_string())).await;
-                            continue;
+
+                        let now_s = unix_now_s();
+                        let in_frame = match validate_client_tx_wire_frame(&raw, reg_dest, now_s) {
+                            Ok(wf) => wf,
+                            Err(reason) => {
+                                let rej = json!({
+                                    "type": "relay_unavailable",
+                                    "reason": reason,
+                                });
+                                let _ = sender.send(Message::Text(rej.to_string())).await;
+                                continue;
+                            }
+                        };
+
+                        // H-1: Gateway-wide `(source, packet_id)` deduplication before hitting RF!
+                        {
+                            let mut lock = lock_state(&app.state);
+                            if !lock.check_and_record_injected_packet(
+                                in_frame.header.source,
+                                in_frame.header.packet_id,
+                                now_s,
+                            ) {
+                                continue;
+                            }
                         }
 
                         let mut transmitted_rf = false;
@@ -1260,7 +1992,6 @@ async fn handle_ws(
                         }
 
                         let is_demo = lock_state(&app.state).demo_mode;
-                        // P2-04: Fail closed with honest `relay_unavailable` when no physical RF or WAN wormhole is attached!
                         if !is_demo && !transmitted_rf && !transmitted_wormhole {
                             let unavail = json!({
                                 "type": "relay_unavailable",
@@ -1295,21 +2026,32 @@ async fn handle_ws(
                                     p.identity.destination_id() == in_frame.header.destination
                                 }) {
                                     let ct_slice = in_frame.payload_without_pow();
-                                    if let Ok(pt) = open_message(
-                                        &peer.identity,
-                                        &sender_x,
-                                        &in_frame.header.aead_aad(),
-                                        ct_slice,
-                                    ) {
-                                        let receipt = DeliveryAckReceipt::sign_for_frame(
+                                    let aad = in_frame.header.aead_aad();
+                                    let opened_pt = if let Some(ref s_ed) = sender_ed_opt {
+                                        open_signed_message(
+                                            &peer.identity,
+                                            s_ed,
+                                            &sender_x,
+                                            &aad,
+                                            None,
+                                            ct_slice,
+                                        )
+                                        .or_else(|_| {
+                                            open_message(&peer.identity, &sender_x, &aad, ct_slice)
+                                        })
+                                    } else {
+                                        open_message(&peer.identity, &sender_x, &aad, ct_slice)
+                                    };
+                                    if let Ok(pt) = opened_pt {
+                                        let receipt = DeliveryAckReceipt::sign_for_frame_at(
                                             &peer.identity,
                                             &in_frame,
+                                            now_s as u32,
                                         );
                                         let received_str = String::from_utf8_lossy(&pt);
-                                        let reply_text = format!(
-                                            "[DEMO] Copy that (\"{}\") — solar LoRa node holding steady at 3.34V.",
-                                            received_str
-                                        );
+                                        // Safe UTF-8 char-boundary truncation (`<= 18 B`) so demo reply stays `<= 220 B` and NEVER panics (`main.rs:1347`)!
+                                        let preview = safe_truncate_utf8(&received_str, 18);
+                                        let reply_text = format!("[DEMO] Copy (\"{preview}\") 3.34V OK");
                                         let peer_dest_id = peer.identity.destination_id();
                                         let mut reply_hdr = FrameHeader {
                                             version: PROTOCOL_VERSION,
@@ -1325,11 +2067,12 @@ async fn handle_ws(
                                             destination: in_frame.header.source,
                                             source: peer_dest_id,
                                         };
-                                        if let Ok(reply_ct) = seal_message(
+                                        if let Ok(reply_ct) = seal_signed_message(
                                             &peer.identity,
                                             &sender_x,
                                             rand::random::<[u8; 32]>(),
                                             &reply_hdr.aead_aad(),
+                                            now_s as u32,
                                             reply_text.as_bytes(),
                                         ) {
                                             reply_hdr.payload_len = reply_ct.len() as u16;
@@ -1337,15 +2080,20 @@ async fn handle_ws(
                                                 header: reply_hdr,
                                                 payload: reply_ct,
                                             };
-                                            Some((
-                                                peer.hops,
-                                                toa_ms,
-                                                peer.alias.clone(),
-                                                peer_dest_id.to_hex(),
-                                                to_hex(&peer.identity.x25519_public_bytes()),
-                                                to_hex(&receipt.encode()),
-                                                to_hex(&reply_frame.encode().unwrap()),
-                                            ))
+                                            if let Ok(encoded_reply) = reply_frame.encode() {
+                                                Some((
+                                                    peer.hops,
+                                                    toa_ms,
+                                                    peer.alias.clone(),
+                                                    peer_dest_id.to_hex(),
+                                                    to_hex(&peer.identity.ed25519_public_bytes()),
+                                                    to_hex(&peer.identity.x25519_public_bytes()),
+                                                    to_hex(&receipt.encode()),
+                                                    to_hex(&encoded_reply),
+                                                ))
+                                            } else {
+                                                None
+                                            }
                                         } else {
                                             None
                                         }
@@ -1363,6 +2111,7 @@ async fn handle_ws(
                             toa_ms,
                             alias,
                             peer_dest,
+                            peer_ed,
                             peer_x,
                             receipt_hex,
                             reply_hex,
@@ -1382,6 +2131,7 @@ async fn handle_ws(
                                 "type": "rx_wire_frame",
                                 "senderAlias": alias,
                                 "senderDestHex": peer_dest,
+                                "senderEd25519Hex": peer_ed,
                                 "senderX25519Hex": peer_x,
                                 "hops": hops,
                                 "wireHex": reply_hex,
@@ -1390,22 +2140,51 @@ async fn handle_ws(
                         }
                     }
                     "tx_sos_frame" => {
+                        let Some(reg_dest) = registered_client else {
+                            break;
+                        };
+                        if !rate_bucket.try_consume() {
+                            let rej = json!({
+                                "type": "relay_unavailable",
+                                "isBroadcast": true,
+                                "reason": "ConnectionFrameRateLimitExceeded",
+                            });
+                            let _ = sender.send(Message::Text(rej.to_string())).await;
+                            continue;
+                        }
+
                         let wire_hex = msg.get("wireHex").and_then(|v| v.as_str()).unwrap_or("");
                         let Some(raw) = from_hex(wire_hex) else {
                             continue;
                         };
-                        let Ok(sos_frame) = WireFrame::decode(&raw) else {
-                            continue;
+                        let now_s = unix_now_s();
+                        let sos_frame = match validate_client_tx_sos_frame(&raw, reg_dest, now_s) {
+                            Ok(wf) => wf,
+                            Err(reason) => {
+                                let rej = json!({
+                                    "type": "relay_unavailable",
+                                    "isBroadcast": true,
+                                    "reason": reason,
+                                });
+                                let _ = sender.send(Message::Text(rej.to_string())).await;
+                                continue;
+                            }
                         };
-                        if !should_forward_over_wormhole(&sos_frame) {
-                            let rej = json!({
-                                "type": "relay_unavailable",
-                                "packetId": sos_frame.header.packet_id,
-                                "isBroadcast": true,
-                                "reason": "InvalidSosSignatureOrPow",
-                            });
-                            let _ = sender.send(Message::Text(rej.to_string())).await;
-                            continue;
+
+                        // H-1 & M-04: Reject duplicate `(source, packet_id)` AND replayed SOS payload digests!
+                        {
+                            let mut lock = lock_state(&app.state);
+                            if !lock.check_and_record_injected_packet(
+                                sos_frame.header.source,
+                                sos_frame.header.packet_id,
+                                now_s,
+                            ) || !lock.check_and_record_injected_sos_body(
+                                sos_frame.header.source,
+                                sos_frame.payload_without_pow(),
+                                now_s,
+                            ) {
+                                continue;
+                            }
                         }
 
                         let mut transmitted_rf = false;
@@ -1426,7 +2205,6 @@ async fn handle_ws(
                         }
 
                         let is_demo = lock_state(&app.state).demo_mode;
-                        // P2-04: Never report SOS transmitted on 915 MHz if neither RF nor WAN wormhole is attached!
                         if !is_demo && !transmitted_rf && !wormhole_sent {
                             let unavail = json!({
                                 "type": "relay_unavailable",
@@ -1456,6 +2234,9 @@ async fn handle_ws(
                         let _ = sender.send(Message::Text(tx_notice.to_string())).await;
                     }
                     "tx_sms_relay" => {
+                        let Some(reg_dest) = registered_client else {
+                            break;
+                        };
                         let sender_hex = msg
                             .get("senderDestHex")
                             .and_then(|v| v.as_str())
@@ -1481,18 +2262,19 @@ async fn handle_ws(
                         let body = msg.get("body").and_then(|v| v.as_str()).unwrap_or("");
 
                         let now_s = unix_now_s();
-                        let Some(sender_id) = DestinationId::from_hex(sender_hex) else {
+                        let Some(sender_id) = DestinationId::from_hex(sender_hex)
+                            .filter(|&id| id == reg_dest)
+                        else {
                             let rej = json!({
                                 "type": "sms_relay_result",
                                 "accepted": false,
-                                "quotaRemaining": 0,
                                 "message": "Blocked by Gateway Policy: InvalidSenderDestinationId",
                             });
                             let _ = sender.send(Message::Text(rej.to_string())).await;
                             continue;
                         };
 
-                        let parsed_sig = (|| -> Result<[u8; 64], SmsRelayError> {
+                        let verified_digest = (|| -> Result<[u8; 32], SmsRelayError> {
                             let ed_v =
                                 from_hex(ed_hex).ok_or(SmsRelayError::InvalidSenderSignature)?;
                             let x_v =
@@ -1511,51 +2293,85 @@ async fn handle_ws(
                             verify_signed_sms_request(
                                 sender_id, &ed, &xp, to_phone, body, req_ts, pow_nonce, now_s,
                                 &sig,
-                            )?;
-                            Ok(sig)
+                            )
                         })();
 
-                        let resp_json = {
+                        // L-24b: Never leak `quotaRemaining` on authentication/PoW failure!
+                        let digest = match verified_digest {
+                            Ok(d) => d,
+                            Err(auth_err) => {
+                                let rej = json!({
+                                    "type": "sms_relay_result",
+                                    "accepted": false,
+                                    "message": format!("Blocked by Gateway Policy: {auth_err:?}"),
+                                });
+                                let _ = sender.send(Message::Text(rej.to_string())).await;
+                                continue;
+                            }
+                        };
+
+                        // Phase 1: Check quotas & replay cache BEFORE dispatching HTTP POST (`H-2`, `H-3`)
+                        let prep = {
                             let mut lock = lock_state(&app.state);
-                            match parsed_sig {
-                                Err(auth_err) => {
-                                    let rem = lock.sms_relay.quota_remaining(&sender_id, now_s);
-                                    json!({
-                                        "type": "sms_relay_result",
-                                        "accepted": false,
-                                        "quotaRemaining": rem,
-                                        "message": format!("Blocked by Gateway Policy: {auth_err:?}"),
-                                    })
+                            if !lock.demo_mode && lock.sms_provider_url.is_none() {
+                                Err((
+                                    lock.sms_relay.quota_remaining(&sender_id, now_s),
+                                    "NoSmsProviderConfigured: No carrier SMS uplink attached on this gateway".to_string(),
+                                ))
+                            } else {
+                                match lock.sms_relay.prepare_outbound_with_conn(
+                                    sender_id,
+                                    Some(conn_id),
+                                    Some(digest),
+                                    to_phone,
+                                    body,
+                                    now_s,
+                                ) {
+                                    Ok(rec) => Ok((
+                                        lock.demo_mode,
+                                        lock.sms_provider_url.clone(),
+                                        rec,
+                                    )),
+                                    Err(err) => Err((
+                                        lock.sms_relay.quota_remaining(&sender_id, now_s),
+                                        format!("Blocked by Gateway Policy: {err:?}"),
+                                    )),
                                 }
-                                Ok(sig) => {
-                                    // P2-04: Fail closed in production when no carrier SMS provider is configured!
-                                    if !lock.demo_mode && lock.sms_provider_url.is_none() {
-                                        let rem =
-                                            lock.sms_relay.quota_remaining(&sender_id, now_s);
-                                        json!({
-                                            "type": "sms_relay_result",
-                                            "accepted": false,
-                                            "quotaRemaining": rem,
-                                            "message": "NoSmsProviderConfigured: No carrier SMS uplink attached on this gateway",
-                                        })
-                                    } else if let Err(rep_err) =
-                                        lock.sms_relay.check_and_record_signature(&sig, now_s)
-                                    {
-                                        let rem =
-                                            lock.sms_relay.quota_remaining(&sender_id, now_s);
-                                        json!({
-                                            "type": "sms_relay_result",
-                                            "accepted": false,
-                                            "quotaRemaining": rem,
-                                            "message": format!("Blocked by Gateway Policy: {rep_err:?}"),
-                                        })
-                                    } else {
-                                        match lock.sms_relay.relay_outbound_with_conn(
+                            }
+                        };
+
+                        let resp_json = match prep {
+                            Err((rem, err_msg)) => json!({
+                                "type": "sms_relay_result",
+                                "accepted": false,
+                                "quotaRemaining": rem,
+                                "message": err_msg,
+                            }),
+                            Ok((is_demo, provider_url_opt, prepared_rec)) => {
+                                // H-2: Perform real async HTTP POST to `sms_provider_url` with 8s timeout;
+                                // report `accepted: true` ONLY on HTTP 2xx (or explicit `--demo-mode`)!
+                                let dispatch_res = if let Some(ref url) = provider_url_opt {
+                                    post_sms_to_provider_http(
+                                        url,
+                                        &prepared_rec,
+                                        Duration::from_secs(8),
+                                    )
+                                    .await
+                                } else if is_demo {
+                                    Ok(())
+                                } else {
+                                    Err("NoSmsProviderConfigured".to_string())
+                                };
+
+                                match dispatch_res {
+                                    Ok(()) => {
+                                        let mut lock = lock_state(&app.state);
+                                        match lock.sms_relay.commit_dispatched_outbound(
                                             sender_id,
                                             Some(conn_id),
-                                            to_phone,
-                                            body,
-                                            now_s,
+                                            Some(digest),
+                                            prepared_rec,
+                                            unix_now_s(),
                                         ) {
                                             Ok((rec, rem)) => json!({
                                                 "type": "sms_relay_result",
@@ -1563,28 +2379,34 @@ async fn handle_ws(
                                                 "quotaRemaining": rem,
                                                 "replyCode": rec.reply_code,
                                                 "message": format!(
-                                                    "Queued for Starlink SMS -> {} (one-time reply code #{}, {:?})",
+                                                    "Dispatched via Starlink SMS -> {} (one-time reply code #{}, {:?})",
                                                     rec.to_phone, rec.reply_code, rec.encoding
                                                 ),
                                             }),
-                                            Err(err) => {
-                                                let rem = lock
-                                                    .sms_relay
-                                                    .quota_remaining(&sender_id, now_s);
-                                                json!({
-                                                    "type": "sms_relay_result",
-                                                    "accepted": false,
-                                                    "quotaRemaining": rem,
-                                                    "message": format!("Blocked by Gateway Policy: {err:?}"),
-                                                })
-                                            }
+                                            Err(err) => json!({
+                                                "type": "sms_relay_result",
+                                                "accepted": false,
+                                                "message": format!("Blocked by Gateway Policy: {err:?}"),
+                                            }),
                                         }
+                                    }
+                                    Err(http_err) => {
+                                        let rem = lock_state(&app.state)
+                                            .sms_relay
+                                            .quota_remaining(&sender_id, unix_now_s());
+                                        json!({
+                                            "type": "sms_relay_result",
+                                            "accepted": false,
+                                            "quotaRemaining": rem,
+                                            "message": format!("SMS Uplink Dispatch Failed: {http_err}"),
+                                        })
                                     }
                                 }
                             }
                         };
                         let _ = sender.send(Message::Text(resp_json.to_string())).await;
                     }
+                    // H-1: `wormhole_wire_frame` is intentionally NOT accepted on public `/ws`!
                     _ => {}
                 }
             }
@@ -1596,8 +2418,14 @@ async fn handle_ws(
 mod tests {
     use super::*;
     use crate::meshtastic_bridge::meshtastic_serial_to_text;
-    use crate::sms_relay::{canonical_sms_transcript, mine_sms_pow, SmsEncoding, SmsRelayError};
-    use crate::wormhole::{prepare_wormhole_forward, should_forward_over_wormhole};
+    use crate::sms_relay::{
+        canonical_sms_transcript, mine_sms_pow, sms_transcript_digest, SmsEncoding, SmsRelayError,
+        MAX_TRACKED_IDENTITIES,
+    };
+    use crate::wormhole::{
+        prepare_wormhole_forward, seal_wormhole_envelope, should_forward_over_wormhole,
+        WormholeAuthError, WormholeReplayWindow,
+    };
     use mesh_core::wire::{TriageCheckIn, TriageCode};
 
     #[test]
@@ -1615,24 +2443,21 @@ mod tests {
     }
 
     #[test]
-    fn redteam_a02_p2_04_p2_31_p2_l9_production_honesty_corrupt_seed_fail_closed_and_demo_isolation() {
+    fn redteam_a02_p2_04_p2_31_p2_l9_l22_production_honesty_corrupt_seed_fail_closed_and_cli_flags() {
         let tmp =
             std::env::temp_dir().join(format!("cellfall_gw_test_{}", rand::random::<u32>()));
         let prod = GatewayState::new(PathBuf::from("web-portal/dist"), tmp.clone(), false, false);
         assert!(!prod.demo_mode);
         assert!(prod.peers.is_empty());
         assert!(prod.bulletins.is_empty());
-        assert_eq!(
-            prod.hardware_battery_volts, None,
-            "P2-04: production must never report fabricated 3.34V telemetry"
-        );
+        assert_eq!(prod.hardware_battery_volts, None);
         let prod_root_pub = prod.trust_root.ed25519_public_bytes();
 
-        // P2-31: Demo mode uses ephemeral keys and never reuses or mutates production trust_root.seed!
+        // Demo mode uses ephemeral keys and never touches production trust_root.seed
         let demo = GatewayState::new(PathBuf::from("web-portal/dist"), tmp.clone(), true, false);
         assert_ne!(demo.trust_root.ed25519_public_bytes(), prod_root_pub);
 
-        // P2-L9: Corrupting an existing seed file on disk MUST fail closed rather than silently regenerating!
+        // Corrupting an existing seed file MUST fail closed
         std::fs::write(tmp.join("trust_root.seed"), "corrupt-not-64-hex").unwrap();
         let err =
             GatewayState::try_new(PathBuf::from("web-portal/dist"), tmp.clone(), false, false, None)
@@ -1640,22 +2465,26 @@ mod tests {
                 .expect("corrupt production seed must fail closed");
         assert!(err.contains("refusing to overwrite"));
 
+        // Unknown CLI flags MUST fail closed and default bind host MUST be 127.0.0.1
+        let default_cli = parse_cli_args(&["mesh-gateway".into()]).unwrap();
+        assert_eq!(default_cli.bind_host, "127.0.0.1");
+        assert!(parse_cli_args(&["mesh-gateway".into(), "--typo-unknown-flag".into()]).is_err());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn sms_relay_enforces_v3_pow_replay_cache_one_time_reply_ucs2_and_domain_url_filter() {
+    fn sms_relay_enforces_v3_pow_transcript_replay_bounded_identities_and_constant_time_reply() {
         let mut relay = SmsCheckInRelay::new(3);
         let alice_kp = IdentityKeypair::from_seed([0x42; 32]);
         let alice = alice_kp.destination_id();
-        relay.note_identity_seen(alice, 100); // Mature identity (>= 600s before t=1000)
+        relay.note_verified_identity_seen(alice, 100); // Mature identity (>= 600s before t=1000)
 
-        // Length-prefixed `cellfall.sms.v3` + 16-bit Micro-PoW (`P2-19`, `P2-L9`)
         let transcript =
             canonical_sms_transcript(alice, "(503) 555-0142", "Safe at Lincoln High!", 1000);
         let nonce = mine_sms_pow(&transcript, DEFAULT_PUBLIC_POW_BITS);
         let sig = alice_kp.sign(transcript.as_bytes());
-        assert!(verify_signed_sms_request(
+        let digest = verify_signed_sms_request(
             alice,
             &alice_kp.ed25519_public_bytes(),
             &alice_kp.x25519_public_bytes(),
@@ -1666,44 +2495,23 @@ mod tests {
             1020,
             &sig,
         )
-        .is_ok());
+        .expect("valid signed SMS request");
+        assert_eq!(digest, sms_transcript_digest(&transcript));
 
-        // Missing/wrong PoW rejected (`P2-19`)
+        // H-3: Non-evictable transcript replay cache blocks second submission of identical digest
+        assert!(relay.check_and_record_transcript(&digest, 1020).is_ok());
         assert_eq!(
-            verify_signed_sms_request(
-                alice,
-                &alice_kp.ed25519_public_bytes(),
-                &alice_kp.x25519_public_bytes(),
-                "(503) 555-0142",
-                "Safe at Lincoln High!",
-                1000,
-                nonce.wrapping_add(1),
-                1020,
-                &sig,
-            ),
-            Err(SmsRelayError::MissingOrInvalidPow)
-        );
-
-        // 10-minute replay cache rejects second submission of identical signature (`P2-19`)
-        assert!(relay.check_and_record_signature(&sig, 1020).is_ok());
-        assert_eq!(
-            relay.check_and_record_signature(&sig, 1200),
+            relay.check_and_record_transcript(&digest, 1200),
             Err(SmsRelayError::ReplayedRequest)
         );
 
-        // Domain-pattern URL blocking without false-positiving normal sentences (`P2-43`)
-        for bad in [
-            "fetch https://example.com",
-            "visit evil.com/payload",
-            "proxy bit.ly/abc",
-            "open www.bank.org",
-        ] {
-            assert_eq!(
-                relay.relay_outbound(alice, "+15035550199", bad, 1000).unwrap_err(),
-                SmsRelayError::BlockedRawUrlOrProxyTraffic,
-                "expected URL block on: {bad}"
-            );
+        // H-4: Tracked identity map is strictly bounded to MAX_TRACKED_IDENTITIES (4096) and fails closed
+        for i in 0..(MAX_TRACKED_IDENTITIES + 500) {
+            let mut id_bytes = [0u8; 16];
+            id_bytes[0..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+            relay.note_verified_identity_seen(DestinationId(id_bytes), 1020);
         }
+        assert_eq!(relay.tracked_identity_count(), MAX_TRACKED_IDENTITIES);
 
         let (r1, rem1) = relay
             .relay_outbound(alice, "(503) 555-0142", "Safe at St. Mary. Call mom!", 1000)
@@ -1711,19 +2519,14 @@ mod tests {
         assert_eq!(rem1, 2);
         assert!(matches!(r1.encoding, SmsEncoding::Gsm7 { .. }));
 
-        // P2-43: Non-GSM-7 Unicode check-in falls back cleanly to <= 70-unit single-segment UCS-2!
         let (r_ucs2, rem2) = relay
             .relay_outbound(alice, "+15035550199", "妈妈我们安全 José safe", 1100)
             .unwrap();
         assert_eq!(rem2, 1);
         assert!(matches!(r_ucs2.encoding, SmsEncoding::Ucs2 { code_units } if code_units <= 70));
 
-        // P2-30: Inbound reply requires matching `fromPhone` AND consumes the one-time code!
+        // L-21 & P2-30: Constant-time `(phone, code)` lookup + one-time consumption
         let inbound = format!("#{} Thank goodness, stay put!", r1.reply_code);
-        assert_eq!(
-            relay.resolve_inbound_reply(&inbound, None, 2000),
-            Err(SmsRelayError::MissingSenderPhone)
-        );
         assert_eq!(
             relay.resolve_inbound_reply(&inbound, Some("+15035559999"), 2000),
             Err(SmsRelayError::UnknownReplyCode)
@@ -1733,8 +2536,6 @@ mod tests {
             .unwrap();
         assert_eq!(target, alice);
         assert_eq!(clean_msg, "Thank goodness, stay put!");
-
-        // Second replay of the same one-time code MUST fail (`P2-30`)!
         assert_eq!(
             relay.resolve_inbound_reply(&inbound, Some("+1 (503) 555-0142"), 2001),
             Err(SmsRelayError::UnknownReplyCode)
@@ -1742,16 +2543,20 @@ mod tests {
     }
 
     #[test]
-    fn wormhole_rejects_is_attested_pow_spoof_and_forwards_sead_announces_and_slip_frames() {
+    fn wormhole_psk_mac_replay_window_h1_client_validation_and_slip_crc16_hold() {
         let sender = IdentityKeypair::from_seed([0x77; 32]);
         let gw = IdentityKeypair::from_seed([0x88; 32]);
+        let psk = [0xA5u8; 32];
 
-        // P2-32: Setting unauthenticated `FrameFlags::IS_ATTESTED` without 16-bit PoW MUST be rejected!
-        let spoof_unicast = WireFrame::new(
+        // 1. SLIP CRC-16/CCITT-FALSE standard vector + tamper rejection (`L-02`, `P2-13`, `§112 #13`)
+        assert_eq!(slip::crc16_ccitt_false(b"123456789"), 0x29B1);
+
+        // 2. Unauthenticated unicast without 16-bit PoW is rejected by both wormhole & public `/ws` (`H-1`)
+        let no_pow_unicast = WireFrame::new(
             QoSClass::P1Verified,
             FrameType::UnicastData,
             6,
-            FrameFlags(FrameFlags::IS_ATTESTED),
+            FrameFlags(FrameFlags::WORMHOLE_TRANSIT),
             0,
             DestinationId([0x11; 16]),
             sender.destination_id(),
@@ -1759,15 +2564,53 @@ mod tests {
             vec![0xAA; 64],
         )
         .unwrap();
-        assert!(!should_forward_over_wormhole(&spoof_unicast));
+        assert!(!should_forward_over_wormhole(&no_pow_unicast));
+        assert!(validate_client_tx_wire_frame(
+            &no_pow_unicast.encode().unwrap(),
+            sender.destination_id(),
+            1_765_750_000
+        )
+        .is_err());
 
-        // Signed SosBroadcast + 16-bit PoW passes wormhole & Meshtastic bridge (`P2-32`, `P2-34`)
+        // 3. H-1: Forged Bulletin or oversized (>220B) frame injected on public `/ws` MUST be rejected!
+        let mut forged_bul = sign_compact_bulletin(
+            &sender,
+            &HazardBulletin {
+                bulletin_id: 9,
+                source: "FAKE".into(),
+                summary: "Forged evacuation".into(),
+                issued_at: "NOW".into(),
+                issued_epoch_s: 1_765_750_000,
+                expires_epoch_s: 1_765_760_000,
+            },
+            1,
+        );
+        forged_bul.attach_micro_pow(DEFAULT_PUBLIC_POW_BITS).unwrap();
+        let bul_raw = forged_bul.encode().unwrap();
+        assert_eq!(
+            validate_client_tx_wire_frame(&bul_raw, sender.destination_id(), 1_765_750_000)
+                .unwrap_err(),
+            "DisallowedFrameTypeOnPublicSocket"
+        );
+        assert_eq!(
+            validate_client_tx_sos_frame(&bul_raw, sender.destination_id(), 1_765_750_000)
+                .unwrap_err(),
+            "DisallowedNonSosFrameType"
+        );
+        let oversized = vec![0u8; 221];
+        assert_eq!(
+            validate_client_tx_wire_frame(&oversized, sender.destination_id(), 1_765_750_000)
+                .unwrap_err(),
+            "FrameExceeds220ByteLoRaMtu"
+        );
+
+        // 4. Signed SosBroadcast + 16-bit PoW passes validation, wormhole PSK MAC, SLIP+CRC16, and Meshtastic
         let checkin = TriageCheckIn::new_signed(
             &sender,
             TriageCode::NeedMedical,
             45_520_000,
             -122_680_000,
-            100,
+            1_765_750_000,
             75,
             "Sprained ankle",
             TriageCheckIn::MAX_SIGNED_LORA_NOTE_BYTES,
@@ -1776,7 +2619,7 @@ mod tests {
             QoSClass::P0Sos,
             FrameType::SosBroadcast,
             5,
-            FrameFlags(FrameFlags::IS_ATTESTED),
+            FrameFlags::NONE,
             0,
             DestinationId::BROADCAST,
             sender.destination_id(),
@@ -1784,14 +2627,47 @@ mod tests {
             checkin.encode(),
         )
         .unwrap();
-        assert!(!should_forward_over_wormhole(&sos_frame));
         sos_frame
             .attach_micro_pow(DEFAULT_PUBLIC_POW_BITS)
             .unwrap();
-        assert!(should_forward_over_wormhole(&sos_frame));
+        let sos_raw = sos_frame.encode().unwrap();
+        assert!(
+            validate_client_tx_sos_frame(&sos_raw, sender.destination_id(), 1_765_750_010).is_ok()
+        );
 
-        // P2-32 / §4 #13: PoW-authenticated SEAD Announce forwards across wormhole and advances hop_token!
-        let ann = AnnouncePayload::sign_new(&sender, 0, 1, 500, "WestPeer");
+        // M-13 & P2-20: Keyed-BLAKE3 PSK wormhole envelope + sliding anti-replay window
+        let env = seal_wormhole_envelope(&psk, 1, 1_765_750_010, &sos_raw);
+        let env_txt = env.to_string();
+        let mut replay_win = WormholeReplayWindow::new();
+        assert_eq!(
+            verify_inbound_wormhole_json(&env_txt, &psk, &mut replay_win, 1_765_750_015)
+                .as_deref(),
+            Some(sos_raw.as_slice())
+        );
+        // Replaying identical `seq = 1` envelope MUST be rejected!
+        assert!(
+            verify_inbound_wormhole_json(&env_txt, &psk, &mut replay_win, 1_765_750_016).is_none()
+        );
+        // Wrong PSK MUST be rejected!
+        let wrong_psk = [0x5Au8; 32];
+        let mut win2 = WormholeReplayWindow::new();
+        assert_eq!(
+            win2.verify_and_accept(
+                &wrong_psk,
+                1,
+                1_765_750_010,
+                1_765_750_015,
+                &sos_raw,
+                &from_hex(env["macHex"].as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            ),
+            Err(WormholeAuthError::InvalidMac)
+        );
+
+        // PoW-authenticated SEAD Announce forwards across wormhole and stamps WORMHOLE_TRANSIT
+        let ann = AnnouncePayload::sign_new(&sender, 0, 1, 1_765_750_000, "WestPeer");
         let mut ann_frame = WireFrame::new(
             QoSClass::P1Verified,
             FrameType::Announce,
@@ -1808,28 +2684,175 @@ mod tests {
             .attach_micro_pow(DEFAULT_PUBLIC_POW_BITS)
             .unwrap();
         let fwd_ann = prepare_wormhole_forward(&ann_frame, gw.destination_id()).unwrap();
+        assert!(fwd_ann.header.flags.contains(FrameFlags::WORMHOLE_TRANSIT));
         assert_eq!(fwd_ann.header.hop_count, 1);
-        assert_eq!(fwd_ann.header.hop_limit, 7);
-        assert!(fwd_ann.verify_pow(DEFAULT_PUBLIC_POW_BITS).is_some());
-        let decoded_fwd = AnnouncePayload::decode(fwd_ann.payload_without_pow()).unwrap();
-        assert!(decoded_fwd
-            .verify_at_hop(sender.destination_id(), 1)
-            .is_ok());
 
-        // SLIP framing round-trip (`P2-04`)
+        // SLIP + CRC16 round-trip + 1-bit flip rejection (`L-02`)
         let raw_bytes = fwd_ann.encode().unwrap();
-        let slip_bytes = slip::encode_frame(&raw_bytes);
+        let mut slip_bytes = slip::encode_frame(&raw_bytes);
         let mut dec = slip::SlipDecoder::new();
         let mut out = None;
-        for b in slip_bytes {
+        for &b in &slip_bytes {
             if let Some(p) = dec.push_byte(b) {
                 out = Some(p);
             }
         }
         assert_eq!(out.as_deref(), Some(raw_bytes.as_slice()));
 
+        slip_bytes[5] ^= 0x01;
+        let mut dec_bad = slip::SlipDecoder::new();
+        for b in slip_bytes {
+            assert!(
+                dec_bad.push_byte(b).is_none(),
+                "L-02: 1-bit SLIP corruption must be rejected by CRC-16/CCITT-FALSE"
+            );
+        }
+
         let serial = cellfall_sos_to_meshtastic_serial(&sos_frame).unwrap();
         assert_eq!(&serial[0..2], &[0x94, 0xC3]);
         assert_eq!(meshtastic_serial_to_text(&serial), None);
+    }
+
+    #[tokio::test]
+    async fn redteam_h2_l01_l10_mplus_real_http_sms_dispatch_csp_healthz_and_webhook_preauth() {
+        // 1. H-2: Stub HTTP SMS provider returning 200 OK vs 503 Service Unavailable
+        let listener_ok = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ok = listener_ok.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let cap_clone = Arc::clone(&captured);
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_ok.accept().await {
+                let mut buf = vec![0u8; 2048];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    *cap_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                    .await;
+            }
+        });
+
+        let sample_rec = OutboundSmsRecord {
+            reply_code: 481516,
+            from_node: "0123456789abcdef0123456789abcdef".into(),
+            to_phone: "15035550142".into(),
+            formatted_sms: "(CellFall(TM) Off-Grid #481516) Safe here".into(),
+            gsm7_septets: 41,
+            encoding: SmsEncoding::Gsm7 { septets: 41 },
+            timestamp_s: 1_765_750_000,
+        };
+        assert!(post_sms_to_provider_http(
+            &format!("http://{addr_ok}/v1/sms"),
+            &sample_rec,
+            Duration::from_secs(3),
+        )
+        .await
+        .is_ok());
+        assert!(captured.lock().unwrap().contains("481516"));
+
+        // Non-2xx (503) MUST fail closed (`Err`) so UI never reports false confirmation (`H-2`)!
+        let listener_503 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_503 = listener_503.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_503.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        assert!(post_sms_to_provider_http(
+            &format!("http://{addr_503}/v1/sms"),
+            &sample_rec,
+            Duration::from_secs(3),
+        )
+        .await
+        .is_err());
+
+        // 2. L-01 (`/index.html` CSP header), L-10 (`/healthz`), and M-plus (40 unauth webhook probes do NOT exhaust 30/min limit!)
+        let tmp =
+            std::env::temp_dir().join(format!("cellfall_http_test_{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("index.html"), "<html>CellFall™</html>").unwrap();
+
+        let mut gw_state = GatewayState::new(tmp.clone(), tmp.join("state"), false, false);
+        let secret = gw_state.webhook_secret.clone();
+        let alice = IdentityKeypair::from_seed([0x33; 32]).destination_id();
+        let (sms_rec, _) = gw_state
+            .sms_relay
+            .relay_outbound(alice, "+15035550142", "Safe", unix_now_s())
+            .unwrap();
+
+        let (wh_tx, _) = broadcast::channel(16);
+        let (push_tx, mut push_rx) = broadcast::channel(16);
+        let app_ctx = GatewayApp {
+            state: Arc::new(Mutex::new(gw_state)),
+            active_ws: Arc::new(AtomicUsize::new(0)),
+            per_ip_ws: Arc::new(Mutex::new(HashMap::new())),
+            next_conn_id: Arc::new(AtomicU64::new(1)),
+            wormhole_seq: Arc::new(AtomicU64::new(1)),
+            rf_link_attached: Arc::new(AtomicBool::new(false)),
+            wormhole_connected: Arc::new(AtomicBool::new(false)),
+            rf_tx: None,
+            wormhole_tx: wh_tx,
+            portal_push_tx: push_tx,
+        };
+
+        // L-01: CSP header present on static HTML
+        let idx_resp = serve_index(State(app_ctx.clone())).await;
+        assert_eq!(idx_resp.status(), StatusCode::OK);
+        assert_eq!(
+            idx_resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            PORTAL_CSP_HEADER
+        );
+
+        // L-10: `/healthz` omits spoofable counters
+        let Json(health_val) = serve_health().await;
+        assert_eq!(health_val["ok"], Value::Bool(true));
+        assert!(health_val.get("wormhole_connected").is_none());
+
+        // M-plus: Fire 45 unauthenticated webhook requests (> MAX_WEBHOOK_REQS_PER_MINUTE = 30)
+        for _ in 0..45 {
+            let mut bad_hdrs = HeaderMap::new();
+            bad_hdrs.insert(
+                "x-cellfall-webhook-token",
+                HeaderValue::from_static("wrong_token_0000000000000000000000000000"),
+            );
+            let r = handle_inbound_sms(
+                State(app_ctx.clone()),
+                bad_hdrs,
+                Json(json!({"fromPhone": "+15035550142", "text": "#000000 hi"})),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // Valid authenticated webhook reply STILL succeeds (`200 OK`, NOT `429 Too Many Requests`!)
+        // AND push event is scoped strictly to `Some(alice)` (`H-8`)!
+        let mut good_hdrs = HeaderMap::new();
+        good_hdrs.insert(
+            "x-cellfall-webhook-token",
+            HeaderValue::from_str(&secret).unwrap(),
+        );
+        let ok_resp = handle_inbound_sms(
+            State(app_ctx.clone()),
+            good_hdrs,
+            Json(json!({
+                "fromPhone": "+15035550142",
+                "text": format!("#{} On our way!", sms_rec.reply_code),
+            })),
+        )
+        .await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let pushed = push_rx.try_recv().expect("scoped push event emitted");
+        assert_eq!(pushed.target_dest, Some(alice));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

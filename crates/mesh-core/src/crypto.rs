@@ -6,13 +6,17 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
-use crate::wire::{DestinationId, WireError};
+use crate::wire::{sanitize_mesh_text, validate_safe_mesh_text, DestinationId, WireError};
+use crate::wordlist2048::RECOVERY_WORDLIST_2048;
 
 /// Default 16-bit BLAKE3 micro-Proof-of-Work required on frames from unverified sources.
 pub const DEFAULT_PUBLIC_POW_BITS: u8 = 16;
 
-/// Number of words in a `96-bit` (`12-byte`) salted memory-hard Captive-Portal transfer phrase (`A-03`).
+/// Number of words in a `96-bit` (`12-byte`) salted memory-hard Captive-Portal transfer/pairing phrase (`A-03`).
 pub const TRANSFER_PHRASE_WORDS: usize = 12;
+
+/// Number of words in a lossless `264-bit` (`256-bit` master seed + `8-bit` BLAKE3 checksum) 1:1 recovery phrase (`P2-33`, `M-03`).
+pub const RECOVERY_PHRASE_24_WORDS: usize = 24;
 
 /// Memory-hard `#![no_std]` Balloon-style mixing parameters (`32 KiB` = `1024 x 32B` blocks, `8` passes = `8,192` dependent mixes).
 const BALLOON_BLOCKS: usize = 1024;
@@ -175,6 +179,99 @@ impl IdentityKeypair {
         Ok(Self::from_seed(seed))
     }
 
+    /// Encodes a `32-byte` (`256-bit`) master seed losslessly into a `24-word` (`24 x 11 = 264-bit`)
+    /// recovery phrase (`256-bit` seed + `8-bit` `BLAKE3("cellfall.seed24.chk.v2" || seed)[0]` checksum, `P2-33`, `M-03`).
+    pub fn encode_recovery_phrase_24(seed: &[u8; 32]) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(b"cellfall.seed24.chk.v2");
+        h.update(seed);
+        let chk = h.finalize().as_bytes()[0];
+
+        let mut buf = [0u8; 33];
+        buf[0..32].copy_from_slice(seed);
+        buf[32] = chk;
+
+        let mut out = String::with_capacity(192);
+        for word_idx in 0..RECOVERY_PHRASE_24_WORDS {
+            let bit_offset = word_idx * 11;
+            let mut acc: u16 = 0;
+            for b in 0..11 {
+                let pos = bit_offset + b;
+                let byte_val = buf[pos >> 3];
+                let bit_val = (byte_val >> (7 - (pos & 7))) & 1;
+                acc = (acc << 1) | (bit_val as u16);
+            }
+            if word_idx > 0 {
+                out.push('-');
+            }
+            out.push_str(RECOVERY_WORDLIST_2048[(acc & 0x07FF) as usize]);
+        }
+        buf.fill(0);
+        out
+    }
+
+    /// Decodes and verifies a `24-word` (`264-bit`) recovery phrase back into the exact `32-byte` (`256-bit`) master seed (`1:1`).
+    pub fn decode_recovery_phrase_24(phrase: &str) -> Result<[u8; 32], CryptoError> {
+        let mut indices = [0u16; RECOVERY_PHRASE_24_WORDS];
+        let mut count = 0usize;
+        for token in phrase.split(|c: char| c.is_whitespace() || c == '-') {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if count >= RECOVERY_PHRASE_24_WORDS {
+                return Err(CryptoError::InvalidSeedPhrase);
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let idx = RECOVERY_WORDLIST_2048
+                .binary_search(&lower.as_str())
+                .map_err(|_| CryptoError::InvalidSeedPhrase)?;
+            indices[count] = idx as u16;
+            count += 1;
+        }
+        if count != RECOVERY_PHRASE_24_WORDS {
+            return Err(CryptoError::InvalidSeedPhrase);
+        }
+
+        let mut buf = [0u8; 33];
+        for (word_idx, &val) in indices.iter().enumerate() {
+            let bit_offset = word_idx * 11;
+            for b in 0..11 {
+                let bit_val = ((val >> (10 - b)) & 1) as u8;
+                let pos = bit_offset + b;
+                buf[pos >> 3] |= bit_val << (7 - (pos & 7));
+            }
+        }
+        indices.fill(0);
+
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&buf[0..32]);
+        let actual_chk = buf[32];
+        buf.fill(0);
+
+        let mut h = blake3::Hasher::new();
+        h.update(b"cellfall.seed24.chk.v2");
+        h.update(&seed);
+        let expected_chk = h.finalize().as_bytes()[0];
+
+        if actual_chk.ct_eq(&expected_chk).unwrap_u8() != 1 {
+            seed.fill(0);
+            return Err(CryptoError::InvalidSeedPhrase);
+        }
+        Ok(seed)
+    }
+
+    /// Exports this identity's exact `256-bit` master seed as a lossless 24-word recovery phrase (`1:1`).
+    pub fn to_recovery_phrase_24(&self) -> String {
+        Self::encode_recovery_phrase_24(&self.master_seed)
+    }
+
+    /// Restores an `IdentityKeypair` `1:1` from a 24-word (`256-bit` + `8-bit` BLAKE3 checksum) recovery phrase.
+    pub fn from_recovery_phrase_24(phrase: &str) -> Result<Self, CryptoError> {
+        let seed = Self::decode_recovery_phrase_24(phrase)?;
+        Ok(Self::from_seed(seed))
+    }
+
     pub const fn master_seed(&self) -> &[u8; 32] {
         &self.master_seed
     }
@@ -256,11 +353,8 @@ impl AnnouncePayload {
         timestamp_s: u32,
         alias: &str,
     ) -> Self {
-        let mut trimmed_len = alias.len().min(Self::MAX_ALIAS_BYTES);
-        while trimmed_len > 0 && !alias.is_char_boundary(trimmed_len) {
-            trimmed_len -= 1;
-        }
-        let clean_alias = &alias[..trimmed_len];
+        let sanitized_alias = sanitize_mesh_text(alias, Self::MAX_ALIAS_BYTES);
+        let clean_alias = sanitized_alias.as_str();
         let ed25519_pub = id.ed25519_public_bytes();
         let x25519_pub = id.x25519_public_bytes();
         let source = id.destination_id();
@@ -297,7 +391,7 @@ impl AnnouncePayload {
             announce_seq,
             timestamp_s,
             hop_anchor,
-            alias: String::from(clean_alias),
+            alias: sanitized_alias,
             signature,
             hop_token,
         }
@@ -326,6 +420,46 @@ impl AnnouncePayload {
         v
     }
 
+    /// 128-bit BLAKE3 digest over the full signed tuple `(ed25519_pub, x25519_pub, capabilities, announce_seq, timestamp_s, hop_anchor, alias, signature)`
+    /// allowing constrained routers to skip redundant `Ed25519` scalar multiplications when the identical already-verified
+    /// `Announce` arrives over an alternate multi-hop path (verifying only the SEAD `hop_token -> hop_anchor` chain).
+    pub fn verified_tuple_digest(&self) -> [u8; 16] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"cellfall.ann.tuple.v2");
+        h.update(&self.ed25519_pub);
+        h.update(&self.x25519_pub);
+        h.update(&[self.capabilities]);
+        h.update(&self.announce_seq.to_be_bytes());
+        h.update(&self.timestamp_s.to_be_bytes());
+        h.update(&self.hop_anchor);
+        h.update(&(self.alias.len() as u8).to_be_bytes());
+        h.update(self.alias.as_bytes());
+        h.update(&self.signature);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+        out
+    }
+
+    /// Verifies strictly the SEAD per-hop hash chain `hop_token -> hop_anchor` in `(15 - hop_count)` steps (`P2-14`).
+    pub fn verify_sead_chain_only(
+        &self,
+        claimed_source: DestinationId,
+        hop_count: u8,
+    ) -> Result<(), CryptoError> {
+        if hop_count > Self::MAX_HOP_CHAIN_DEPTH {
+            return Err(CryptoError::HopChainVerificationFailed);
+        }
+        let remaining_steps = Self::MAX_HOP_CHAIN_DEPTH - hop_count;
+        let mut cur = self.hop_token;
+        for _ in 0..remaining_steps {
+            cur = Self::step_hop_token(claimed_source, self.announce_seq, &cur);
+        }
+        if cur.ct_eq(&self.hop_anchor).unwrap_u8() != 1 {
+            return Err(CryptoError::HopChainVerificationFailed);
+        }
+        Ok(())
+    }
+
     /// Verifies `Ed25519` signature AND verifies that `hop_token` hashes in `(15 - hop_count)` steps to `hop_anchor` (`P2-14`).
     pub fn verify_at_hop(
         &self,
@@ -334,6 +468,9 @@ impl AnnouncePayload {
     ) -> Result<(), CryptoError> {
         if hop_count > Self::MAX_HOP_CHAIN_DEPTH {
             return Err(CryptoError::HopChainVerificationFailed);
+        }
+        if !validate_safe_mesh_text(&self.alias) {
+            return Err(CryptoError::MalformedEnvelope);
         }
         let derived = compute_destination_id(&self.ed25519_pub, &self.x25519_pub);
         if derived != claimed_source {
@@ -354,15 +491,7 @@ impl AnnouncePayload {
         vk.verify(&body, &sig)
             .map_err(|_| CryptoError::SignatureVerificationFailed)?;
 
-        let remaining_steps = Self::MAX_HOP_CHAIN_DEPTH - hop_count;
-        let mut cur = self.hop_token;
-        for _ in 0..remaining_steps {
-            cur = Self::step_hop_token(claimed_source, self.announce_seq, &cur);
-        }
-        if cur.ct_eq(&self.hop_anchor).unwrap_u8() != 1 {
-            return Err(CryptoError::HopChainVerificationFailed);
-        }
-        Ok(())
+        self.verify_sead_chain_only(claimed_source, hop_count)
     }
 
     pub fn verify(&self, claimed_source: DestinationId) -> Result<(), CryptoError> {
@@ -429,6 +558,9 @@ impl AnnouncePayload {
         }
         let alias_str = core::str::from_utf8(&buf[82..82 + alias_len])
             .map_err(|_| WireError::MalformedPayload)?;
+        if !validate_safe_mesh_text(alias_str) {
+            return Err(WireError::MalformedPayload);
+        }
         let sig_start = 82 + alias_len;
         let mut signature = [0u8; 64];
         signature.copy_from_slice(&buf[sig_start..sig_start + 64]);
@@ -444,6 +576,148 @@ impl AnnouncePayload {
             alias: String::from(alias_str),
             signature,
             hop_token,
+        })
+    }
+}
+
+/// Strictly 1-hop `36-byte` neighbor proximity challenge defeating same-distance `hop_count = 0`
+/// `Announce` wormhole/replay attacks (`C-1`, `§ 112(a) #3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NeighborChallengePayload {
+    pub nonce: [u8; 16],
+    pub challenger_id: DestinationId,
+    pub timestamp_s: u32,
+}
+
+impl NeighborChallengePayload {
+    pub const LEN: usize = 36;
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::LEN);
+        out.extend_from_slice(&self.nonce);
+        out.extend_from_slice(&self.challenger_id.0);
+        out.extend_from_slice(&self.timestamp_s.to_be_bytes());
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, WireError> {
+        if buf.len() != Self::LEN {
+            return Err(WireError::MalformedPayload);
+        }
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&buf[0..16]);
+        let mut cid = [0u8; 16];
+        cid.copy_from_slice(&buf[16..32]);
+        let timestamp_s = u32::from_be_bytes([buf[32], buf[33], buf[34], buf[35]]);
+        Ok(Self {
+            nonce,
+            challenger_id: DestinationId(cid),
+            timestamp_s,
+        })
+    }
+}
+
+/// Strictly 1-hop `164-byte` Ed25519-signed neighbor proximity response (`48 + 164 = 212 B <= 220 B` LoRa MTU)
+/// binding `nonce || challenger_id || rx_timestamp_s` (`C-1`, `§ 112(a) #3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeighborResponsePayload {
+    pub nonce: [u8; 16],
+    pub challenger_id: DestinationId,
+    pub rx_timestamp_s: u32,
+    pub ed25519_pub: [u8; 32],
+    pub x25519_pub: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+impl NeighborResponsePayload {
+    pub const LEN: usize = 16 + 16 + 4 + 32 + 32 + 64; // 164 bytes
+
+    fn signing_body(
+        nonce: &[u8; 16],
+        challenger_id: DestinationId,
+        rx_timestamp_s: u32,
+    ) -> [u8; 56] {
+        let mut out = [0u8; 56];
+        out[0..20].copy_from_slice(b"cellfall.nbr.resp.v2");
+        out[20..36].copy_from_slice(nonce);
+        out[36..52].copy_from_slice(&challenger_id.0);
+        out[52..56].copy_from_slice(&rx_timestamp_s.to_be_bytes());
+        out
+    }
+
+    pub fn sign_new(
+        responder: &IdentityKeypair,
+        challenge: &NeighborChallengePayload,
+        rx_timestamp_s: u32,
+    ) -> Self {
+        let body = Self::signing_body(&challenge.nonce, challenge.challenger_id, rx_timestamp_s);
+        let signature = responder.sign(&body);
+        Self {
+            nonce: challenge.nonce,
+            challenger_id: challenge.challenger_id,
+            rx_timestamp_s,
+            ed25519_pub: responder.ed25519_public_bytes(),
+            x25519_pub: responder.x25519_public_bytes(),
+            signature,
+        }
+    }
+
+    pub fn verify(
+        &self,
+        expected_responder: DestinationId,
+        expected_nonce: &[u8; 16],
+        local_challenger: DestinationId,
+    ) -> Result<(), CryptoError> {
+        if self.nonce.ct_eq(expected_nonce).unwrap_u8() != 1
+            || self.challenger_id.0.ct_eq(&local_challenger.0).unwrap_u8() != 1
+        {
+            return Err(CryptoError::SignatureVerificationFailed);
+        }
+        let derived = compute_destination_id(&self.ed25519_pub, &self.x25519_pub);
+        if derived != expected_responder {
+            return Err(CryptoError::InvalidPublicKey);
+        }
+        let vk = VerifyingKey::from_bytes(&self.ed25519_pub)
+            .map_err(|_| CryptoError::InvalidPublicKey)?;
+        let sig = Signature::from_bytes(&self.signature);
+        let body = Self::signing_body(&self.nonce, self.challenger_id, self.rx_timestamp_s);
+        vk.verify(&body, &sig)
+            .map_err(|_| CryptoError::SignatureVerificationFailed)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::LEN);
+        out.extend_from_slice(&self.nonce);
+        out.extend_from_slice(&self.challenger_id.0);
+        out.extend_from_slice(&self.rx_timestamp_s.to_be_bytes());
+        out.extend_from_slice(&self.ed25519_pub);
+        out.extend_from_slice(&self.x25519_pub);
+        out.extend_from_slice(&self.signature);
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, WireError> {
+        if buf.len() != Self::LEN {
+            return Err(WireError::MalformedPayload);
+        }
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&buf[0..16]);
+        let mut cid = [0u8; 16];
+        cid.copy_from_slice(&buf[16..32]);
+        let rx_timestamp_s = u32::from_be_bytes([buf[32], buf[33], buf[34], buf[35]]);
+        let mut ed25519_pub = [0u8; 32];
+        ed25519_pub.copy_from_slice(&buf[36..68]);
+        let mut x25519_pub = [0u8; 32];
+        x25519_pub.copy_from_slice(&buf[68..100]);
+        let mut signature = [0u8; 64];
+        signature.copy_from_slice(&buf[100..164]);
+        Ok(Self {
+            nonce,
+            challenger_id: DestinationId(cid),
+            rx_timestamp_s,
+            ed25519_pub,
+            x25519_pub,
+            signature,
         })
     }
 }
@@ -936,9 +1210,18 @@ pub fn solve_micro_pow(context: &[u8], difficulty_bits: u8) -> u32 {
     if difficulty_bits == 0 {
         return 0;
     }
+    let req = difficulty_bits as u32;
+    let mut base = blake3::Hasher::new();
+    base.update(b"cellfall.pow.v2");
+    base.update(context);
     let mut nonce = 0u32;
     loop {
-        if verify_micro_pow(context, nonce, difficulty_bits) {
+        let mut h = base.clone();
+        h.update(&nonce.to_be_bytes());
+        let digest = h.finalize();
+        let bytes = digest.as_bytes();
+        let word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if word.leading_zeros() >= req {
             return nonce;
         }
         nonce = nonce.wrapping_add(1);

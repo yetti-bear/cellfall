@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
+  <div id="a11y-live-region" class="sr-only" aria-live="assertive" aria-atomic="true"></div>
   <header class="topbar">
     <div class="brand-wrap">
       <span class="status-circle" id="ws-dot"></span>
@@ -75,12 +76,15 @@
         </button>
       </div>
 
-      <!-- 2-Step Accidental-Tap Confirmation Panel (Active in Senior-First Mode or when 2-Step SOS Guard is enabled) -->
-      <div id="help-confirm-panel" class="confirm-box hidden">
+      <!-- 2-Step Accidental-Tap Confirmation Panel (Active by default when 2-Step SOS Guard is enabled, M-14) -->
+      <div id="help-confirm-panel" class="confirm-box hidden" role="region" aria-labelledby="confirm-prompt-title">
         <strong id="confirm-prompt-title">Please confirm your emergency alert (prevents accidental taps):</strong>
         <div class="confirm-actions">
           <button id="btn-confirm-medical" class="btn-danger-confirm" type="button">
             Send Urgent Medical SOS
+          </button>
+          <button id="btn-confirm-hazard" type="button">
+            Send Hazard / Road Blocked Alert
           </button>
           <button id="btn-confirm-supplies" type="button">
             Need Medicine, Water, or Check-In
@@ -173,7 +177,7 @@
       </div>
 
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
-        <strong style="font-size:0.84rem;">12-Word Transfer Phrase (Balloon-32KiB):</strong>
+        <strong style="font-size:0.84rem;">24-Word Recovery Phrase (256-bit + BLAKE3 Checksum):</strong>
         <code id="quick-seed-display" style="font-family:var(--mono);font-size:0.8rem;padding:5px 9px;background:var(--card);border:1px solid var(--border);border-radius:6px;">loading...</code>
         <button id="btn-copy-seed" class="btn-utility" type="button">Copy</button>
         <button id="btn-restore-seed" class="btn-utility" type="button">Restore</button>
@@ -196,7 +200,7 @@
     </section>
   </main>
 
-  <!-- SETTINGS MODAL: Houses Senior-First Mode Master Toggle + Granular Accessibility Settings -->
+  <!-- SETTINGS MODAL: Houses Senior-First Mode Master Toggle + Granular Accessibility & PBKDF2 Vault Settings -->
   <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
     <div class="modal-card">
       <div class="modal-header">
@@ -241,6 +245,21 @@
           <input id="chk-read-aloud" type="checkbox" />
           <span>Show 🔊 Read Aloud buttons on messages &amp; bulletins</span>
         </label>
+
+        <div style="padding-top:8px;border-top:1px solid var(--border);">
+          <strong style="font-size:0.86rem;display:block;margin-bottom:4px;">Passphrase Vault (PBKDF2-SHA256 210k + AES-256-GCM)</strong>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <input id="vault-passphrase-input" type="password" minlength="8" autocomplete="current-password"
+              placeholder="Passphrase (min 8 chars)..." aria-label="Identity vault passphrase"
+              style="flex:1;min-width:170px;min-height:38px;padding:6px 10px;font-size:0.84rem;" />
+            <button id="btn-save-vault" class="btn-utility" type="button">Seal Vault</button>
+            <button id="btn-unlock-vault" class="btn-utility" type="button">Unlock</button>
+            <button id="btn-clear-vault" class="btn-utility" type="button">Clear</button>
+          </div>
+          <div id="vault-status-msg" role="status" style="font-size:0.78rem;color:var(--muted);margin-top:4px;">
+            Session-only identity active (never persisted unencrypted).
+          </div>
+        </div>
 
         <div style="padding-top:8px;border-top:1px solid var(--border);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
           <span style="font-size:0.8rem;color:var(--muted);">Setting up a phone for an older family member?</span>

@@ -12,15 +12,18 @@
   const LEGACY_TRANSFER_PHRASE_KEY = "cellfall_transfer_phrase_v2";
   const PINNED_TRUST_ROOT_KEY = "cellfall_pinned_trust_root_v3";
   const PINNED_GATEWAY_KEY = "cellfall_pinned_gateway_ed_v3";
+  const PINNED_PEERS_STORAGE_KEY = "cellfall_pinned_peers_v4";
   const USER_SMS_CONTACTS_KEY = "cellfall_user_sms_contacts_v1";
   const IDB_NAME = "cellfall_portal_v3";
   const IDB_VERSION = 1;
+  const PBKDF2_ITERATIONS = 210000;
+  const MAX_PINNED_PEERS = 256;
 
   const defaultSettings = {
     seniorMode: false,
     textSize: "standard",
     theme: "modern-dark",
-    sosConfirm: false,
+    sosConfirm: true,
     readAloud: false,
     displayName: "Household Node",
   };
@@ -29,9 +32,9 @@
     wasm: null,
     mem: null,
     idb: null,
-    vaultCryptoKey: null,
     defaultPowBits: 16,
     wireHeaderLen: 48,
+    deliveryAckLen: 152,
     seed32: new Uint8Array(32),
     destHex: "",
     edPub: new Uint8Array(32),
@@ -42,7 +45,9 @@
     pinnedGatewayEdPub: null,
     ephemeralDemoTrustRootEdPub: null,
     ephemeralDemoGatewayEdPub: null,
-    pinnedPeerKeys: new Map(), // destHex -> { x25519Hex, ed25519Hex, verified }
+    pinnedPeerKeys: new Map(), // destHex -> { x25519Hex, ed25519Hex, verified, pinnedAtS }
+    lastModalTrigger: null,
+    lastConfirmTrigger: null,
     demoMode: false,
     rfLinkAttached: false,
     wormholeConnected: false,
@@ -65,6 +70,15 @@
     settings: { ...defaultSettings },
   };
 
+  function announceA11y(message) {
+    const live = document.getElementById("a11y-live-region");
+    if (!live || !message) return;
+    live.textContent = "";
+    setTimeout(() => {
+      live.textContent = String(message);
+    }, 20);
+  }
+
   function currentBrowserDay() {
     // P2-11: Always compute certificate validity day from local browser clock, never untrusted server JSON!
     return Math.floor(Date.now() / 86400000) & 0xffff;
@@ -85,7 +99,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // IndexedDB Non-Extractable WebCrypto Identity Vault (`P2-37`) & Outbox (`P2-13`)
+  // IndexedDB Session-Default + Optional PBKDF2-SHA256 (210k) AES-256-GCM Vault (`H-6`, `P2-22`)
   // ---------------------------------------------------------------------------
 
   function openPortalDb() {
@@ -171,92 +185,233 @@
     });
   }
 
-  async function ensureVaultKey() {
-    if (state.vaultCryptoKey) return state.vaultCryptoKey;
-    if (!window.crypto || !window.crypto.subtle || !state.idb) return null;
+  function setVaultStatus(msg, colorVar) {
+    const el = document.getElementById("vault-status-msg");
+    if (!el) return;
+    el.style.color = colorVar || "var(--muted)";
+    el.textContent = msg;
+    announceA11y(msg);
+  }
+
+  async function purgeLegacyUnencryptedRecords() {
+    // H-6: Never retain plaintext seeds or co-located wrapping keys in IndexedDB or localStorage!
     try {
-      const existing = await idbGet("vault", "aes_wrapping_key");
-      if (existing) {
-        state.vaultCryptoKey = existing;
-        return existing;
-      }
-      // P2-37: `extractable = false` prevents XSS from exporting the wrapping key!
-      const generated = await crypto.subtle.generateKey(
-        { name: "AES-GCM", length: 256 },
-        false,
-        ["encrypt", "decrypt"]
+      localStorage.removeItem(LEGACY_DEVICE_SEED_KEY);
+      localStorage.removeItem(LEGACY_TRANSFER_PHRASE_KEY);
+    } catch (_) {}
+    if (state.idb) {
+      await idbDelete("vault", "identity_record");
+      await idbDelete("vault", "aes_wrapping_key");
+    }
+  }
+
+  async function derivePassphraseAesKey(passphrase, saltBytes) {
+    const baseKey = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(passphrase),
+      "PBKDF2",
+      false,
+      ["deriveKey"]
+    );
+    return crypto.subtle.deriveKey(
+      {
+        name: "PBKDF2",
+        salt: saltBytes,
+        iterations: PBKDF2_ITERATIONS,
+        hash: "SHA-256",
+      },
+      baseKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+  }
+
+  async function saveIdentityToPassphraseVault(passphrase) {
+    if (!window.crypto || !window.crypto.subtle || !state.idb) {
+      setVaultStatus(
+        "Refused to persist: WebCrypto SubtleCrypto unavailable over insecure HTTP (keeping session-only identity).",
+        "var(--amber)"
       );
-      await idbPut("vault", generated, "aes_wrapping_key");
-      state.vaultCryptoKey = generated;
-      return generated;
-    } catch (_) {
-      return null;
+      return false;
     }
-  }
-
-  async function persistSealedIdentity(seedHex, transferPhrase) {
-    const payloadJson = JSON.stringify({ seedHex, transferPhrase });
-    const key = await ensureVaultKey();
-    if (key && state.idb) {
-      try {
-        const iv = new Uint8Array(12);
-        crypto.getRandomValues(iv);
-        const ct = await crypto.subtle.encrypt(
-          { name: "AES-GCM", iv },
-          key,
-          new TextEncoder().encode(payloadJson)
+    if (!passphrase || passphrase.length < 8) {
+      setVaultStatus("Vault passphrase must be at least 8 characters.", "var(--amber)");
+      return false;
+    }
+    try {
+      const salt = new Uint8Array(16);
+      const iv = new Uint8Array(12);
+      crypto.getRandomValues(salt);
+      crypto.getRandomValues(iv);
+      const aesKey = await derivePassphraseAesKey(passphrase, salt);
+      const payloadJson = JSON.stringify({
+        seedHex: bytesToHex(state.seed32),
+        transferPhrase: state.transferPhrase,
+      });
+      const ct = await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv },
+        aesKey,
+        new TextEncoder().encode(payloadJson)
+      );
+      const ok = await idbPut(
+        "vault",
+        {
+          v: 2,
+          kdf: "PBKDF2-SHA256",
+          iterations: PBKDF2_ITERATIONS,
+          salt,
+          iv,
+          ct: new Uint8Array(ct),
+        },
+        "passphrase_vault_v2"
+      );
+      if (ok) {
+        setVaultStatus(
+          "✓ Identity sealed in PBKDF2-SHA256 (210,000 iter) AES-256-GCM vault (passphrase never stored).",
+          "var(--green)"
         );
-        await idbPut("vault", { wrapped: true, iv, ct: new Uint8Array(ct) }, "identity_record");
-        try {
-          localStorage.removeItem(LEGACY_DEVICE_SEED_KEY);
-          localStorage.removeItem(LEGACY_TRANSFER_PHRASE_KEY);
-        } catch (_) {}
-        return;
-      } catch (_) {}
-    }
-    if (state.idb) {
-      await idbPut("vault", { wrapped: false, seedHex, transferPhrase }, "identity_record");
-      try {
-        localStorage.removeItem(LEGACY_DEVICE_SEED_KEY);
-        localStorage.removeItem(LEGACY_TRANSFER_PHRASE_KEY);
-      } catch (_) {}
+      }
+      return ok;
+    } catch (_) {
+      setVaultStatus("Failed sealing PBKDF2 identity vault.", "var(--red)");
+      return false;
     }
   }
 
-  async function loadSealedIdentity() {
+  async function unlockIdentityFromPassphraseVault(passphrase) {
+    if (!window.crypto || !window.crypto.subtle || !state.idb) {
+      setVaultStatus("WebCrypto SubtleCrypto unavailable on this origin.", "var(--amber)");
+      return false;
+    }
+    const rec = await idbGet("vault", "passphrase_vault_v2");
+    if (!rec || rec.v !== 2 || !rec.salt || !rec.iv || !rec.ct) {
+      setVaultStatus("No sealed PBKDF2 passphrase vault found on this browser.", "var(--amber)");
+      return false;
+    }
+    try {
+      const aesKey = await derivePassphraseAesKey(passphrase || "", rec.salt);
+      const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: rec.iv }, aesKey, rec.ct);
+      const parsed = JSON.parse(new TextDecoder().decode(pt));
+      if (!parsed || typeof parsed.seedHex !== "string" || parsed.seedHex.length !== 64) {
+        setVaultStatus("Vault integrity check failed closed (corrupt record).", "var(--red)");
+        return false;
+      }
+      const seedBytes = hexToBytes(parsed.seedHex);
+      if (seedBytes.length !== 32) return false;
+      applySeed32InMemory(seedBytes);
+      state.transferPhrase = encode24WordPhraseFromSeed(state.seed32);
+      document.getElementById("quick-seed-display").textContent = state.transferPhrase;
+      sendWs({
+        type: "register_portal_client",
+        destHex: state.destHex,
+        ed25519Hex: bytesToHex(state.edPub),
+        x25519Hex: bytesToHex(state.xPub),
+      });
+      setVaultStatus(
+        `✓ Unlocked PBKDF2 identity vault -> Dest ${state.destHex.slice(0, 12)}...`,
+        "var(--green)"
+      );
+      return true;
+    } catch (_) {
+      setVaultStatus("Wrong passphrase or tampered vault — kept session identity.", "var(--red)");
+      return false;
+    }
+  }
+
+  async function clearPassphraseVault() {
     if (state.idb) {
-      const rec = await idbGet("vault", "identity_record");
-      if (rec) {
-        if (rec.wrapped) {
-          const key = await ensureVaultKey();
-          if (key) {
-            try {
-              const pt = await crypto.subtle.decrypt(
-                { name: "AES-GCM", iv: rec.iv },
-                key,
-                rec.ct
-              );
-              return JSON.parse(new TextDecoder().decode(pt));
-            } catch (_) {
-              // Fail closed rather than silently rotating identity if vault decryption fails
-              return null;
-            }
-          }
-        } else if (rec.seedHex && rec.seedHex.length === 64) {
-          return { seedHex: rec.seedHex, transferPhrase: rec.transferPhrase || "" };
+      await idbDelete("vault", "passphrase_vault_v2");
+    }
+    setVaultStatus("Cleared stored vault; session-only identity remains active in RAM.", "var(--muted)");
+  }
+
+  async function persistPinnedPeers() {
+    const entries = Array.from(state.pinnedPeerKeys.entries());
+    try {
+      localStorage.setItem(PINNED_PEERS_STORAGE_KEY, JSON.stringify(entries));
+    } catch (_) {}
+    if (state.idb) {
+      await idbPut("vault", entries, "pinned_peers_v4");
+    }
+  }
+
+  async function loadPersistedPinnedPeers() {
+    let entries = null;
+    if (state.idb) {
+      const idbPins = await idbGet("vault", "pinned_peers_v4");
+      if (Array.isArray(idbPins)) entries = idbPins;
+    }
+    if (!entries) {
+      try {
+        const raw = localStorage.getItem(PINNED_PEERS_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) entries = parsed;
+        }
+      } catch (_) {}
+    }
+    if (!Array.isArray(entries)) return;
+    for (const item of entries) {
+      if (!Array.isArray(item) || item.length !== 2) continue;
+      const [destHex, pin] = item;
+      if (
+        typeof destHex === "string" &&
+        destHex.length === 32 &&
+        pin &&
+        typeof pin.ed25519Hex === "string" &&
+        pin.ed25519Hex.length === 64 &&
+        typeof pin.x25519Hex === "string" &&
+        pin.x25519Hex.length === 64 &&
+        verifyPeerBindingInWasm(destHex, pin.ed25519Hex, pin.x25519Hex)
+      ) {
+        state.pinnedPeerKeys.set(destHex.toLowerCase(), {
+          ed25519Hex: pin.ed25519Hex.toLowerCase(),
+          x25519Hex: pin.x25519Hex.toLowerCase(),
+          verified: Boolean(pin.verified),
+          pinnedAtS: Number(pin.pinnedAtS) || 0,
+        });
+      }
+    }
+  }
+
+  /// C-4 & P2-28: Bounded pin table (`<= 256`) where unverified TOFU peers can NEVER evict verified contacts!
+  function upsertPinnedPeer(destHex, ed25519Hex, x25519Hex, verified) {
+    const cleanDest = (destHex || "").toLowerCase();
+    const cleanEd = (ed25519Hex || "").toLowerCase();
+    const cleanX = (x25519Hex || "").toLowerCase();
+    if (!verifyPeerBindingInWasm(cleanDest, cleanEd, cleanX)) {
+      return false;
+    }
+    const nowS = Math.floor(Date.now() / 1000);
+    if (!state.pinnedPeerKeys.has(cleanDest) && state.pinnedPeerKeys.size >= MAX_PINNED_PEERS) {
+      let evictKey = null;
+      let oldestTs = Infinity;
+      for (const [k, v] of state.pinnedPeerKeys.entries()) {
+        if (!v.verified && (v.pinnedAtS || 0) < oldestTs) {
+          oldestTs = v.pinnedAtS || 0;
+          evictKey = k;
         }
       }
-    }
-    // One-time migration from legacy v2 localStorage if present
-    try {
-      const legacySeed = localStorage.getItem(LEGACY_DEVICE_SEED_KEY);
-      const legacyPhrase = localStorage.getItem(LEGACY_TRANSFER_PHRASE_KEY);
-      if (legacySeed && legacySeed.length === 64) {
-        await persistSealedIdentity(legacySeed, legacyPhrase || "");
-        return { seedHex: legacySeed, transferPhrase: legacyPhrase || "" };
+      if (!evictKey && verified) {
+        for (const [k, v] of state.pinnedPeerKeys.entries()) {
+          if ((v.pinnedAtS || 0) < oldestTs) {
+            oldestTs = v.pinnedAtS || 0;
+            evictKey = k;
+          }
+        }
       }
-    } catch (_) {}
-    return null;
+      if (!evictKey) return false;
+      state.pinnedPeerKeys.delete(evictKey);
+    }
+    state.pinnedPeerKeys.set(cleanDest, {
+      ed25519Hex: cleanEd,
+      x25519Hex: cleanX,
+      verified: Boolean(verified),
+      pinnedAtS: nowS,
+    });
+    persistPinnedPeers();
+    return true;
   }
 
   async function enqueuePersistentOutbox(id, payloadObj) {
@@ -476,8 +631,41 @@
     } catch (_) {}
   }
 
+  function verifyPeerBindingInWasm(destHex, edHex, xHex) {
+    if (!state.wasm || typeof state.wasm.wasm_verify_peer_binding !== "function") {
+      return false;
+    }
+    const destBytes = hexToBytes(destHex);
+    const edBytes = hexToBytes(edHex);
+    const xBytes = hexToBytes(xHex);
+    if (destBytes.length !== 16 || edBytes.length !== 32 || xBytes.length !== 32) {
+      return false;
+    }
+    const dPtr = allocWrite(destBytes);
+    const ePtr = allocWrite(edBytes);
+    const xPtr = allocWrite(xBytes);
+    const rc = state.wasm.wasm_verify_peer_binding(dPtr, ePtr, xPtr);
+    state.wasm.wasm_free(dPtr, 16);
+    state.wasm.wasm_free(ePtr, 32);
+    state.wasm.wasm_free(xPtr, 32);
+    return rc === 0;
+  }
+
+  function encode24WordPhraseFromSeed(seedBytes) {
+    const seedPtr = allocWrite(seedBytes);
+    const outPtr = state.wasm.wasm_alloc(256);
+    const len = state.wasm.wasm_encode_recovery_phrase_24(seedPtr, outPtr, 256);
+    const phrase =
+      len > 0 ? new TextDecoder().decode(readSlice(outPtr, len)) : "";
+    state.wasm.wasm_free(seedPtr, 32);
+    state.wasm.wasm_free(outPtr, 256);
+    return phrase;
+  }
+
   async function initWasm() {
     state.idb = await openPortalDb();
+    await purgeLegacyUnencryptedRecords();
+
     const resp = await fetch("/mesh_wasm.wasm");
     const bytes = await resp.arrayBuffer();
     const { instance } = await WebAssembly.instantiate(bytes, {});
@@ -485,8 +673,12 @@
     state.mem = state.wasm.memory;
     state.defaultPowBits = state.wasm.wasm_default_pow_bits();
     state.wireHeaderLen = state.wasm.wasm_wire_header_len();
+    state.deliveryAckLen =
+      typeof state.wasm.wasm_delivery_ack_len === "function"
+        ? state.wasm.wasm_delivery_ack_len()
+        : 152;
 
-    // P2-11: Load pinned production trust root & gateway bulletin signer if previously pinned
+    // P2-11: Load pinned production trust root, gateway bulletin signer, and persisted C-4 peer pins
     try {
       const pinnedRootHex = localStorage.getItem(PINNED_TRUST_ROOT_KEY);
       if (pinnedRootHex && pinnedRootHex.length === 64) {
@@ -497,25 +689,25 @@
         state.pinnedGatewayEdPub = hexToBytes(pinnedGwHex);
       }
     } catch (_) {}
+    await loadPersistedPinnedPeers();
 
-    const sealed = await loadSealedIdentity();
-    if (sealed && sealed.seedHex && sealed.seedHex.length === 64) {
-      state.transferPhrase = sealed.transferPhrase || "(Restored 256-bit hardware seed)";
-      applySeed32InMemory(hexToBytes(sealed.seedHex));
-    } else {
-      // Derive initial identity directly from a fresh 96-bit 12-word phrase via Balloon-32KiB (`P2-33`:
-      // phrase and `seed32` ALWAYS correspond 1:1 so restoring the displayed phrase recovers the exact identity!)
-      const ent12 = new Uint8Array(12);
-      crypto.getRandomValues(ent12);
-      const entPtr = allocWrite(ent12);
-      const outPtr = state.wasm.wasm_alloc(160);
-      const len = state.wasm.wasm_encode_transfer_phrase(entPtr, outPtr, 160);
-      const freshPhrase = new TextDecoder().decode(readSlice(outPtr, len));
-      state.wasm.wasm_free(entPtr, 12);
-      state.wasm.wasm_free(outPtr, 160);
-      await applyTransferPhrase(freshPhrase);
-    }
+    // H-6 & M-03: Default to session-only 256-bit CSPRNG identity in RAM with lossless 1:1 24-word recovery phrase
+    // (zero plaintext seed or co-located wrapping key written to IndexedDB!).
+    const freshSeed = new Uint8Array(32);
+    crypto.getRandomValues(freshSeed);
+    applySeed32InMemory(freshSeed);
+    state.transferPhrase = encode24WordPhraseFromSeed(state.seed32);
     document.getElementById("quick-seed-display").textContent = state.transferPhrase;
+
+    if (state.idb) {
+      const existingVault = await idbGet("vault", "passphrase_vault_v2");
+      if (existingVault && existingVault.v === 2) {
+        setVaultStatus(
+          "Sealed PBKDF2 vault detected on this browser — enter passphrase above to unlock saved identity.",
+          "var(--amber)"
+        );
+      }
+    }
 
     const ua = navigator.userAgent || "";
     if (ua.includes("CaptiveNetworkSupport")) {
@@ -523,7 +715,7 @@
     }
 
     logWire(
-      `WASM Wire v2 engine ready (${(bytes.byteLength / 1024).toFixed(1)} KB, ${state.wireHeaderLen}B hdr, ${state.defaultPowBits}-bit PoW) -> Dest ${state.destHex.slice(0, 16)}...`
+      `WASM Wire v2 engine ready (${(bytes.byteLength / 1024).toFixed(1)} KB, ${state.wireHeaderLen}B hdr, ${state.deliveryAckLen}B ACK, ${state.defaultPowBits}-bit PoW) -> Dest ${state.destHex.slice(0, 16)}...`
     );
   }
 
@@ -545,8 +737,9 @@
     state.wasm.wasm_free(xPtr, 32);
   }
 
-  async function applyTransferPhrase(phrase) {
+  async function applyRecoveryOrTransferPhrase(phrase) {
     const cleanPhrase = phrase.trim();
+    const wordCount = cleanPhrase.split(/[\s-]+/).filter(Boolean).length;
     const enc = new TextEncoder().encode(cleanPhrase);
     const pPtr = allocWrite(enc);
     const seedPtr = state.wasm.wasm_alloc(32);
@@ -554,24 +747,40 @@
     const edPtr = state.wasm.wasm_alloc(32);
     const xPtr = state.wasm.wasm_alloc(32);
 
-    const rc = state.wasm.wasm_identity_from_transfer_phrase(
-      pPtr,
-      enc.length,
-      seedPtr,
-      dstPtr,
-      edPtr,
-      xPtr
-    );
+    const rc =
+      wordCount === 24
+        ? state.wasm.wasm_identity_from_recovery_phrase_24(
+            pPtr,
+            enc.length,
+            seedPtr,
+            dstPtr,
+            edPtr,
+            xPtr
+          )
+        : state.wasm.wasm_identity_from_transfer_phrase(
+            pPtr,
+            enc.length,
+            seedPtr,
+            dstPtr,
+            edPtr,
+            xPtr
+          );
     if (rc === 0) {
-      state.transferPhrase = cleanPhrase;
       state.seed32 = readSlice(seedPtr, 32);
       state.destHex = bytesToHex(readSlice(dstPtr, 16));
       state.edPub = readSlice(edPtr, 32);
       state.xPub = readSlice(xPtr, 32);
+      state.transferPhrase = encode24WordPhraseFromSeed(state.seed32);
       document.getElementById("quick-seed-display").textContent = state.transferPhrase;
-      await persistSealedIdentity(bytesToHex(state.seed32), state.transferPhrase);
+      sendWs({
+        type: "register_portal_client",
+        destHex: state.destHex,
+        ed25519Hex: bytesToHex(state.edPub),
+        x25519Hex: bytesToHex(state.xPub),
+      });
+      announceA11y(`Restored ${BRAND_NAME} mesh identity in session memory.`);
     } else {
-      alert(`Invalid 12-word ${BRAND_NAME} transfer phrase.`);
+      alert(`Invalid 24-word recovery phrase (or 12-word transfer phrase) for ${BRAND_NAME}.`);
     }
 
     state.wasm.wasm_free(pPtr, Math.max(enc.length, 1));
@@ -597,13 +806,29 @@
   function mineSmsPowInWasm(transcript) {
     const msgBytes = new TextEncoder().encode(transcript);
     const msgPtr = allocWrite(msgBytes);
-    const nonce =
-      state.wasm.wasm_mine_sms_pow(msgPtr, msgBytes.length, state.defaultPowBits) >>> 0;
+    const noncePtr = state.wasm.wasm_alloc(4);
+    let nonce = 0;
+    if (
+      typeof state.wasm.wasm_mine_sms_pow_checked === "function" &&
+      state.wasm.wasm_mine_sms_pow_checked(
+        msgPtr,
+        msgBytes.length,
+        state.defaultPowBits,
+        noncePtr
+      ) === 0
+    ) {
+      const nb = readSlice(noncePtr, 4);
+      nonce = (nb[0] | (nb[1] << 8) | (nb[2] << 16) | (nb[3] << 24)) >>> 0;
+    } else {
+      nonce =
+        state.wasm.wasm_mine_sms_pow(msgPtr, msgBytes.length, state.defaultPowBits) >>> 0;
+    }
     state.wasm.wasm_free(msgPtr, Math.max(msgBytes.length, 1));
+    state.wasm.wasm_free(noncePtr, 4);
     return nonce;
   }
 
-  /// P2-11: Verifies offline `PhoneAttestationCert v2` against locally computed browser day AND locks
+  /// P2-11 & C-4: Verifies offline `PhoneAttestationCert v2` against locally computed browser day AND locks
   /// the contact's `ed25519Hex` & `x25519Hex` strictly to the certificate's certified subject keys!
   function verifyPhoneCertInWasm(peer, phoneInput) {
     const rootKey = activeTrustRoot();
@@ -641,12 +866,19 @@
     state.wasm.wasm_free(outEdPtr, 32);
     state.wasm.wasm_free(outXPtr, 32);
 
-    if (rc !== 0 || matchedDest !== (peer.destHex || "").toLowerCase()) {
+    if (
+      rc !== 0 ||
+      matchedDest !== (peer.destHex || "").toLowerCase() ||
+      !verifyPeerBindingInWasm(matchedDest, certifiedEdHex, certifiedXHex)
+    ) {
       return null;
     }
-    // Reject relay MITM if relay advertised a different X25519 key than the signed certificate (`P2-11`)!
-    if (peer.x25519Hex && peer.x25519Hex.toLowerCase() !== certifiedXHex) {
-      logWire(`SECURITY ALERT: Relay advertised mismatched X25519 key for ${peer.alias} — rejected!`);
+    // Reject relay MITM if relay advertised a different Ed25519 or X25519 key than the signed certificate (`C-4`, `P2-11`)!
+    if (
+      (peer.x25519Hex && peer.x25519Hex.toLowerCase() !== certifiedXHex) ||
+      (peer.ed25519Hex && peer.ed25519Hex.toLowerCase() !== certifiedEdHex)
+    ) {
+      logWire(`SECURITY ALERT: Relay advertised mismatched keypair for ${peer.alias} — rejected!`);
       return null;
     }
     return { destHex: matchedDest, ed25519Hex: certifiedEdHex, x25519Hex: certifiedXHex };
@@ -682,12 +914,16 @@
     return verifiedText;
   }
 
-  /// P2-12: Cryptographically verifies a 148-byte `DeliveryAckReceipt` against our stored outbound `WireFrame`!
+  /// L-07 & P2-12: Cryptographically verifies a 152-byte `DeliveryAckReceipt` against our stored outbound `WireFrame`!
   function verifyDeliveryAckInWasm(receiptHex, expectedDestHex, expectedPacketId, storedWireHex) {
     const recBytes = hexToBytes(receiptHex);
     const destBytes = hexToBytes(expectedDestHex);
     const wireBytes = hexToBytes(storedWireHex);
-    if (recBytes.length !== 148 || destBytes.length !== 16 || wireBytes.length < state.wireHeaderLen) {
+    if (
+      recBytes.length !== state.deliveryAckLen ||
+      destBytes.length !== 16 ||
+      wireBytes.length < state.wireHeaderLen
+    ) {
       return false;
     }
     const recPtr = allocWrite(recBytes);
@@ -729,7 +965,7 @@
           : "SMS Uplink Off"
         : verified
         ? "✓ Verified Cert"
-        : "Unverified";
+        : "ID-Bound (TOFU)";
 
       let subLine;
       if (senior) {
@@ -739,7 +975,7 @@
             : "No satellite SMS provider attached on this relay"
           : verified
           ? "Verified contact on neighborhood radio"
-          : "Nearby radio peer — confirm identity first";
+          : "Key-bound radio peer — confirm identity first";
       } else {
         subLine = p.isOutOfTownSms
           ? `${p.smsPhone} • Starlink 2-Way SMS (${state.smsQuotaRemaining}/3 left)`
@@ -786,12 +1022,12 @@
       banner.className = "plain-banner-ok";
       banner.textContent = senior
         ? "✓ Verified Contact — End-to-end encrypted; saved safely if their phone is temporarily off."
-        : `✓ Verified Offline Cert — Hedged Dual-X25519 AEAD + ${state.defaultPowBits}-bit Micro-PoW + DTN custody.`;
+        : `✓ Verified Offline Cert — KCI-Signed Hedged Dual-X25519 AEAD + ${state.defaultPowBits}-bit Micro-PoW + DTN custody.`;
     } else {
       banner.className = "plain-banner-warn";
       banner.textContent = senior
         ? "Note: Anyone nearby can type a neighbor's name during an outage. Ask a personal question before sharing spare keys."
-        : `⚠ Unverified Peer (QoS P2 + ${state.defaultPowBits}-bit Header-Bound Micro-PoW) — Verify phone cert before sharing sensitive details.`;
+        : `⚠ Unverified Peer (DestinationId Key-Bound + KCI-Signed AEAD + ${state.defaultPowBits}-bit PoW) — Verify phone cert before sharing sensitive details.`;
     }
     renderMessages();
   }
@@ -871,9 +1107,44 @@
     }
   }
 
+  /// Splits UTF-8 text on valid codepoint boundaries so each KCI-signed LoRa DM
+  /// (`48B hdr + 116B Signed-AEAD + 4B PoW = 168B overhead`) stays `<= 220B` (`LORA_MAX_FRAME_LEN`, `H-1`, `H-10`).
+  function splitUtf8ByByteCap(str, maxBytes) {
+    const enc = new TextEncoder();
+    if (enc.encode(str).length <= maxBytes) return [str];
+    const chunks = [];
+    let cur = "";
+    let curLen = 0;
+    for (const ch of str) {
+      const bLen = enc.encode(ch).length;
+      if (curLen + bLen > maxBytes && cur.length > 0) {
+        chunks.push(cur);
+        cur = ch;
+        curLen = bLen;
+      } else {
+        cur += ch;
+        curLen += bLen;
+      }
+    }
+    if (cur.length > 0) chunks.push(cur);
+    return chunks;
+  }
+
   async function sendToSelectedPeer(text) {
     const peer = state.peers.find((p) => p.destHex === state.selectedPeerId);
-    if (!peer) return;
+    if (!peer || !text || !text.trim()) return;
+
+    if (!peer.isOutOfTownSms) {
+      const parts = splitUtf8ByByteCap(text.trim(), 52);
+      if (parts.length > 1) {
+        for (const part of parts) {
+          await sendSingleDmChunkToPeer(peer, part);
+        }
+        return;
+      }
+      await sendSingleDmChunkToPeer(peer, parts[0]);
+      return;
+    }
 
     if (peer.isOutOfTownSms) {
       const who = document.getElementById("household-name").value.trim() || "Household";
@@ -911,18 +1182,27 @@
         powNonce,
         signatureHex: sigHex,
       });
+    }
+  }
+
+  async function sendSingleDmChunkToPeer(peer, text) {
+    // C-4 mandatory pre-encryption DestinationId key-binding assertion:
+    if (!verifyPeerBindingInWasm(peer.destHex, peer.ed25519Hex, peer.x25519Hex)) {
+      logWire(
+        `SECURITY ALERT: Refusing to encrypt DM to ${peer.alias} — failed DestinationId key binding (C-4)!`
+      );
+      announceA11y("Security alert: refused to encrypt message to unverified relay key.");
       return;
     }
 
     const verified = Boolean(peer.locallyVerified);
     const qos = verified ? 1 : 2;
-    // P2-38: ALWAYS attach full 16-bit header-bound Micro-PoW on all outbound unicast frames so transit repeaters
-    // that do not yet hold out-of-band contact certificates admit verified P1 frames across multi-hop RF!
     const powBits = state.defaultPowBits;
 
     const ephem = new Uint8Array(32);
     crypto.getRandomValues(ephem);
     const nonceSalt = randomU32();
+    const nowS = Math.floor(Date.now() / 1000) >>> 0;
     const ptBytes = new TextEncoder().encode(text);
 
     const seedPtr = allocWrite(state.seed32);
@@ -934,7 +1214,8 @@
     const outPktIdPtr = state.wasm.wasm_alloc(4);
 
     const t0 = performance.now();
-    const frameLen = state.wasm.wasm_seal_unicast_frame(
+    // H-10 & P2-42: Seal KCI-resistant inner-Ed25519-signed unicast envelope!
+    const frameLen = state.wasm.wasm_seal_signed_unicast_frame(
       seedPtr,
       dstPtr,
       rxXPtr,
@@ -942,6 +1223,7 @@
       qos,
       powBits,
       nonceSalt,
+      nowS,
       ptPtr,
       ptBytes.length,
       outPtr,
@@ -970,12 +1252,13 @@
 
     const wireHex = bytesToHex(wireBytes);
     logWire(
-      `TX UNICAST v2 ${frameLen}B (pid=#${pktId}, ${state.wireHeaderLen}B hdr + ${frameLen - state.wireHeaderLen}B AEAD+${powBits}b-PoW, ${elapsedMs}ms)`
+      `TX KCI-SIGNED UNICAST v2 ${frameLen}B (pid=#${pktId}, ${state.wireHeaderLen}B hdr + ${frameLen - state.wireHeaderLen}B Signed-AEAD+${powBits}b-PoW, ${elapsedMs}ms)`
     );
 
     const wsPayload = {
       type: "tx_wire_frame",
       recipientHex: peer.destHex,
+      senderEd25519Hex: bytesToHex(state.edPub),
       senderX25519Hex: bytesToHex(state.xPub),
       wireHex,
     };
@@ -992,7 +1275,7 @@
       deliveryStep: 1,
       text,
       plainStatus: wsOpen
-        ? `Saved in IndexedDB outbox & dispatching to relay toward ${peer.alias}...`
+        ? `Saved in IndexedDB outbox & dispatching KCI-signed DM toward ${peer.alias}...`
         : `Saved in persistent IndexedDB outbox — will transmit automatically when relay reconnects.`,
     });
     renderMessages();
@@ -1034,13 +1317,14 @@
 
     if (frameLen > 0) {
       const wireHex = bytesToHex(wireBytes);
-      // Extract packet_id from Wire v2 header bytes 8..12 (little-endian)
+      // M-10: Extract packet_id from Wire v2 header bytes 4..8 (BIG-ENDIAN), never bytes 8..12 (`next_hop_hint = 0`)!
       const pktId =
-        (wireBytes[8] |
-          (wireBytes[9] << 8) |
-          (wireBytes[10] << 16) |
-          (wireBytes[11] << 24)) >>>
-        0;
+        (((wireBytes[4] << 24) |
+          (wireBytes[5] << 16) |
+          (wireBytes[6] << 8) |
+          wireBytes[7]) >>>
+          0) ||
+        nonceSalt;
       logWire(
         `TX SIGNED P0_SOS v2 ${frameLen}B (pid=#${pktId}, ${state.defaultPowBits}b PoW, ${geoTag})`
       );
@@ -1048,6 +1332,9 @@
       await enqueuePersistentOutbox(`sos_${pktId}`, wsPayload);
 
       const wsOpen = state.ws && state.ws.readyState === WebSocket.OPEN;
+      const statusText = wsOpen
+        ? `Saved in outbox & submitting signed P0 broadcast (${geoTag}) to 915 MHz relay...`
+        : `Saved in persistent IndexedDB outbox — waiting for 915 MHz relay connection (${geoTag}).`;
       state.messages.push({
         packetId: pktId,
         peerHex: null,
@@ -1056,58 +1343,93 @@
         isSos: !isUrgentAlert,
         isSosAlert: Boolean(isUrgentAlert),
         text: isUrgentAlert ? `EMERGENCY ALERT: "${note}"` : `CHECK-IN: "${note}"`,
-        plainStatus: wsOpen
-          ? `Saved in outbox & submitting signed P0 broadcast (${geoTag}) to 915 MHz relay...`
-          : `Saved in persistent IndexedDB outbox — waiting for 915 MHz relay connection (${geoTag}).`,
+        plainStatus: statusText,
       });
       renderMessages();
+      announceA11y(statusText);
       sendWs(wsPayload);
     }
   }
 
   function decryptIncomingFrame(msg) {
     const wireBytes = hexToBytes(msg.wireHex);
-    const senderDestHex = (msg.senderDestHex || "").toLowerCase();
-    // P2-11: Always prefer pinned X25519 key for known `senderDestHex` over untrusted WS JSON `senderX25519Hex`!
-    const pinned = state.pinnedPeerKeys.get(senderDestHex);
-    const resolvedXHex = pinned ? pinned.x25519Hex : msg.senderX25519Hex || "";
-    const senderX = hexToBytes(resolvedXHex);
-    if (wireBytes.length < state.wireHeaderLen || senderX.length !== 32) return;
+    if (wireBytes.length < state.wireHeaderLen) return;
+
+    // H-10: Extract immutable 16-byte Wire v2 header `source` (`wireBytes[32..48]`) and reject header-source spoofs!
+    const headerSourceHex = bytesToHex(wireBytes.slice(32, 48)).toLowerCase();
+    const claimedSenderHex = (msg.senderDestHex || "").toLowerCase();
+    if (claimedSenderHex.length !== 32 || claimedSenderHex !== headerSourceHex) {
+      logWire(
+        `SECURITY ALERT: Rejected inbound DM with mismatched header source (${headerSourceHex} != ${claimedSenderHex})!`
+      );
+      return;
+    }
+
+    // C-4 & P2-11: Always enforce pinned keys for known `headerSourceHex`, or require cryptographic DestinationId binding on first contact!
+    let pinned = state.pinnedPeerKeys.get(headerSourceHex);
+    if (!pinned) {
+      const candEd = (msg.senderEd25519Hex || "").toLowerCase();
+      const candX = (msg.senderX25519Hex || "").toLowerCase();
+      if (!upsertPinnedPeer(headerSourceHex, candEd, candX, false)) {
+        logWire(
+          `SECURITY ALERT: Rejected inbound DM from ${headerSourceHex} failing C-4 DestinationId key binding!`
+        );
+        return;
+      }
+      pinned = state.pinnedPeerKeys.get(headerSourceHex);
+    }
+    if (!pinned) return;
+
+    const senderEd = hexToBytes(pinned.ed25519Hex);
+    const senderX = hexToBytes(pinned.x25519Hex);
+    if (senderEd.length !== 32 || senderX.length !== 32) return;
 
     const seedPtr = allocWrite(state.seed32);
+    const sedPtr = allocWrite(senderEd);
     const sxPtr = allocWrite(senderX);
     const fPtr = allocWrite(wireBytes);
     const outPtr = state.wasm.wasm_alloc(512);
+    const nowS = Math.floor(Date.now() / 1000) >>> 0;
 
-    const ptLen = state.wasm.wasm_open_unicast_frame(
+    // H-10 & P2-42: Strictly require KCI-resistant inner-Ed25519-signed envelope (`wasm_open_signed_unicast_frame`)!
+    const ptLen = state.wasm.wasm_open_signed_unicast_frame(
       seedPtr,
+      sedPtr,
       sxPtr,
+      nowS,
       fPtr,
       wireBytes.length,
       outPtr,
       512
     );
     let plaintext = null;
-    if (ptLen >= 0) {
+    if (ptLen > 0) {
       plaintext = new TextDecoder().decode(readSlice(outPtr, ptLen));
     }
     state.wasm.wasm_free(seedPtr, 32);
+    state.wasm.wasm_free(sedPtr, 32);
     state.wasm.wasm_free(sxPtr, 32);
     state.wasm.wasm_free(fPtr, wireBytes.length);
     state.wasm.wasm_free(outPtr, 512);
 
     if (plaintext !== null) {
-      // NOTE (P2-12): Receiving an inbound message NEVER auto-marks prior outbound messages as delivered!
-      logWire(`RX E2EE UNICAST v2 ${wireBytes.length}B from ${msg.senderAlias} -> AEAD Verified`);
+      logWire(
+        `RX KCI-SIGNED UNICAST v2 ${wireBytes.length}B from ${msg.senderAlias} -> Dual-X25519 + Ed25519 Verified`
+      );
       state.messages.push({
-        peerHex: senderDestHex,
+        peerHex: headerSourceHex,
         direction: "in",
         isBroadcast: false,
         isSos: false,
         text: plaintext,
-        plainStatus: `Decrypted from ${msg.senderAlias} (${msg.hops} hops)`,
+        plainStatus: `Decrypted & inner-signature verified from ${msg.senderAlias} (${msg.hops} hops)`,
       });
       renderMessages();
+      announceA11y(`New verified encrypted message from ${msg.senderAlias}.`);
+    } else {
+      logWire(
+        `SECURITY ALERT: Rejected forged/unsigned KCI frame claiming sender ${msg.senderAlias || headerSourceHex}!`
+      );
     }
   }
 
@@ -1220,8 +1542,8 @@
           activateSeniorPreset(true, false);
         }
 
-        // P2-11: Verify PhoneAttestationCert in WASM, lock contact strictly to certified `x25519Hex`,
-        // and refuse unauthenticated key replacement for any already-known `destHex`!
+        // C-4, P2-10, P2-28: Cryptographically verify `Truncated128(BLAKE3("cellfall.dest.v1" || ed || x)) == destHex`
+        // on EVERY peer (including first contact!) before pinning or marking DM-capable!
         const incomingPeers = Array.isArray(data.peers) ? data.peers : [];
         const verifiedPeers = [];
         for (const rawPeer of incomingPeers) {
@@ -1233,11 +1555,7 @@
           const existingPin = state.pinnedPeerKeys.get(destHex);
 
           if (certMatch) {
-            state.pinnedPeerKeys.set(destHex, {
-              x25519Hex: certMatch.x25519Hex,
-              ed25519Hex: certMatch.ed25519Hex,
-              verified: true,
-            });
+            upsertPinnedPeer(destHex, certMatch.ed25519Hex, certMatch.x25519Hex, true);
             verifiedPeers.push({
               ...rawPeer,
               destHex,
@@ -1247,6 +1565,16 @@
             });
           } else if (existingPin) {
             // Never allow unauthenticated relay JSON to mutate an already-pinned peer's public keys!
+            if (
+              (rawPeer.x25519Hex &&
+                rawPeer.x25519Hex.toLowerCase() !== existingPin.x25519Hex) ||
+              (rawPeer.ed25519Hex &&
+                rawPeer.ed25519Hex.toLowerCase() !== existingPin.ed25519Hex)
+            ) {
+              logWire(
+                `SECURITY ALERT: Relay attempted key substitution on pinned contact ${rawPeer.alias || destHex} — blocked!`
+              );
+            }
             verifiedPeers.push({
               ...rawPeer,
               destHex,
@@ -1254,21 +1582,29 @@
               x25519Hex: existingPin.x25519Hex,
               locallyVerified: existingPin.verified,
             });
-          } else if ((rawPeer.x25519Hex || "").length === 64) {
+          } else if (
+            (rawPeer.ed25519Hex || "").length === 64 &&
+            (rawPeer.x25519Hex || "").length === 64
+          ) {
+            const cleanEd = rawPeer.ed25519Hex.toLowerCase();
             const cleanX = rawPeer.x25519Hex.toLowerCase();
-            const cleanEd = (rawPeer.ed25519Hex || "").toLowerCase();
-            state.pinnedPeerKeys.set(destHex, {
-              x25519Hex: cleanX,
-              ed25519Hex: cleanEd,
-              verified: false,
-            });
-            verifiedPeers.push({
-              ...rawPeer,
-              destHex,
-              ed25519Hex: cleanEd,
-              x25519Hex: cleanX,
-              locallyVerified: false,
-            });
+            if (upsertPinnedPeer(destHex, cleanEd, cleanX, false)) {
+              verifiedPeers.push({
+                ...rawPeer,
+                destHex,
+                ed25519Hex: cleanEd,
+                x25519Hex: cleanX,
+                locallyVerified: false,
+              });
+            } else {
+              logWire(
+                `SECURITY ALERT: Rejected first-contact peer ${rawPeer.alias || destHex} failing DestinationId binding (C-4)!`
+              );
+            }
+          } else {
+            logWire(
+              `SECURITY ALERT: Rejected peer ${rawPeer.alias || destHex} missing Ed25519/X25519 key binding (C-4)!`
+            );
           }
         }
 
@@ -1325,7 +1661,7 @@
       } else if (data.type === "rx_wire_frame") {
         decryptIncomingFrame(data);
       } else if (data.type === "delivery_ack") {
-        // P2-12: Verify Ed25519 signature, DestinationId key binding, packetId, AND content_hash16 in WASM!
+        // L-07 & P2-12: Verify 152-byte Ed25519 signature, DestinationId key binding, packetId, AND content_hash16 in WASM!
         const targetPktId = data.packetId >>> 0;
         const rcptHex = (data.recipientHex || "").toLowerCase();
         for (let i = state.messages.length - 1; i >= 0; i--) {
@@ -1339,10 +1675,11 @@
           ) {
             if (verifyDeliveryAckInWasm(data.receiptHex || "", rcptHex, targetPktId, m.wireHex)) {
               m.deliveryStep = 3;
-              m.plainStatus = `✓✓ Delivered (${data.hops} hops — Ed25519 receipt & ciphertext hash verified in WASM)`;
+              m.plainStatus = `✓✓ Delivered (${data.hops} hops — 152B Ed25519 receipt & ciphertext hash verified in WASM)`;
               await removePersistentOutbox(`dm_${targetPktId}`);
               renderMessages();
-              logWire(`VERIFIED ED25519 DELIVERY_ACK for pid=#${targetPktId} (${data.hops} hops)`);
+              announceA11y("Encrypted message delivery confirmed by signed recipient receipt.");
+              logWire(`VERIFIED 152B ED25519 DELIVERY_ACK for pid=#${targetPktId} (${data.hops} hops)`);
             } else {
               logWire(`SECURITY ALERT: Rejected invalid/forged DeliveryAckReceipt for pid=#${targetPktId}`);
             }
@@ -1350,19 +1687,21 @@
           }
         }
       } else if (data.type === "sms_relay_result") {
-        if (typeof data.quotaRemaining === "number") {
+        if (data.accepted === true && typeof data.quotaRemaining === "number") {
           state.smsQuotaRemaining = data.quotaRemaining;
         }
         renderPeers();
         for (let i = state.messages.length - 1; i >= 0; i--) {
           const m = state.messages[i];
           if (m.direction === "out" && String(m.peerHex || "").startsWith("sms_")) {
-            m.deliveryStep = data.accepted ? 2 : 1;
-            m.plainStatus = data.accepted ? `✓ ${data.message}` : `⚠ ${data.message}`;
+            // H-2: Advance delivery step ONLY when carrier HTTP 2xx dispatch actually succeeded (`data.accepted === true`)!
+            m.deliveryStep = data.accepted === true ? 2 : 1;
+            m.plainStatus = data.accepted === true ? `✓ ${data.message}` : `⚠ ${data.message}`;
             break;
           }
         }
         renderMessages();
+        announceA11y(data.message || "SMS relay update");
         logWire(`STARLINK SMS RELAY: ${data.message}`);
       } else if (data.type === "inbound_sms_reply") {
         if ((data.destinationHex || "").toLowerCase() === state.destHex.toLowerCase()) {
@@ -1376,6 +1715,7 @@
             plainStatus: "Verified one-time 6-digit Starlink SMS reply",
           });
           renderMessages();
+          announceA11y("Received verified Starlink SMS reply.");
         }
       }
     });
@@ -1414,16 +1754,79 @@
     selectPeer(`sms_${normalized}`);
   }
 
+  function openConfirmPanel(triggerEl, focusButtonId) {
+    const panel = document.getElementById("help-confirm-panel");
+    state.lastConfirmTrigger = triggerEl || document.activeElement;
+    panel.classList.remove("hidden");
+    announceA11y("Please confirm your emergency alert or press Escape to cancel.");
+    const target = document.getElementById(focusButtonId || "btn-confirm-medical");
+    if (target) target.focus();
+  }
+
+  function closeConfirmPanel(restoreFocus) {
+    const panel = document.getElementById("help-confirm-panel");
+    const wasOpen = !panel.classList.contains("hidden");
+    panel.classList.add("hidden");
+    if (restoreFocus && wasOpen && state.lastConfirmTrigger && typeof state.lastConfirmTrigger.focus === "function") {
+      state.lastConfirmTrigger.focus();
+    }
+  }
+
   function bindUi() {
     const modal = document.getElementById("settings-modal");
-    document.getElementById("btn-open-settings").addEventListener("click", () => {
+    const openModalBtn = document.getElementById("btn-open-settings");
+    const closeModalBtn = document.getElementById("btn-close-settings");
+
+    function openSettingsModal() {
+      state.lastModalTrigger = document.activeElement || openModalBtn;
       modal.classList.remove("hidden");
-    });
-    document.getElementById("btn-close-settings").addEventListener("click", () => {
+      closeModalBtn.focus();
+      announceA11y("Settings dialog opened.");
+    }
+
+    function closeSettingsModal() {
+      if (modal.classList.contains("hidden")) return;
       modal.classList.add("hidden");
-    });
+      if (state.lastModalTrigger && typeof state.lastModalTrigger.focus === "function") {
+        state.lastModalTrigger.focus();
+      }
+      announceA11y("Settings dialog closed.");
+    }
+
+    openModalBtn.addEventListener("click", openSettingsModal);
+    closeModalBtn.addEventListener("click", closeSettingsModal);
     modal.addEventListener("click", (e) => {
-      if (e.target === modal) modal.classList.add("hidden");
+      if (e.target === modal) closeSettingsModal();
+    });
+
+    // M-14 & P2-43: Keyboard Escape close + modal focus trap (`Tab` / `Shift+Tab`)
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (!modal.classList.contains("hidden")) {
+          e.preventDefault();
+          closeSettingsModal();
+          return;
+        }
+        const confirmPanel = document.getElementById("help-confirm-panel");
+        if (confirmPanel && !confirmPanel.classList.contains("hidden")) {
+          e.preventDefault();
+          closeConfirmPanel(true);
+        }
+      } else if (e.key === "Tab" && !modal.classList.contains("hidden")) {
+        const focusables = modal.querySelectorAll(
+          'button:not([disabled]), select:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     });
 
     document.getElementById("chk-senior-mode").addEventListener("change", (e) => {
@@ -1453,6 +1856,20 @@
     document.getElementById("household-name").addEventListener("change", (e) => {
       state.settings.displayName = e.target.value.trim() || "Household Node";
       saveSettings();
+    });
+
+    document.getElementById("btn-save-vault").addEventListener("click", async () => {
+      const inp = document.getElementById("vault-passphrase-input");
+      const ok = await saveIdentityToPassphraseVault(inp.value || "");
+      if (ok) inp.value = "";
+    });
+    document.getElementById("btn-unlock-vault").addEventListener("click", async () => {
+      const inp = document.getElementById("vault-passphrase-input");
+      const ok = await unlockIdentityFromPassphraseVault(inp.value || "");
+      if (ok) inp.value = "";
+    });
+    document.getElementById("btn-clear-vault").addEventListener("click", async () => {
+      await clearPassphraseVault();
     });
 
     document.getElementById("btn-add-sms-contact").addEventListener("click", addOutOfAreaSmsContact);
@@ -1486,39 +1903,49 @@
     });
 
     document.getElementById("btn-pub-safe").addEventListener("click", () => {
-      document.getElementById("help-confirm-panel").classList.add("hidden");
+      closeConfirmPanel(false);
       sendSosTriage(0, "SAFE at current location", false);
     });
-    document.getElementById("btn-pub-medical").addEventListener("click", () => {
+    document.getElementById("btn-pub-medical").addEventListener("click", (e) => {
       if (state.settings.sosConfirm) {
-        document.getElementById("help-confirm-panel").classList.remove("hidden");
+        openConfirmPanel(e.currentTarget, "btn-confirm-medical");
       } else {
         sendSosTriage(1, "URGENT MEDICAL SOS", true);
       }
     });
-    document.getElementById("btn-pub-hazard").addEventListener("click", () => {
-      sendSosTriage(2, "HAZARD / ROAD BLOCKED nearby", true);
+    // M-14: Hazard broadcast respects 2-step confirmation guard identically to Medical SOS!
+    document.getElementById("btn-pub-hazard").addEventListener("click", (e) => {
+      if (state.settings.sosConfirm) {
+        openConfirmPanel(e.currentTarget, "btn-confirm-hazard");
+      } else {
+        sendSosTriage(2, "HAZARD / ROAD BLOCKED nearby", true);
+      }
     });
     document.getElementById("btn-pub-shelter").addEventListener("click", () => {
+      closeConfirmPanel(false);
       sendSosTriage(3, "SHELTER / WATER OPEN here", false);
     });
 
     document.getElementById("btn-im-okay").addEventListener("click", () => {
-      document.getElementById("help-confirm-panel").classList.add("hidden");
+      closeConfirmPanel(false);
       sendSosTriage(0, "I am OKAY and safe at home", false);
     });
-    document.getElementById("btn-need-help").addEventListener("click", () => {
-      document.getElementById("help-confirm-panel").classList.remove("hidden");
+    document.getElementById("btn-need-help").addEventListener("click", (e) => {
+      openConfirmPanel(e.currentTarget, "btn-confirm-medical");
     });
     document.getElementById("btn-cancel-help").addEventListener("click", () => {
-      document.getElementById("help-confirm-panel").classList.add("hidden");
+      closeConfirmPanel(true);
     });
     document.getElementById("btn-confirm-medical").addEventListener("click", () => {
-      document.getElementById("help-confirm-panel").classList.add("hidden");
+      closeConfirmPanel(false);
       sendSosTriage(1, "URGENT MEDICAL HELP NEEDED AT MY ADDRESS", true);
     });
+    document.getElementById("btn-confirm-hazard").addEventListener("click", () => {
+      closeConfirmPanel(false);
+      sendSosTriage(2, "HAZARD / ROAD BLOCKED nearby", true);
+    });
     document.getElementById("btn-confirm-supplies").addEventListener("click", () => {
-      document.getElementById("help-confirm-panel").classList.add("hidden");
+      closeConfirmPanel(false);
       sendSosTriage(2, "Need medicine, water, or a neighbor check-in", true);
     });
 
@@ -1572,17 +1999,15 @@
         matchedPeer.ed25519Hex = certOut.ed25519Hex;
         matchedPeer.x25519Hex = certOut.x25519Hex;
         matchedPeer.phoneHint = phone;
-        state.pinnedPeerKeys.set(matchedPeer.destHex, {
-          x25519Hex: certOut.x25519Hex,
-          ed25519Hex: certOut.ed25519Hex,
-          verified: true,
-        });
+        upsertPinnedPeer(matchedPeer.destHex, certOut.ed25519Hex, certOut.x25519Hex, true);
         statusEl.style.color = "var(--green)";
         statusEl.textContent = `✓ Verified salted Balloon-64KiB cert: ${phone} -> ${matchedPeer.alias}`;
+        announceA11y(statusEl.textContent);
         selectPeer(matchedPeer.destHex);
       } else {
         statusEl.style.color = "var(--amber)";
         statusEl.textContent = `No offline PhoneAttestationCert v2 matching "${phone}".`;
+        announceA11y(statusEl.textContent);
       }
     });
 
@@ -1598,10 +2023,10 @@
 
     document.getElementById("btn-restore-seed").addEventListener("click", () => {
       const entered = prompt(
-        `Enter your 12-word ${BRAND_NAME} transfer phrase (hyphen or space separated):`,
+        `Enter your 24-word ${BRAND_NAME} recovery phrase (or 12-word transfer phrase):`,
         state.transferPhrase
       );
-      if (entered) applyTransferPhrase(entered);
+      if (entered) applyRecoveryOrTransferPhrase(entered);
     });
   }
 

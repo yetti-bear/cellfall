@@ -8,12 +8,12 @@ echo "=== Checking CellFall™ Automatic Trademark & GSM-7 Compliance ==="
 
 # 1. Block premature federal registration marking (CellFall® / CELLFALL®) before USPTO certificate issuance.
 if rg -n -i "cellfall[[:space:]]*®" "${ROOT_DIR}" \
-  --glob '!target/**' \
-  --glob '!.git/**' \
-  --glob '!mobile-app/.dart_tool/**' \
-  --glob '!web-portal/dist/**' \
-  --glob '!scripts/check_trademark.sh' \
-  --glob '!GEMINI.md'; then
+  --glob '!**/target/**' \
+  --glob '!**/.git/**' \
+  --glob '!**/mobile-app/.dart_tool/**' \
+  --glob '!**/web-portal/dist/**' \
+  --glob '!**/scripts/check_trademark.sh' \
+  --glob '!**/GEMINI.md'; then
   echo "ERROR: Premature 'CellFall®' symbol detected! Use 'CellFall™' until USPTO issues registration."
   FAIL=1
 fi

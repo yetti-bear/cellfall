@@ -30,14 +30,24 @@ pub const ESP32S3_MAX_ROUTES: usize = 384;
 /// Periodic repeater route-announcement interval (`15 minutes`, `B-02`).
 pub const PORTAL_ANNOUNCE_INTERVAL_MS: u64 = 15 * 60 * 1000;
 
+/// Sentinel coordinate (`i32::MIN`) marking an unfixed/absent GPS coordinate on standalone button nodes
+/// so `(0, 0)` never masquerades as a real fix at Null Island (`0.00°N, 0.00°E`, `L-16`).
+pub const UNKNOWN_COORD_E6: i32 = i32::MIN;
+
 /// Coarsens GPS microdegrees (`1e-6 deg`) to `0.01 deg` (`~1.1 km` neighborhood grid, `D-11`, `§4 #5`)
-/// on unencrypted physical-button `"I'M OKAY"` broadcasts so passive RF scanners cannot pinpoint exact homes.
+/// on unencrypted physical-button `"I'M OKAY"` broadcasts so passive RF scanners cannot pinpoint exact homes,
+/// preserving `UNKNOWN_COORD_E6` (`i32::MIN`) when no GPS fix is available (`L-16`).
 pub const fn coarsen_neighborhood_coord_e6(coord_e6: i32) -> i32 {
-    mesh_core::wire::coarsen_coord_e6(coord_e6)
+    if coord_e6 == UNKNOWN_COORD_E6 {
+        UNKNOWN_COORD_E6
+    } else {
+        mesh_core::wire::coarsen_coord_e6(coord_e6)
+    }
 }
 
-/// RFC 1055 SLIP (`0xC0`) packet framing for zero-copy USB-Serial / UART LoRa bridging between
-/// `Heltec WiFi LoRa 32 V3` (`ESP32-S3 + SX1262`) and `mesh-gateway` (`P2-04`, `P2-06`).
+/// RFC 1055 SLIP (`0xC0`) packet framing with a mandatory trailing 2-byte big-endian `CRC-16/CCITT-FALSE`
+/// (`init = 0xFFFF`, `poly = 0x1021`) integrity check for USB-Serial / UART LoRa bridging between
+/// `Heltec WiFi LoRa 32 V3` (`ESP32-S3 + SX1262`) and `mesh-gateway` (`L-02`, `P2-13`, `§ 112(a) #13`).
 pub mod slip {
     use alloc::vec::Vec;
     use mesh_core::wire::LORA_MAX_FRAME_LEN;
@@ -46,29 +56,59 @@ pub mod slip {
     pub const ESC: u8 = 0xDB;
     pub const ESC_END: u8 = 0xDC;
     pub const ESC_ESC: u8 = 0xDD;
+    pub const CRC_TRAILER_BYTES: usize = 2;
+    pub const MAX_DECODED_BYTES: usize = LORA_MAX_FRAME_LEN + CRC_TRAILER_BYTES;
+
+    /// Computes `CRC-16/CCITT-FALSE` (`init = 0xFFFF`, `poly = 0x1021`, `crc(b"123456789") == 0x29B1`).
+    pub const fn crc16_ccitt_false(bytes: &[u8]) -> u16 {
+        let mut crc: u16 = 0xFFFF;
+        let mut i = 0;
+        while i < bytes.len() {
+            crc ^= (bytes[i] as u16) << 8;
+            let mut bit = 0;
+            while bit < 8 {
+                if (crc & 0x8000) != 0 {
+                    crc = (crc << 1) ^ 0x1021;
+                } else {
+                    crc <<= 1;
+                }
+                bit += 1;
+            }
+            i += 1;
+        }
+        crc
+    }
+
+    #[inline]
+    fn push_escaped(out: &mut Vec<u8>, b: u8) {
+        match b {
+            END => {
+                out.push(ESC);
+                out.push(ESC_END);
+            }
+            ESC => {
+                out.push(ESC);
+                out.push(ESC_ESC);
+            }
+            other => out.push(other),
+        }
+    }
 
     pub fn encode_frame(payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(payload.len() + 8);
+        let crc = crc16_ccitt_false(payload).to_be_bytes();
+        let mut out = Vec::with_capacity(payload.len() + 10);
         out.push(END);
         for &b in payload {
-            match b {
-                END => {
-                    out.push(ESC);
-                    out.push(ESC_END);
-                }
-                ESC => {
-                    out.push(ESC);
-                    out.push(ESC_ESC);
-                }
-                other => out.push(other),
-            }
+            push_escaped(&mut out, b);
         }
+        push_escaped(&mut out, crc[0]);
+        push_escaped(&mut out, crc[1]);
         out.push(END);
         out
     }
 
     pub struct SlipDecoder {
-        buf: [u8; LORA_MAX_FRAME_LEN],
+        buf: [u8; MAX_DECODED_BYTES],
         len: usize,
         in_escape: bool,
         overflowed: bool,
@@ -83,20 +123,32 @@ pub mod slip {
     impl SlipDecoder {
         pub const fn new() -> Self {
             Self {
-                buf: [0u8; LORA_MAX_FRAME_LEN],
+                buf: [0u8; MAX_DECODED_BYTES],
                 len: 0,
                 in_escape: false,
                 overflowed: false,
             }
         }
 
-        /// Feeds one serial byte; returns `Some(frame_bytes)` when a complete non-empty `<= 220 B` frame ends.
+        /// Feeds one serial byte; returns `Some(frame_bytes)` when a complete non-empty `<= 220 B` frame
+        /// terminates at `END` AND its 2-byte `CRC-16/CCITT-FALSE` trailer verifies (`L-02`, `P2-13`).
         pub fn push_byte(&mut self, byte: u8) -> Option<Vec<u8>> {
             match byte {
                 END => {
-                    let valid = !self.overflowed && !self.in_escape && self.len > 0;
+                    let valid = !self.overflowed
+                        && !self.in_escape
+                        && self.len > CRC_TRAILER_BYTES
+                        && self.len <= MAX_DECODED_BYTES;
                     let out = if valid {
-                        Some(self.buf[..self.len].to_vec())
+                        let body_len = self.len - CRC_TRAILER_BYTES;
+                        let body = &self.buf[..body_len];
+                        let rx_crc =
+                            u16::from_be_bytes([self.buf[body_len], self.buf[body_len + 1]]);
+                        if crc16_ccitt_false(body) == rx_crc {
+                            Some(body.to_vec())
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -128,7 +180,7 @@ pub mod slip {
                         b
                     };
                     if !self.overflowed {
-                        if self.len < LORA_MAX_FRAME_LEN {
+                        if self.len < MAX_DECODED_BYTES {
                             self.buf[self.len] = decoded;
                             self.len += 1;
                         } else {
@@ -149,7 +201,7 @@ pub enum PortalWifiState {
     SleepingPowerSave,
 }
 
-/// Honest delivery lifecycle for the physical `"I'M OKAY"` check-in button (`D-11`, `P2-05`).
+/// Honest delivery lifecycle for the physical `"I'M OKAY"` check-in button (`D-11`, `P2-05`, `C-5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OkayCheckInState {
     Idle,
@@ -157,7 +209,8 @@ pub enum OkayCheckInState {
     Queued { at_ms: u64 },
     /// Frame physically transmitted on 915 MHz LoRa (`IRQ_TX_DONE`), awaiting overheard neighbor rebroadcast.
     TransmittedRf { at_ms: u64 },
-    /// Overheard our own signed `(local_id, pending_okay_packet_id)` rebroadcast by a neighbor (`hop_count >= 1`).
+    /// Overheard our own signed `(local_id, pending_okay_packet_id)` echoed by a 1+ hop neighbor (`C-5`:
+    /// explicitly labeled `"ECHO HEARD — Not delivery confirm"` on OLED, never a delivery confirmation!).
     RelayedByNeighbor { at_ms: u64 },
 }
 
@@ -183,8 +236,10 @@ pub struct Esp32PortalController {
 }
 
 impl Esp32PortalController {
-    pub fn new(hw_efuse_seed: [u8; 32], node_owner_label: &str, region: RfRegion) -> Self {
+    pub fn new(mut hw_efuse_seed: [u8; 32], node_owner_label: &str, region: RfRegion) -> Self {
+        use zeroize::Zeroize;
         let id = IdentityKeypair::from_seed(hw_efuse_seed);
+        hw_efuse_seed.zeroize();
         let caps = AnnouncePayload::CAP_REPEATER
             | AnnouncePayload::CAP_DTN_MAILBOX
             | AnnouncePayload::CAP_CAPTIVE_PORTAL;
@@ -269,10 +324,11 @@ impl Esp32PortalController {
         self.wifi_state
     }
 
-    /// Handles a physical button press of duration `held_ms` (`D-11`, `P2-05`, `P2-34`):
+    /// Handles a physical button press of duration `held_ms` (`D-11`, `P2-05`, `P2-34`, `L-16`):
     /// - Short tap (`< 2s`): wakes Wi-Fi `"Emergency-Text-Network"` portal for 15 minutes.
-    /// - 2-second hold (`>= 2s`): queues an Ed25519-signed, neighborhood-coarsened `P0Sos` `"I AM OKAY"` check-in
-    ///   (setting honest `OkayCheckInState::Queued` and recording `pending_okay_packet_id`).
+    /// - 2-second hold (`>= 2s`): queues an Ed25519-signed, neighborhood-coarsened `P0Sos` `"I AM OKAY"` check-in,
+    ///   encoding `UNKNOWN_COORD_E6` (`i32::MIN`) instead of `(0, 0)` when no GPS fix is present and `timestamp_s = 0`
+    ///   when the MCU clock has not yet received wall-clock epoch calibration (`L-16`).
     pub fn handle_physical_button(
         &mut self,
         held_ms: u64,
@@ -287,13 +343,31 @@ impl Esp32PortalController {
             return Vec::new();
         }
 
+        let (eff_lat, eff_lon) = if (lat_e6 == 0 && lon_e6 == 0)
+            || lat_e6 == UNKNOWN_COORD_E6
+            || lon_e6 == UNKNOWN_COORD_E6
+        {
+            (UNKNOWN_COORD_E6, UNKNOWN_COORD_E6)
+        } else {
+            (
+                coarsen_neighborhood_coord_e6(lat_e6),
+                coarsen_neighborhood_coord_e6(lon_e6),
+            )
+        };
+        let now_s = now_ms / 1000;
+        let calibrated_ts = if now_s >= 1_700_000_000 {
+            now_s.min(u32::MAX as u64) as u32
+        } else {
+            0
+        };
+
         let note = alloc::format!("{} OK", self.node_owner_label);
         let checkin = TriageCheckIn::new_signed(
             self.router.identity(),
             TriageCode::Safe,
-            coarsen_neighborhood_coord_e6(lat_e6),
-            coarsen_neighborhood_coord_e6(lon_e6),
-            (now_ms / 1000) as u32,
+            eff_lat,
+            eff_lon,
+            calibrated_ts,
             battery_pct,
             &note,
             TriageCheckIn::MAX_SIGNED_LORA_NOTE_BYTES,
@@ -304,7 +378,7 @@ impl Esp32PortalController {
             FrameFlags::NONE,
             DestinationId::BROADCAST,
             checkin.encode(),
-            now_ms / 1000,
+            now_s,
         ) else {
             return Vec::new();
         };
@@ -336,7 +410,6 @@ impl Esp32PortalController {
 
     /// Transitions `TransmittedRf -> RelayedByNeighbor` STRICTLY when overhearing a neighbor's RF repeat
     /// (`hop_count >= 1`) of our own Ed25519-signed `(local_id, pending_okay_packet_id)` `SosBroadcast` (`P2-05`).
-    /// Forged/unrelated `DeliveryAck` or spoofed frames can NEVER trigger OLED confirmation!
     pub fn observe_overheard_rf_frame(&mut self, frame: &WireFrame, now_ms: u64) -> bool {
         let Some(expected_pid) = self.pending_okay_packet_id else {
             return false;
@@ -361,15 +434,21 @@ impl Esp32PortalController {
         true
     }
 
-    /// Renders honest, plain-English 4-line status text for the Heltec V3 OLED (`D-11`, `P2-05`, `P2-L6`).
+    /// Renders honest, plain-English 4-line status text (`<= 21` cols) for the Heltec V3 OLED (`D-11`, `C-5`):
+    /// Never displays delivery-style `"RELAYED"` confirmation on an overheard 1-hop echo (`C-5`).
     pub fn render_oled_lines(&self, battery_pct: u8, now_ms: u64) -> OledScreenLines {
+        let batt_line = if battery_pct > 100 {
+            String::from("Battery: USB / N/A")
+        } else {
+            alloc::format!("Node Battery: {}%", battery_pct)
+        };
         match self.okay_state {
             OkayCheckInState::Queued { at_ms } if now_ms.saturating_sub(at_ms) <= 60_000 => {
                 return OledScreenLines {
                     line1: String::from("QUEUED: I'M OKAY"),
                     line2: String::from("Waiting clear RF"),
                     line3: String::from("on 915 MHz mesh.."),
-                    line4: alloc::format!("Node Battery: {}%", battery_pct.min(100)),
+                    line4: batt_line,
                 };
             }
             OkayCheckInState::TransmittedRf { at_ms }
@@ -379,17 +458,17 @@ impl Esp32PortalController {
                     line1: String::from("TX DONE: I'M OKAY"),
                     line2: String::from("Sent on 915 MHz"),
                     line3: String::from("Wait peer repeat"),
-                    line4: alloc::format!("Node Battery: {}%", battery_pct.min(100)),
+                    line4: batt_line,
                 };
             }
             OkayCheckInState::RelayedByNeighbor { at_ms }
                 if now_ms.saturating_sub(at_ms) <= 60_000 =>
             {
                 return OledScreenLines {
-                    line1: String::from("RELAYED: I'M OKAY"),
-                    line2: String::from("Heard peer repeat"),
-                    line3: String::from("on 915 MHz mesh!"),
-                    line4: alloc::format!("Node Battery: {}%", battery_pct.min(100)),
+                    line1: String::from("ECHO HEARD: I'M OKAY"),
+                    line2: String::from("1+ hop echo heard"),
+                    line3: String::from("Not delivery confirm"),
+                    line4: batt_line,
                 };
             }
             _ => {}
@@ -524,19 +603,36 @@ mod tests {
         assert!(!ctrl.observe_overheard_rf_frame(&hold_frames[0], 17_600)); // hop_count == 0
         assert_eq!(ctrl.render_oled_lines(88, 17_700).line1, "TX DONE: I'M OKAY");
 
-        // Only a neighbor's overheard rebroadcast (`hop_count >= 1`) of our signed SosBroadcast confirms!
+        // Only a neighbor's overheard rebroadcast (`hop_count >= 1`) of our signed SosBroadcast transitions to ECHO HEARD (`C-5`)!
         let mut relayed = hold_frames[0].clone();
         relayed.header.hop_count = 1;
         relayed.header.hop_limit -= 1;
         assert!(ctrl.observe_overheard_rf_frame(&relayed, 18_000));
-        assert_eq!(ctrl.render_oled_lines(88, 19_000).line1, "RELAYED: I'M OKAY");
+        let echoed_oled = ctrl.render_oled_lines(88, 19_000);
+        assert_eq!(echoed_oled.line1, "ECHO HEARD: I'M OKAY");
+        assert_eq!(echoed_oled.line3, "Not delivery confirm");
+
+        // L-16: When no GPS fix (`0, 0`) and uncalibrated boot uptime (`15_000 ms`) are passed,
+        // `handle_physical_button` must stamp `UNKNOWN_COORD_E6` (`i32::MIN`) and `timestamp_s = 0`!
+        let unfixed_frames = ctrl.handle_physical_button(2_500, 0, 75, 0, 0, 22_000);
+        let unfixed_triage =
+            TriageCheckIn::decode(unfixed_frames[0].payload_without_pow()).unwrap();
+        assert_eq!(unfixed_triage.lat_e6, UNKNOWN_COORD_E6);
+        assert_eq!(unfixed_triage.lon_e6, UNKNOWN_COORD_E6);
+        assert_eq!(unfixed_triage.timestamp_s, 0);
     }
 
     #[test]
-    fn heltec_v3_oled_delays_distinct_glyphs_slip_edns0_dns_and_http_work() {
+    fn heltec_v3_oled_delays_distinct_glyphs_slip_crc16_csp_vbat_polarity_and_dns_work() {
         let vbat = adc_mv_to_vbat_mv(800);
         assert_eq!(vbat, 3920);
         assert!((70..=76).contains(&vbat_mv_to_percent(vbat)));
+
+        // M-plus: Heltec V3 (`GPIO37=LOW` active -> 810 mV, `HIGH` -> 12 mV) vs Heltec V3.2 (`LOW` -> 15 mV, `HIGH` -> 790 mV)
+        // vs USB-only without LiPo (`LOW` -> 10 mV, `HIGH` -> 12 mV -> `None`, never a fake 82% battery)!
+        assert_eq!(select_heltec_vbat_adc_mv(810, 12), Some(810));
+        assert_eq!(select_heltec_vbat_adc_mv(15, 790), Some(790));
+        assert_eq!(select_heltec_vbat_adc_mv(10, 12), None);
 
         let mut oled = Ssd1306Oled::new(
             MockI2c::default(),
@@ -560,17 +656,28 @@ mod tests {
         assert_eq!(oled.i2c.writes.len(), 18);
         assert!(oled.framebuffer.iter().any(|&b| b != 0));
 
-        // SLIP 0xC0 / 0xDB round-trip test (`P2-04`, `P2-06`)
+        // L-02 / P2-13 / §112 #13: SLIP CRC-16/CCITT-FALSE standard vector (`0x29B1`), round-trip, and 1-bit tamper rejection!
+        assert_eq!(slip::crc16_ccitt_false(b"123456789"), 0x29B1);
         let raw_pkt = [0x01, slip::END, 0x42, slip::ESC, 0xFF];
         let encoded_slip = slip::encode_frame(&raw_pkt);
         let mut dec = slip::SlipDecoder::new();
         let mut got = None;
-        for b in encoded_slip {
+        for &b in &encoded_slip {
             if let Some(f) = dec.push_byte(b) {
                 got = Some(f);
             }
         }
         assert_eq!(got.as_deref(), Some(&raw_pkt[..]));
+
+        let mut corrupted_slip = encoded_slip.clone();
+        corrupted_slip[2] ^= 0x04; // Flip 1 bit inside SLIP body -> CRC-16 MUST reject!
+        let mut bad_got = None;
+        for b in corrupted_slip {
+            if let Some(f) = dec.push_byte(b) {
+                bad_got = Some(f);
+            }
+        }
+        assert!(bad_got.is_none(), "L-02: SLIP decoder must reject 1-bit CRC-16 corruption");
 
         // 3A. Type-A query WITH trailing 11-byte EDNS0 OPT Additional RR (`ARCOUNT = 1`) (`D-10`):
         let edns0_a_query = [
@@ -593,7 +700,7 @@ mod tests {
         assert_eq!(n_aaaa, 23);
         assert_eq!(&dns_out[6..8], &[0x00, 0x00]);
 
-        // 4. Captive HTTP probe 302 redirect & gzipped WASM route
+        // 4. Captive HTTP probe 302 redirect, gzipped WASM route, & mandatory Content-Security-Policy header (`L-01`, `P2-12`)!
         let bundle = PortalAssetBundle {
             index_html_gz: &[0x1f, 0x8b, 0x08],
             styles_css_gz: &[0x1f, 0x8b, 0x08],
@@ -606,12 +713,24 @@ mod tests {
                 location: "http://192.168.4.1/"
             }
         );
+        let wasm_route = route_captive_http_request(b"GET /mesh_wasm.wasm HTTP/1.1\r\n", &bundle);
         assert_eq!(
-            route_captive_http_request(b"GET /mesh_wasm.wasm HTTP/1.1\r\n", &bundle),
+            wasm_route,
             CaptiveHttpResponse::GzippedAsset {
                 content_type: "application/wasm",
                 body_gz: &[0x1f, 0x8b, 0x08, 0xAA]
             }
+        );
+        let raw_http = format_captive_http_response(wasm_route);
+        let hdr_end = raw_http
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        let hdr_str = core::str::from_utf8(&raw_http[..hdr_end]).unwrap();
+        assert!(
+            hdr_str.contains("Content-Security-Policy:")
+                && hdr_str.contains(CAPTIVE_PORTAL_CSP_VALUE),
+            "L-01: Captive HTTP response must include strict Content-Security-Policy header"
         );
 
         #[cfg(feature = "embed-portal-dist")]

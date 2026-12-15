@@ -16,16 +16,16 @@ UF2_OUT="${OUT_DIR}/cellfall_rak4631_solar.uf2"
 echo "=== [1/3] Running CellFall™ RAK4631 (nRF52840 + SX1262 + Schmitt Solar + QSPI DTN) BSP Unit Tests ==="
 cargo test --manifest-path "${FW_DIR}/Cargo.toml"
 
-echo "=== [2/3] Cross-Compiling Bare-Metal ARM Cortex-M4F ELF (thumbv7em-none-eabihf, App Base 0x00026000) ==="
-RUSTFLAGS="-C link-arg=-T${FW_DIR}/memory.x -C link-arg=--nmagic" \
-  cargo build \
+echo "=== [2/3] Cross-Compiling Bare-Metal ARM Cortex-M4F ELF via build.rs (thumbv7em-none-eabihf, App Base 0x00026000) ==="
+cargo build \
   --manifest-path "${FW_DIR}/Cargo.toml" \
   --bin rak4631_solar \
   --target thumbv7em-none-eabihf \
   --release
 
 mkdir -p "${OUT_DIR}"
-ELF_PATH="${FW_DIR}/target/thumbv7em-none-eabihf/release/rak4631_solar"
+EFFECTIVE_TARGET_DIR="${CARGO_TARGET_DIR:-${FW_DIR}/target}"
+ELF_PATH="${EFFECTIVE_TARGET_DIR}/thumbv7em-none-eabihf/release/rak4631_solar"
 
 python3 - "${ELF_PATH}" "${BIN_OUT}" "${UF2_OUT}" <<'PY'
 import pathlib
@@ -38,7 +38,7 @@ uf2_path = pathlib.Path(sys.argv[3])
 
 elf = elf_path.read_bytes()
 
-# 1. Hard-reject archive (.rlib) or non-ARM32 ELF inputs (Red-Team D-01 CI gate!)
+# 1. Hard-reject archive (.rlib) or non-ARM32 ELF inputs (Red-Team D-01 & C-7 CI gate!)
 if elf.startswith(b"!<arch>\n"):
     raise SystemExit("FATAL (D-01): Input is an ar/rlib archive, not a linked Cortex-M4F ELF executable!")
 if len(elf) < 52 or elf[:4] != b"\x7fELF":
@@ -70,31 +70,36 @@ if e_type != 2 or e_machine != 40:
 # 2. Extract all loadable PT_LOAD segments by physical flash LMA (p_paddr) — equivalent to `objcopy -O binary`
 PT_LOAD = 1
 APP_BASE = 0x00026000
-BOOTLOADER_BASE = 0x000F4000
+APP_FLASH_CEILING = 0x000E4000  # Preserves 0x000E4000..0x000ED000 for NVMC DTN Ring + TRNG salt!
 
 segments = []
+saw_sram_relocated_data = False
 for i in range(e_phnum):
     off = e_phoff + i * e_phentsize
     p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align = struct.unpack_from(
         "<IIIIIIII", elf, off
     )
     if p_type == PT_LOAD and p_filesz > 0:
-        if not (APP_BASE <= p_paddr < BOOTLOADER_BASE):
+        if not (APP_BASE <= p_paddr < APP_FLASH_CEILING):
             raise SystemExit(
-                f"FATAL (D-01): PT_LOAD segment LMA 0x{p_paddr:08x} outside RAK4631 app flash [0x26000..0xF4000)!"
+                f"FATAL (D-01): PT_LOAD segment LMA 0x{p_paddr:08x} outside RAK4631 app flash [0x26000..0xE4000)!"
             )
+        if 0x20006000 <= p_vaddr < 0x20040000:
+            saw_sram_relocated_data = True
         segments.append((p_paddr, elf[p_offset : p_offset + p_filesz]))
 
 if not segments:
-    raise SystemExit("FATAL (D-01): ELF contains zero non-empty PT_LOAD flash segments!")
+    raise SystemExit("FATAL (C-7): ELF contains zero non-empty PT_LOAD flash segments!")
+if not saw_sram_relocated_data:
+    raise SystemExit("FATAL (P2-02): Expected initialized SRAM .data PT_LOAD segment (VMA in 0x20006000..0x20040000, LMA in FLASH)!")
 
 segments.sort(key=lambda s: s[0])
 min_addr = segments[0][0]
 max_addr = max(addr + len(data) for addr, data in segments)
 if min_addr != APP_BASE:
-    raise SystemExit(f"FATAL (D-01): Vector table must start at 0x{APP_BASE:08x}, got 0x{min_addr:08x}!")
-if max_addr > BOOTLOADER_BASE:
-    raise SystemExit(f"FATAL (D-01): Firmware end 0x{max_addr:08x} overlaps UF2 bootloader at 0x{BOOTLOADER_BASE:08x}!")
+    raise SystemExit(f"FATAL (C-7): Vector table must start at 0x{APP_BASE:08x}, got 0x{min_addr:08x}!")
+if max_addr > APP_FLASH_CEILING:
+    raise SystemExit(f"FATAL (M-16): Firmware end 0x{max_addr:08x} overlaps NVMC DTN Ring at 0x{APP_FLASH_CEILING:08x}!")
 
 flat = bytearray(b"\xff" * (max_addr - APP_BASE))
 for addr, data in segments:

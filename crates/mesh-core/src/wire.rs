@@ -70,6 +70,8 @@ pub enum FrameType {
     CustodySync = 5,
     Bulletin = 6,
     SmsRelay = 7,
+    NeighborChallenge = 8,
+    NeighborResponse = 9,
 }
 
 impl FrameType {
@@ -83,23 +85,24 @@ impl FrameType {
             5 => Some(Self::CustodySync),
             6 => Some(Self::Bulletin),
             7 => Some(Self::SmsRelay),
+            8 => Some(Self::NeighborChallenge),
+            9 => Some(Self::NeighborResponse),
             _ => None,
         }
     }
 }
 
-/// 5-bit compact frame flags packed alongside the 11-bit payload length.
+/// 5-bit compact frame flags (`bits 0..=4`, all strictly disjoint) packed alongside the 11-bit payload length (`P2-06`, `M-01`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FrameFlags(pub u8);
 
 impl FrameFlags {
     pub const NONE: Self = Self(0);
     pub const REQ_ACK: u8 = 1 << 0;
-    pub const IS_ATTESTED: u8 = 1 << 1;
+    /// Transit-mutable flag stamped on `Announce` frames that crossed a `BackhaulWormhole` link.
+    pub const WORMHOLE_TRANSIT: u8 = 1 << 1;
     pub const HAS_POW: u8 = 1 << 2;
     pub const FALLBACK_ROUTE: u8 = 1 << 3;
-    /// Transit-mutable flag stamped on `Announce` frames that crossed a `BackhaulWormhole` link.
-    pub const WORMHOLE_TRANSIT: u8 = 1 << 3;
     pub const CODEC2_VOICE: u8 = 1 << 4;
 
     pub const fn contains(self, bit: u8) -> bool {
@@ -227,13 +230,14 @@ pub struct FrameHeader {
 
 impl FrameHeader {
     /// 38-byte Additional Authenticated Data (AAD) binding immutable end-to-end fields into AEAD tags.
-    /// Excludes mutable transit fields (`hop_limit`, `hop_count`, `FALLBACK_ROUTE`, `HAS_POW`, `next_hop_hint`, `prev_hop_hint`).
+    /// Excludes mutable transit fields (`hop_limit`, `hop_count`, `WORMHOLE_TRANSIT`, `FALLBACK_ROUTE`, `HAS_POW`, `next_hop_hint`, `prev_hop_hint`).
     pub fn aead_aad(&self) -> [u8; 38] {
         let mut aad = [0u8; 38];
         aad[0] = ((self.version & 0x03) << 6)
             | ((self.qos as u8 & 0x03) << 4)
             | (self.frame_type as u8 & 0x0F);
-        aad[1] = self.flags.0 & !(FrameFlags::FALLBACK_ROUTE | FrameFlags::HAS_POW);
+        aad[1] = self.flags.0
+            & !(FrameFlags::WORMHOLE_TRANSIT | FrameFlags::FALLBACK_ROUTE | FrameFlags::HAS_POW);
         aad[2..6].copy_from_slice(&self.packet_id.to_be_bytes());
         aad[6..22].copy_from_slice(&self.destination.0);
         aad[22..38].copy_from_slice(&self.source.0);
@@ -652,6 +656,46 @@ pub const fn coarsen_coord_e6(coord_e6: i32) -> i32 {
     }
 }
 
+/// Returns `true` if `c` is an ASCII/C1 control character (`0x00..=0x1F`, `0x7F..=0x9F`)
+/// or a Unicode bidirectional override/embedding/isolate/BOM character (`M-02`, `P2-41`).
+pub const fn is_prohibited_mesh_char(c: char) -> bool {
+    let u = c as u32;
+    u < 0x20
+        || (u >= 0x7F && u <= 0x9F)
+        || u == 0x200E
+        || u == 0x200F
+        || (u >= 0x202A && u <= 0x202E)
+        || (u >= 0x2066 && u <= 0x2069)
+        || u == 0xFEFF
+}
+
+/// Validates that `s` contains zero prohibited control/ANSI/NUL or Unicode Bidi spoofing codepoints (`M-02`, `P2-41`).
+pub fn validate_safe_mesh_text(s: &str) -> bool {
+    !s.chars().any(is_prohibited_mesh_char)
+}
+
+/// Strips prohibited control/Bidi characters (converting whitespace controls `\n`/`\r`/`\t` to `' '`)
+/// and truncates cleanly on a UTF-8 character boundary (`<= max_bytes`).
+pub fn sanitize_mesh_text(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for c in raw.chars() {
+        let mapped = if matches!(c, '\n' | '\r' | '\t') {
+            Some(' ')
+        } else if is_prohibited_mesh_char(c) {
+            None
+        } else {
+            Some(c)
+        };
+        if let Some(mc) = mapped {
+            if out.len() + mc.len_utf8() > max_bytes {
+                break;
+            }
+            out.push(mc);
+        }
+    }
+    out
+}
+
 /// Structured emergency check-in / triage status supporting stateless self-authenticating `Ed25519` sender signatures (`P2-17`, `P2-34`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -716,13 +760,13 @@ impl TriageCheckIn {
             lat_e6,
             lon_e6,
             timestamp_s,
-            battery_pct,
-            note,
+            battery_pct: battery_pct.min(100),
+            note: sanitize_mesh_text(&note, Self::MAX_NOTE_BYTES),
             auth: None,
         }
     }
 
-    /// Creates and signs a self-authenticating `TriageCheckIn` truncated cleanly to `max_note_bytes` on a UTF-8 char boundary.
+    /// Creates and signs a self-authenticating `TriageCheckIn` sanitized and truncated cleanly to `max_note_bytes` on a UTF-8 char boundary.
     pub fn new_signed(
         signer: &crate::crypto::IdentityKeypair,
         code: TriageCode,
@@ -734,11 +778,7 @@ impl TriageCheckIn {
         max_note_bytes: usize,
     ) -> Self {
         let cap = max_note_bytes.min(Self::MAX_NOTE_BYTES);
-        let mut note_len = raw_note.len().min(cap);
-        while note_len > 0 && !raw_note.is_char_boundary(note_len) {
-            note_len -= 1;
-        }
-        let clean_note = String::from(&raw_note[..note_len]);
+        let clean_note = sanitize_mesh_text(raw_note, cap);
         let clamped_batt = battery_pct.min(100);
         let ed25519_pub = signer.ed25519_public_bytes();
         let x25519_pub = signer.x25519_public_bytes();
@@ -795,6 +835,9 @@ impl TriageCheckIn {
         let Some(ref auth) = self.auth else {
             return false;
         };
+        if !validate_safe_mesh_text(&self.note) {
+            return false;
+        }
         if crate::crypto::compute_destination_id(&auth.ed25519_pub, &auth.x25519_pub)
             != claimed_source
         {
@@ -817,17 +860,9 @@ impl TriageCheckIn {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        // UTF-8 safe char-boundary truncation so non-ASCII emergency notes never slice mid-codepoint (F-09).
-        let max_b = if self.auth.is_some() {
-            Self::MAX_NOTE_BYTES
-        } else {
-            Self::MAX_NOTE_BYTES
-        };
-        let mut note_len = self.note.len().min(max_b);
-        while note_len > 0 && !self.note.is_char_boundary(note_len) {
-            note_len -= 1;
-        }
-        let note_bytes = &self.note.as_bytes()[..note_len];
+        let clean = sanitize_mesh_text(&self.note, Self::MAX_NOTE_BYTES);
+        let note_bytes = clean.as_bytes();
+        let note_len = note_bytes.len();
         let auth_extra = if self.auth.is_some() {
             TriageAuth::LEN
         } else {
@@ -871,8 +906,12 @@ impl TriageCheckIn {
         if note_len > Self::MAX_NOTE_BYTES || buf.len() != expected_len {
             return Err(WireError::MalformedPayload);
         }
-        // Lossy UTF-8 fallback guarantees a corrupted RF bit in a note never drops a life-safety SOS.
-        let note = String::from_utf8_lossy(&buf[15..15 + note_len]).into_owned();
+        let note_str =
+            core::str::from_utf8(&buf[15..15 + note_len]).map_err(|_| WireError::MalformedPayload)?;
+        if !validate_safe_mesh_text(note_str) {
+            return Err(WireError::MalformedPayload);
+        }
+        let note = String::from(note_str);
         let auth = if is_signed {
             let base = 15 + note_len;
             let mut ed25519_pub = [0u8; 32];

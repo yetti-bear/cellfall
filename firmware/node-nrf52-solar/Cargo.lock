@@ -292,6 +292,7 @@ dependencies = [
  "embedded-hal-async",
  "hal-sx1262",
  "mesh-core",
+ "zeroize",
 ]
 
 [[package]]

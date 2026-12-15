@@ -10,7 +10,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT_OR_FLAG="${1:-auto}"
 EXPLICIT_ELF="${2:-}"
 FW_MANIFEST="${ROOT_DIR}/firmware/node-esp32s3-portal/Cargo.toml"
-FW_TARGET_DIR="${ROOT_DIR}/firmware/node-esp32s3-portal/target"
+FW_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/firmware/node-esp32s3-portal/target}"
 
 export PATH="/opt/cargo/bin:${HOME}/.cargo/bin:${PATH}"
 if [[ -f "${HOME}/export-esp.sh" ]]; then
@@ -21,57 +21,58 @@ fi
 echo "=== [1/4] Building CellFall™ <200 KB Gzipped WASM Captive-Portal Assets ==="
 "${ROOT_DIR}/web-portal/build_portal.sh"
 
-echo "=== [2/4] Verifying Heltec V3 (ESP32-S3 + SX1262 + SSD1306 OLED + SLIP) Unit Tests & Embedded ROM ==="
+echo "=== [2/4] Verifying Heltec V3 (ESP32-S3 + SX1262 + SSD1306 OLED + SLIP CRC-16) Unit Tests & Embedded ROM ==="
 cargo test \
   --manifest-path "${FW_MANIFEST}" \
   --features embed-portal-dist
 
-echo "=== [3/4] Building & Verifying Freestanding Bare-Metal Firmware Image ==="
-if rustup toolchain list 2>/dev/null | grep -q '^esp'; then
-  cargo +esp build \
-    -Zbuild-std=core,alloc \
-    --manifest-path "${FW_MANIFEST}" \
-    --bin heltec_v3 \
-    --features embed-portal-dist,esp32s3-bin \
-    --target xtensa-esp32s3-none-elf \
-    --release
+echo "=== [3/4] Building & Verifying Freestanding Bare-Metal Xtensa ESP32-S3 Firmware Image (M-21 Non-Vacuous Gate) ==="
+if ! rustup toolchain list 2>/dev/null | grep -q '^esp'; then
+  echo "FATAL (M-21 / C-7): Xtensa ESP32-S3 Rust toolchain ('+esp') is NOT installed; refusing vacuous --check-only pass!"
+  echo "Install once with: espup install && source ~/export-esp.sh"
+  exit 1
+fi
+if ! command -v espflash >/dev/null 2>&1; then
+  echo "FATAL (M-21 / C-7): 'espflash' is NOT installed; refusing vacuous --check-only pass!"
+  echo "Install once with: cargo install espflash"
+  exit 1
+fi
 
-  BUILT_ELF="${FW_TARGET_DIR}/xtensa-esp32s3-none-elf/release/heltec_v3"
-  if [[ ! -f "${BUILT_ELF}" ]]; then
-    echo "ERROR: Expected Xtensa ESP32-S3 ELF not produced at ${BUILT_ELF}"
-    exit 1
-  fi
+cargo +esp build \
+  -Zbuild-std=core,alloc \
+  --manifest-path "${FW_MANIFEST}" \
+  --bin heltec_v3 \
+  --features embed-portal-dist,esp32s3-bin \
+  --target xtensa-esp32s3-none-elf \
+  --release
 
-  if command -v espflash >/dev/null 2>&1; then
-    IMAGE_BIN="${FW_TARGET_DIR}/xtensa-esp32s3-none-elf/release/heltec_v3_flash_image.bin"
-    espflash save-image --chip esp32s3 --merge "${BUILT_ELF}" "${IMAGE_BIN}"
-    python3 - "${IMAGE_BIN}" "${BUILT_ELF}" <<'PY'
+BUILT_ELF="${FW_TARGET_DIR}/xtensa-esp32s3-none-elf/release/heltec_v3"
+if [[ ! -f "${BUILT_ELF}" ]]; then
+  echo "FATAL (C-7): Expected Xtensa ESP32-S3 ELF not produced at ${BUILT_ELF}"
+  exit 1
+fi
+
+IMAGE_BIN="${FW_TARGET_DIR}/xtensa-esp32s3-none-elf/release/heltec_v3_flash_image.bin"
+espflash save-image --chip esp32s3 --merge "${BUILT_ELF}" "${IMAGE_BIN}"
+python3 - "${IMAGE_BIN}" "${BUILT_ELF}" <<'PY'
 import os, struct, sys
 img_path, elf_path = sys.argv[1], sys.argv[2]
 with open(elf_path, "rb") as f:
-    ehdr = f.read(20)
+    ehdr = f.read(52)
 assert ehdr[:4] == b"\x7fELF", "invalid ELF magic"
-e_machine = struct.unpack("<H", ehdr[18:20])[0]
-assert e_machine == 94, f"expected EM_XTENSA (94), got {e_machine}"
+e_type, e_machine, _e_ver, e_entry = struct.unpack("<HHII", ehdr[16:28])
+assert e_type == 2 and e_machine == 94, f"expected ET_EXEC (2) EM_XTENSA (94), got type={e_type} machine={e_machine}"
+assert e_entry != 0, "expected non-zero Xtensa entry point"
 size = os.path.getsize(img_path)
 with open(img_path, "rb") as f:
     first_byte = f.read(1)
 assert first_byte == b"\xe9", f"expected ESP32-S3 bootloader magic 0xE9 at offset 0x0, got {first_byte!r}"
 assert size >= 65536, f"merged ESP32-S3 flash image unexpectedly small ({size} B)"
-print(f"VERIFIED ESP32-S3 FLASH IMAGE: {img_path} ({size:,} bytes, magic=0xE9, ELF=EM_XTENSA)")
+print(f"VERIFIED ESP32-S3 FLASH IMAGE: {img_path} ({size:,} bytes, magic=0xE9, entry=0x{e_entry:08x}, ELF=EM_XTENSA)")
 PY
-  fi
-else
-  # Fallback in generic containers without Xtensa `espup` installed: verify freestanding `#![no_std]` library portability.
-  cargo check \
-    --manifest-path "${FW_MANIFEST}" \
-    --lib \
-    --features embed-portal-dist \
-    --target thumbv7em-none-eabihf
-fi
 
 if [[ "${PORT_OR_FLAG}" == "--check-only" ]]; then
-  echo "PASS: CellFall™ Heltec V3 firmware, EDNS0 captive DNS, SLIP radio bridge, & embedded <200 KB Captive-Portal ROM verified (--check-only)."
+  echo "PASS: CellFall™ Heltec V3/V3.2 Xtensa ELF, 0xE9 flash image, EDNS0 captive DNS, SLIP CRC-16 bridge, & <200 KB ROM verified (--check-only)."
   exit 0
 fi
 

@@ -80,7 +80,7 @@ void main() {
       );
       expect(bob.contacts.length, equals(2));
 
-      // 2. Wire v2 DM (with 16-bit header-bound BLAKE3 Micro-PoW + Dual-X25519 AEAD) over UDP
+      // 2. Wire v2 KCI-Signed DM (<= 52B single-frame + > 52B multi-chunk, H-10 & H-1) over live UDP
       await bob.sendDirectMessage(
         peer: aliceOnBob,
         rawText: 'Off-grid Wire v2 UDP 19150 high-BW link working!',
@@ -89,6 +89,16 @@ void main() {
 
       await _waitUntil(() => alice.messages.any((m) => m.contains(
           'Bob Galaxy-S25: Off-grid Wire v2 UDP 19150 high-BW link working!')));
+
+      await bob.sendDirectMessage(
+        peer: aliceOnBob,
+        rawText:
+            'Multi-chunk KCI-signed Wire v2 message split cleanly across 220B LoRa MTU frames!',
+        seniorMode: false,
+      );
+      await _waitUntil(() =>
+          alice.messages.any((m) => m.contains('Bob Galaxy-S25: [1/')) &&
+          alice.messages.any((m) => m.contains('LoRa MTU frames!')));
 
       // 3. Signed P0 SOS Broadcast over live UDP (<= 25B single-packet signed LoRa note budget, P2-34)
       await alice.broadcastTriage(
@@ -108,7 +118,7 @@ void main() {
   });
 
   test(
-      'Persistent DTN outbox survives restart (F-08), retains custody until verified 148B DeliveryAckReceipt (P2-09), and sends Ed25519+PoW tx_sms_relay (P2-19)',
+      'Persistent DTN outbox survives restart (F-08), enforces C-4 binding & H-10 KCI-signed DM, retains custody until verified 152B DeliveryAckReceipt (L-07), and checks H-2 SMS accepted flag',
       () async {
     final tmpDir = Directory.systemTemp.createTempSync('cellfall_dtn_ws_test_');
     final stateFile = File('${tmpDir.path}/dtn_state.json');
@@ -126,6 +136,7 @@ void main() {
     final remoteContact = MeshContact(
       alias: 'Hawthorne Relay',
       destHex: remoteRelayPeerBridge.localNode.destinationId,
+      ed25519Hex: remoteRelayPeerBridge.localNode.ed25519PubHex,
       x25519Hex: remoteRelayPeerBridge.localNode.x25519PubHex,
       publicSubtitle: '2 hops • +7 dB SNR • Verified Relay',
       seniorSubtitle: 'Connected via neighborhood radio',
@@ -135,14 +146,14 @@ void main() {
 
     await phone1.sendDirectMessage(
       peer: remoteContact,
-      rawText: 'Persisted across process restart before reaching relay!',
+      rawText: 'Persisted across restart before reaching relay!',
       seniorMode: false,
     );
     expect(phone1.pendingDtnWireHex.length, equals(1));
     phone1.dispose();
     phoneBridge1.dispose();
 
-    // Session 2: Restart from disk -> restores identical seedHex AND queued DTN outbox!
+    // Session 2: Restart from disk -> restores identical seedHex, pinned contacts, AND queued DTN outbox!
     final phoneBridge = MeshLocalStore.loadOrCreateBridge(stateFile: stateFile);
     final phone = MeshTransportController(
       bridge: phoneBridge,
@@ -150,7 +161,10 @@ void main() {
       persistenceFile: stateFile,
     );
     expect(phone.pendingDtnWireHex.length, equals(1));
-    phone.contacts.add(remoteContact);
+    if (!phone.contacts
+        .any((c) => c.destHex == remoteContact.destHex.toLowerCase())) {
+      phone.contacts.add(remoteContact);
+    }
     phone.contacts.add(const MeshContact(
       alias: 'Out-of-Town Family SMS',
       destHex: 'bb22cc33dd44ee55ff66778899001122',
@@ -178,6 +192,7 @@ void main() {
           ws.add(jsonEncode(<String, dynamic>{
             'type': 'mesh_state',
             'demoMode': false,
+            'rfLinkAttached': true,
             'channelUtilPct': 9,
             'batteryVolts': '3.36',
             'activeRepeaters': 22,
@@ -185,6 +200,7 @@ void main() {
               <String, dynamic>{
                 'destHex': remoteRelayPeerBridge.localNode.destinationId,
                 'alias': 'Hawthorne Relay',
+                'ed25519Hex': remoteRelayPeerBridge.localNode.ed25519PubHex,
                 'x25519Hex': remoteRelayPeerBridge.localNode.x25519PubHex,
                 'hops': 2,
                 'snrDb': 7,
@@ -200,22 +216,24 @@ void main() {
           if ((byte0 & 0x0F) != 1) {
             return;
           }
+          final senderEd = msg['senderEd25519Hex'] as String? ?? '';
           final senderX = msg['senderX25519Hex'] as String;
-          final inspected = remoteRelayPeerBridge.inspectFrame(
+          final inspected = remoteRelayPeerBridge.inspectSignedFrame(
             wireFrameHex: wireHex,
+            knownSenderEd25519Hex: senderEd,
             knownSenderX25519Hex: senderX,
           );
           decryptedByRelayPeer = inspected['decryptedUtf8'] as String?;
 
-          // Extract 148-byte Ed25519 DeliveryAckReceipt from `ackWireHex` (48B header = 96 hex, 148B body = 296 hex)
+          // Extract 152-byte timestamped Ed25519 DeliveryAckReceipt from `ackWireHex` (48B header = 96 hex, 152B body = 304 hex, L-07)
           final ackWireHex = inspected['ackWireHex'] as String? ?? '';
-          final receiptHex = ackWireHex.length >= 96 + 296
-              ? ackWireHex.substring(96, 96 + 296)
+          final receiptHex = ackWireHex.length >= 96 + 304
+              ? ackWireHex.substring(96, 96 + 304)
               : '';
           final ackedPktId =
               CellFallMeshBridge.extractPacketIdFromWireHex(wireHex) ?? 0;
 
-          final replyHex = remoteRelayPeerBridge.sealDirectMessage(
+          final replyHex = remoteRelayPeerBridge.sealSignedDirectMessage(
             recipientDestHex: phoneBridge.localNode.destinationId,
             recipientX25519Hex: phoneBridge.localNode.x25519PubHex,
             plaintext: 'Shelter copy! Hot soup and chargers ready.',
@@ -227,7 +245,7 @@ void main() {
             'isBroadcast': false,
             'toaMs': 118,
           }));
-          if (receiptHex.length == 296) {
+          if (receiptHex.length == 304) {
             ws.add(jsonEncode(<String, dynamic>{
               'type': 'delivery_ack',
               'packetId': ackedPktId,
@@ -241,6 +259,7 @@ void main() {
             'type': 'rx_wire_frame',
             'senderAlias': 'Hawthorne Relay',
             'senderDestHex': remoteRelayPeerBridge.localNode.destinationId,
+            'senderEd25519Hex': remoteRelayPeerBridge.localNode.ed25519PubHex,
             'senderX25519Hex': remoteRelayPeerBridge.localNode.x25519PubHex,
             'hops': 2,
             'wireHex': replyHex,
@@ -249,6 +268,7 @@ void main() {
           capturedSmsPayload = msg;
           ws.add(jsonEncode(<String, dynamic>{
             'type': 'sms_relay_result',
+            'accepted': true,
             'quotaRemaining': 2,
             'message': 'Relayed via Starlink -> +15035550142 (#482910)',
           }));
@@ -265,7 +285,7 @@ void main() {
       await _waitUntil(() =>
           phone.pendingDtnWireHex.isEmpty &&
           decryptedByRelayPeer ==
-              'Persisted across process restart before reaching relay!' &&
+              'Persisted across restart before reaching relay!' &&
           phone.messages.any((m) => m.contains(
               'Hawthorne Relay: Shelter copy! Hot soup and chargers ready.')));
 
@@ -273,7 +293,7 @@ void main() {
       expect(phone.activeRepeaters, equals(22));
       expect(phone.relayBatteryVolts, equals('3.36'));
 
-      // Verify Ed25519 + 16-bit PoW Starlink 2-Way SMS Relay WS dispatch (C-01, P2-19)
+      // Verify Ed25519 + 16-bit PoW Starlink 2-Way SMS Relay WS dispatch (C-01, P2-19, H-2)
       final smsContact =
           phone.contacts.firstWhere((c) => c.isOutOfTownSms);
       await phone.sendDirectMessage(
@@ -299,7 +319,7 @@ void main() {
   });
 
   test(
-      'Android BLE GATT & Wi-Fi Direct MethodChannel transmits signed Wire v2 Announce and decrypts inbound BLE frame',
+      'Android BLE GATT & Wi-Fi Direct MethodChannel transmits signed Wire v2 Announce, rejects unsigned DM (H-10), and decrypts KCI-signed BLE frame',
       () async {
     const channel = MethodChannel('com.yettibear.cellfall/transport');
     final calls = <MethodCall>[];
@@ -364,7 +384,7 @@ void main() {
       );
       expect(transmittedBleHex, isNotEmpty);
 
-      final inspected = neighborBleBridge.inspectFrame(
+      final inspected = neighborBleBridge.inspectSignedFrame(
         wireFrameHex: transmittedBleHex.first,
       );
       expect(inspected['valid'], isTrue);
@@ -379,16 +399,31 @@ void main() {
         isTrue,
       );
 
-      final neighborDmHex = neighborBleBridge.sealDirectMessage(
+      // H-10 regression: unsigned `sealDirectMessage` MUST be rejected over BLE!
+      final unsignedBleDmHex = neighborBleBridge.sealDirectMessage(
         recipientDestHex: localBridge.localNode.destinationId,
         recipientX25519Hex: localBridge.localNode.x25519PubHex,
-        plaintext: 'BLE GATT 512B MTU Wire v2 link verified!',
+        plaintext: 'Unsigned KCI spoof attempt!',
         qosLevel: 1,
       );
-      ctrl.handleInboundWireHex(neighborDmHex, transportLabel: 'BLE');
+      expect(
+        ctrl.handleInboundWireHex(unsignedBleDmHex, transportLabel: 'BLE'),
+        isFalse,
+      );
+
+      final neighborDmHex = neighborBleBridge.sealSignedDirectMessage(
+        recipientDestHex: localBridge.localNode.destinationId,
+        recipientX25519Hex: localBridge.localNode.x25519PubHex,
+        plaintext: 'BLE GATT 247B MTU Wire v2 link verified!',
+        qosLevel: 1,
+      );
+      expect(
+        ctrl.handleInboundWireHex(neighborDmHex, transportLabel: 'BLE'),
+        isTrue,
+      );
       expect(
         ctrl.messages.any((m) => m.contains(
-            'Heltec Relay: BLE GATT 512B MTU Wire v2 link verified!')),
+            'Heltec Relay: BLE GATT 247B MTU Wire v2 link verified!')),
         isTrue,
       );
     } finally {

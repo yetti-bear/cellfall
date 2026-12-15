@@ -62,8 +62,14 @@ pub fn symmetric_shadowing_db(sim_seed: u64, idx_a: usize, idx_b: usize) -> f64 
     (z0 * sigma_db).clamp(-18.0, 18.0)
 }
 
-/// Deterministic per-packet fast Rician multipath fading (`sigma_fast = 1.8 dB`, `[-5.5, +4.0] dB`)
-/// keyed by `(sim_seed, tx_idx, rx_idx, packet_time_us)` so marginal links fluctuate per transmission (`EV-7`).
+/// SX1262 PA ramp + PLL / RF switch RX<->TX turnaround guard (`1.5 ms`, `EV-5`).
+pub const HALF_DUPLEX_TURNAROUND_US: u64 = 1_500;
+/// Imperfect CAD preamble-lock latency (`1.5 ms`): two transmitters starting within `< 1.5 ms` cannot carrier-sense each other (`EV-5`).
+pub const CAD_BLIND_WINDOW_US: u64 = 1_500;
+
+/// Deterministic per-packet Rician complex-envelope multipath fading (`K = 4.5` linear, unit mean power, `E12` / `EV-4`)
+/// keyed by `(sim_seed, tx_idx, rx_idx, packet_time_us)`:
+/// `P = (sqrt(K/(K+1)) + sigma * N1)^2 + (sigma * N2)^2` with `sigma = sqrt(1 / (2*(K+1)))`, converted via `10 * log10(P)`.
 pub fn per_packet_fading_db(sim_seed: u64, tx_idx: usize, rx_idx: usize, time_us: u64) -> f64 {
     if time_us == 0 || tx_idx == rx_idx {
         return 0.0;
@@ -76,8 +82,18 @@ pub fn per_packet_fading_db(sim_seed: u64, tx_idx: usize, rx_idx: usize, time_us
     let h2 = splitmix64(h1 ^ 0x94D0_49BB_1331_11EB);
     let u1 = (((h1 >> 11) as f64) + 1.0) / ((1u64 << 53) as f64 + 1.0);
     let u2 = ((h2 >> 11) as f64) / ((1u64 << 53) as f64);
-    let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
-    (z * 1.8).clamp(-5.5, 4.0)
+    let r = (-2.0 * u1.ln()).sqrt();
+    let theta = 2.0 * std::f64::consts::PI * u2;
+    let n1 = r * theta.cos();
+    let n2 = r * theta.sin();
+
+    let k_factor = 4.5_f64;
+    let los_amp = (k_factor / (k_factor + 1.0)).sqrt();
+    let scatter_sigma = (1.0 / (2.0 * (k_factor + 1.0))).sqrt();
+    let i_comp = los_amp + scatter_sigma * n1;
+    let q_comp = scatter_sigma * n2;
+    let power_linear = (i_comp * i_comp + q_comp * q_comp).max(0.10);
+    (10.0 * power_linear.log10()).clamp(-10.0, 5.5)
 }
 
 /// Distance-dependent 2.4 GHz BLE packet-delivery probability (`1.0` <= 15m, decaying to `0.78` at 55m, `0.0` > 55m, `EV-7`).
@@ -202,6 +218,7 @@ fn mw_to_dbm(mw: f64) -> f64 {
 /// 1. Half-duplex SX1262 transceiver deafness (any overlapping local TX blinds RX),
 /// 2. `-111.5 dBm` `500 kHz` noise floor + `-122.0 dBm` SF9 datasheet sensitivity + per-packet fading (`EV-7`), and
 /// 3. Linearly summed co-channel SF9 interference power SINR + `>= 6.0 dB` co-SF capture threshold.
+#[cfg(test)]
 pub fn survives_capture_effect(
     sim_seed: u64,
     target: &AirPacket,
@@ -233,11 +250,16 @@ pub fn survives_capture_effect(
         if other.tx_idx == target.tx_idx && other.start_us == target.start_us {
             continue;
         }
-        if other.start_us < target.end_us && target.start_us < other.end_us {
-            // Half-duplex rule: if `rx_idx` transmitted AT ANY POINT overlapping `target`, RX was disconnected!
-            if other.tx_idx == rx_idx {
+        // Half-duplex + 1.5 ms PA/PLL/RF-switch turnaround (`EV-5`): RX is disconnected during TX and +/- 1.5 ms turnaround!
+        if other.tx_idx == rx_idx {
+            if other.start_us.saturating_sub(HALF_DUPLEX_TURNAROUND_US) < target.end_us
+                && target.start_us < other.end_us.saturating_add(HALF_DUPLEX_TURNAROUND_US)
+            {
                 return None;
             }
+            continue;
+        }
+        if other.start_us < target.end_us && target.start_us < other.end_us {
             let (int_rssi, _) = compute_lora_link_at(
                 sim_seed,
                 other.tx_idx,
@@ -268,3 +290,166 @@ pub fn survives_capture_effect(
 
     Some(sinr_f.round().clamp(-30.0, 20.0) as i8)
 }
+
+/// Fast-path equivalent of `survives_capture_effect` using precomputed static pair RSSI (`time_us == 0`)
+/// plus live per-packet Rician complex-envelope multipath fading (`per_packet_fading_db`).
+pub fn survives_capture_effect_cached(
+    sim_seed: u64,
+    target: &AirPacket,
+    overlapping: &[&AirPacket],
+    static_rssi_row: &[f64],
+    rx_idx: usize,
+    modulation: LoRaModulation,
+) -> Option<i8> {
+    if target.tx_idx == rx_idx {
+        return None;
+    }
+    let noise_floor = receiver_noise_floor_dbm(modulation);
+    let min_snr = min_demod_snr_db(modulation);
+    let min_rssi = noise_floor + min_snr;
+
+    let base_sig = static_rssi_row[target.tx_idx];
+    // Since `per_packet_fading_db` <= +5.5 dB, prune pairs that can never cross `min_rssi`.
+    if base_sig + 5.6 < min_rssi {
+        return None;
+    }
+    let signal_rssi =
+        base_sig + per_packet_fading_db(sim_seed, target.tx_idx, rx_idx, target.start_us);
+    let thermal_snr = (signal_rssi - noise_floor).round().clamp(-30.0, 20.0) as i8;
+    if !lora_audible(signal_rssi, thermal_snr, modulation) {
+        return None;
+    }
+
+    let mut co_sf_mw = 0.0_f64;
+    for &other in overlapping {
+        if other.tx_idx == target.tx_idx && other.start_us == target.start_us {
+            continue;
+        }
+        if other.tx_idx == rx_idx {
+            if other.start_us.saturating_sub(HALF_DUPLEX_TURNAROUND_US) < target.end_us
+                && target.start_us < other.end_us.saturating_add(HALF_DUPLEX_TURNAROUND_US)
+            {
+                return None;
+            }
+            continue;
+        }
+        if other.start_us < target.end_us && target.start_us < other.end_us {
+            let base_int = static_rssi_row[other.tx_idx];
+            if base_int + 5.6 > -142.0 {
+                let int_rssi = base_int
+                    + per_packet_fading_db(sim_seed, other.tx_idx, rx_idx, other.start_us);
+                co_sf_mw += dbm_to_mw(int_rssi);
+            }
+        }
+    }
+
+    if co_sf_mw > 0.0 {
+        let summed_co_sf_dbm = mw_to_dbm(co_sf_mw);
+        if summed_co_sf_dbm > -132.0 && (signal_rssi - summed_co_sf_dbm) < 6.0 {
+            return None;
+        }
+    }
+
+    let noise_mw = dbm_to_mw(noise_floor);
+    let total_noise_plus_int_dbm = mw_to_dbm(noise_mw + co_sf_mw);
+    let sinr_f = signal_rssi - total_noise_plus_int_dbm;
+    if sinr_f < min_snr {
+        return None;
+    }
+
+    Some(sinr_f.round().clamp(-30.0, 20.0) as i8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_core::wire::{DestinationId, FrameFlags, FrameType, QoSClass};
+
+    #[test]
+    fn cached_capture_effect_matches_uncached_physics_identically() {
+        let mod_cfg = LoRaModulation::DTS_SF9_500K;
+        let positions = vec![
+            NodePosition {
+                x_m: 0.0,
+                y_m: 0.0,
+                elevation_m: 26.0,
+                role: NodeRole::SolarRepeater,
+            },
+            NodePosition {
+                x_m: 420.0,
+                y_m: 180.0,
+                elevation_m: 24.0,
+                role: NodeRole::SolarRepeater,
+            },
+            NodePosition {
+                x_m: 980.0,
+                y_m: -310.0,
+                elevation_m: 6.0,
+                role: NodeRole::PortalRelay,
+            },
+            NodePosition {
+                x_m: 1500.0,
+                y_m: 600.0,
+                elevation_m: 25.0,
+                role: NodeRole::SolarRepeater,
+            },
+        ];
+        let dummy = WireFrame::new(
+            QoSClass::P1Verified,
+            FrameType::UnicastData,
+            6,
+            FrameFlags::NONE,
+            0,
+            DestinationId([1; 16]),
+            DestinationId([2; 16]),
+            7,
+            vec![0xAA; 24],
+        )
+        .unwrap();
+
+        let p0 = AirPacket {
+            tx_idx: 0,
+            start_us: 100_000,
+            end_us: 180_000,
+            frame: dummy.clone(),
+        };
+        let p1 = AirPacket {
+            tx_idx: 2,
+            start_us: 140_000,
+            end_us: 210_000,
+            frame: dummy,
+        };
+        let overlapping = vec![&p1];
+
+        for seed in [10101u64, 40404, 80808] {
+            for rx_idx in 0..positions.len() {
+                let static_row: Vec<f64> = (0..positions.len())
+                    .map(|tx_idx| {
+                        compute_lora_link_at(
+                            seed,
+                            tx_idx,
+                            &positions[tx_idx],
+                            rx_idx,
+                            &positions[rx_idx],
+                            mod_cfg,
+                            0,
+                        )
+                        .0
+                    })
+                    .collect();
+                let uncached =
+                    survives_capture_effect(seed, &p0, &overlapping, &positions, rx_idx, mod_cfg);
+                let cached = survives_capture_effect_cached(
+                    seed,
+                    &p0,
+                    &overlapping,
+                    &static_row,
+                    rx_idx,
+                    mod_cfg,
+                );
+                assert_eq!(uncached, cached, "mismatch on seed={seed} rx={rx_idx}");
+            }
+        }
+    }
+}
+

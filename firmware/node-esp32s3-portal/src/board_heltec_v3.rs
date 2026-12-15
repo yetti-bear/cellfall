@@ -53,6 +53,44 @@ pub const fn vbat_mv_to_percent(vbat_mv: u16) -> u8 {
     }
 }
 
+/// Auto-detects the active `ADC_Ctrl` (`GPIO37`) divider polarity across both **Heltec V3 (`V3.0/V3.1`,
+/// active-LOW)** and **Heltec V3.2 (active-HIGH)** (`M-plus`):
+/// - Returns `Some(pin_mv)` from whichever polarity reads a plausible `2.45 V..5.14 V` (`500..=1050 mV` across `4.90x` divider) cell.
+/// - Returns `None` when USB-powered without a connected Li-Ion cell so firmware never signs/transmits a fake `82%` battery level!
+pub const fn select_heltec_vbat_adc_mv(mv_ctrl_low: u16, mv_ctrl_high: u16) -> Option<u16> {
+    let low_valid = mv_ctrl_low >= 500 && mv_ctrl_low <= 1050;
+    let high_valid = mv_ctrl_high >= 500 && mv_ctrl_high <= 1050;
+    match (low_valid, high_valid) {
+        (true, false) => Some(mv_ctrl_low),
+        (false, true) => Some(mv_ctrl_high),
+        (true, true) => {
+            if mv_ctrl_low >= mv_ctrl_high {
+                Some(mv_ctrl_low)
+            } else {
+                Some(mv_ctrl_high)
+            }
+        }
+        (false, false) => None,
+    }
+}
+
+/// Castagnoli `CRC-32C` (`0x1EDC6F41`, reflected `0x82F63B78`) for SPI flash identity record integrity (`C-6`).
+pub const fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    let mut i = 0;
+    while i < bytes.len() {
+        crc ^= bytes[i] as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+            bit += 1;
+        }
+        i += 1;
+    }
+    !crc
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ButtonHoldTracker {
     pressed_since_ms: Option<u64>,
@@ -326,6 +364,37 @@ pub fn route_captive_http_request<'a>(
     }
 }
 
+/// Strict Captive-Portal `Content-Security-Policy` header shared with `mesh-gateway` (`L-01`, `P2-12`).
+pub const CAPTIVE_PORTAL_CSP_VALUE: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'";
+
+/// Serializes a `CaptiveHttpResponse` into a complete HTTP/1.1 wire response carrying mandatory
+/// `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store` headers (`L-01`, `P2-12`).
+pub fn format_captive_http_response(resp: CaptiveHttpResponse<'_>) -> Vec<u8> {
+    match resp {
+        CaptiveHttpResponse::GzippedAsset {
+            content_type,
+            body_gz,
+        } => {
+            let hdr = alloc::format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nContent-Security-Policy: {CAPTIVE_PORTAL_CSP_VALUE}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                body_gz.len()
+            );
+            let mut out = Vec::with_capacity(hdr.len() + body_gz.len());
+            out.extend_from_slice(hdr.as_bytes());
+            out.extend_from_slice(body_gz);
+            out
+        }
+        CaptiveHttpResponse::CaptiveRedirect302 { location } => alloc::format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nContent-Security-Policy: {CAPTIVE_PORTAL_CSP_VALUE}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes(),
+        CaptiveHttpResponse::NotFound404 => alloc::format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 9\r\nContent-Security-Policy: {CAPTIVE_PORTAL_CSP_VALUE}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\nNot Found"
+        )
+        .into_bytes(),
+    }
+}
+
 /// RFC 1035 & EDNS0-compliant captive DNS responder (`D-10`):
 /// - Parses the first `QNAME` label-by-label (`<= 255` bytes, rejecting malformed/pointer labels) + `QTYPE` + `QCLASS`,
 ///   stripping any trailing `EDNS0` `OPT` Additional RRs so the Answer RR is NEVER appended after Additional!
@@ -453,7 +522,7 @@ where
     pub const MAX_TX_QUEUE: usize = 32;
 
     pub fn new_with_delay(
-        efuse_seed: [u8; 32],
+        mut efuse_seed: [u8; 32],
         owner_label: &str,
         region: RfRegion,
         spi: SPI,
@@ -465,24 +534,28 @@ where
         oled_rst: OLEDRST,
         vext_active_low: VEXT,
     ) -> Self {
+        use zeroize::Zeroize;
         let modulation = match region {
             RfRegion::Us915 | RfRegion::Au915 => LoRaModulation::DTS_SF9_500K,
             RfRegion::Eu868 => LoRaModulation::URBAN_SF9_250K,
         };
         let radio =
             Sx1262Radio::new_with_delay(spi, nrst, busy, dio1, delay, region, modulation);
+        let mut prng_key = blake3::derive_key("cellfall.esp32s3.prng.v2", &efuse_seed);
         let controller = Esp32PortalController::new(efuse_seed, owner_label, region);
+        efuse_seed.zeroize();
         let oled = Ssd1306Oled::new(i2c, oled_rst, vext_active_low);
         let mut seed_u64 = u64::from_le_bytes([
-            efuse_seed[0],
-            efuse_seed[1],
-            efuse_seed[2],
-            efuse_seed[3],
-            efuse_seed[4],
-            efuse_seed[5],
-            efuse_seed[6],
-            efuse_seed[7],
-        ]) ^ 0x517C_C1B7_2722_0A95;
+            prng_key[0],
+            prng_key[1],
+            prng_key[2],
+            prng_key[3],
+            prng_key[4],
+            prng_key[5],
+            prng_key[6],
+            prng_key[7],
+        ]);
+        prng_key.zeroize();
         if seed_u64 == 0 {
             seed_u64 = 0xCAFE_BABE_1234_5678;
         }
@@ -496,7 +569,7 @@ where
             tx_queue: Vec::with_capacity(8),
             next_announce_due_ms: boot_jitter_ms,
             prng_state: seed_u64,
-            last_batt_pct: 100,
+            last_batt_pct: 101, // 101 = USB / N/A until real LiPo ADC sample verifies (`M-plus`)
         }
     }
 
@@ -504,12 +577,15 @@ where
         &mut self,
         default_slot: u8,
         vbus_mv: u16,
-        adc_pin_mv: u16,
+        adc_pin_mv: Option<u16>,
         now_ms: u64,
     ) -> Result<(), RadioError<SpiE, PinE>> {
         self.radio.init(default_slot).await?;
         self.controller.update_power_policy(vbus_mv, false, 0, now_ms);
-        let batt_pct = vbat_mv_to_percent(adc_mv_to_vbat_mv(adc_pin_mv));
+        let batt_pct = match adc_pin_mv {
+            Some(mv) => vbat_mv_to_percent(adc_mv_to_vbat_mv(mv)),
+            None => 101,
+        };
         self.last_batt_pct = batt_pct;
         let lines = self.controller.render_oled_lines(batt_pct, now_ms);
         let _ = self.oled.init_with_delay(self.radio.delay_mut());
@@ -620,14 +696,18 @@ where
         &mut self,
         gpio0_is_low: bool,
         vbus_mv: u16,
-        adc_pin_mv: u16,
+        adc_pin_mv: Option<u16>,
         connected_wifi_clients: u8,
         lat_e6: i32,
         lon_e6: i32,
         now_ms: u64,
     ) -> Result<usize, RadioError<SpiE, PinE>> {
-        let batt_pct = vbat_mv_to_percent(adc_mv_to_vbat_mv(adc_pin_mv));
-        self.last_batt_pct = batt_pct;
+        let batt_pct = match adc_pin_mv {
+            Some(mv) => vbat_mv_to_percent(adc_mv_to_vbat_mv(mv)),
+            None => 0, // Unknown / USB-only (`0` in signed triage record, `101` `"USB / N/A"` on OLED!)
+        };
+        let oled_batt_pct = if adc_pin_mv.is_some() { batt_pct } else { 101 };
+        self.last_batt_pct = oled_batt_pct;
 
         if let Some(held_ms) = self.button.sample(gpio0_is_low, now_ms) {
             let frames = self.controller.handle_physical_button(
@@ -639,7 +719,7 @@ where
                 now_ms,
             );
             // Render honest QUEUED state first, then upgrade to TX DONE only after transmit_frame succeeds (`D-11`, `P2-05`)!
-            let queued_lines = self.controller.render_oled_lines(batt_pct, now_ms);
+            let queued_lines = self.controller.render_oled_lines(oled_batt_pct, now_ms);
             let _ = self.oled.draw_lines(&queued_lines);
 
             for f in frames {

@@ -239,7 +239,7 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
     } catch (_) {
       setState(() {
         _corruptVaultError =
-            'Invalid 12-word CellFall™ transfer phrase. Check spelling and try again.';
+            'Invalid 24-word recovery phrase (or 12-word transfer phrase). Check spelling and try again.';
       });
     }
   }
@@ -342,7 +342,8 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
                 key: const Key('recovery-phrase-input'),
                 controller: _recoveryPhraseCtrl,
                 decoration: const InputDecoration(
-                  labelText: 'Enter your 12-word CellFall™ transfer phrase',
+                  labelText:
+                      'Enter your 24-word CellFall™ recovery phrase (or 12-word transfer phrase)',
                   border: OutlineInputBorder(),
                 ),
               ),
@@ -866,11 +867,11 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
           Card(
             child: ListTile(
               title:
-                  const Text('Node Cryptographic ID & 12-Word Transfer Phrase'),
+                  const Text('Node Cryptographic ID & 24-Word Recovery Phrase'),
               subtitle: Text(
                 'ID: ${bridge.localNode.destinationId.substring(0, 14)}...\n'
                 'Backup: ${bridge.localNode.transferPhrase.isEmpty ? "(Hardware-sealed 256-bit seed)" : bridge.localNode.transferPhrase}\n'
-                'Engine: Native Rust Wire v2 FFI',
+                'Engine: Native Rust Wire v2 KCI-Signed FFI',
               ),
               trailing: OutlinedButton(
                 key: const Key('btn-send-announce'),

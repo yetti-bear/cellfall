@@ -24,6 +24,17 @@ class MainActivity : FlutterActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        // M-08 / P2-36: Detach dead BinaryMessenger channels immediately on FlutterEngine teardown
+        // and shut down radios if MeshForegroundService is not keeping an active emergency radio up.
+        val plugin = transportPlugin
+        plugin?.onDetachedFromEngine(flutterEngine.dartExecutor.binaryMessenger)
+        if (plugin != null && !plugin.hasActiveRadios()) {
+            plugin.shutdown()
+        }
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
     override fun onDestroy() {
         val plugin = transportPlugin
         // P2-26: Detach UI Activity & channels without killing BLE GATT / Wi-Fi Direct radios

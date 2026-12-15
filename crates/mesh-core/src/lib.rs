@@ -8,6 +8,7 @@ pub mod crypto;
 pub mod dtn;
 pub mod router;
 pub mod wire;
+pub mod wordlist2048;
 
 /// Single-source-of-truth user-facing trademark brand constants.
 /// Switch `™` to `®` here ONLY after the USPTO issues a federal Certificate of Registration.
@@ -45,7 +46,7 @@ pub enum TransportClass {
 }
 
 impl TransportClass {
-    /// Maximum single wire frame size in bytes (including 44-byte `FrameHeader`).
+    /// Maximum single wire frame size in bytes (including 48-byte `FrameHeader`).
     pub const fn mtu(self) -> usize {
         match self {
             Self::SubGhzNarrow => wire::LORA_MAX_FRAME_LEN,

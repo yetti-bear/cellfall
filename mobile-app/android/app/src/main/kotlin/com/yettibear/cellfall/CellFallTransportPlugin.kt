@@ -47,6 +47,7 @@ import android.os.ParcelUuid
 import android.os.SystemClock
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.security.keystore.StrongBoxUnavailableException
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
@@ -54,7 +55,12 @@ import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.security.KeyStore
+import java.security.ProviderException
 import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -66,7 +72,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Native Android Process-Scoped Dual-Role BLE GATT (Central + Peripheral), Wi-Fi Direct (`WifiP2pManager`),
- * Hardware-Backed `AndroidKeyStore` Identity Seed Vault, Persistent Foreground Service Coordinator,
+ * Hardware-Backed `AndroidKeyStore` (StrongBox / TEE) Identity Seed Vault, Persistent Foreground Service Coordinator,
  * and Scoped Captive-Portal Wi-Fi Binder for CellFall™ (`com.yettibear.cellfall`).
  */
 @SuppressLint("MissingPermission")
@@ -82,6 +88,8 @@ class CellFallTransportPlugin private constructor(
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEYSTORE_ALIAS = "cellfall_seed_wrap_v1"
         private const val SEED_VAULT_FILENAME = "cellfall_seed_vault.bin"
+        private const val VAULT_META_PREFS = "cellfall_vault_meta"
+        private const val VAULT_SEALED_PREF_KEY = "vault_sealed"
         private const val DEFAULT_CAPTIVE_SSID = "Emergency-Text-Network"
 
         // Canonical UUIDs synchronized with `crates/mesh-core/src/lib.rs`
@@ -93,8 +101,15 @@ class CellFallTransportPlugin private constructor(
 
         private const val CHUNK_MAGIC: Byte = 0xCF.toByte()
         private const val MAX_CONCURRENT_GATT_CLIENTS = 7
+        private const val PREFERRED_BLE_ATT_MTU = 247
+        private const val MAX_BLE_CHUNK_DATA_BYTES = 240
+        private const val BLE_ANNOUNCE_DEBOUNCE_MS = 15_000L
         private const val GATT_SERVICE_VERIFY_TIMEOUT_MS = 10_000L
-        private const val GATT_WRITE_CALLBACK_WATCHDOG_MS = 2_000L
+        // L-23: 5-second GATT write/notification watchdog prevents overlapping writes on slow supervision intervals.
+        private const val GATT_WRITE_CALLBACK_WATCHDOG_MS = 5_000L
+
+        private const val WIFI_P2P_DISCOVERY_PORT = 19151
+        private const val WIFI_P2P_HELLO_TOKEN = "CELLFALL_P2P_HELLO_V2"
 
         // Bounded BLE chunking & reassembly limits (`F-05`, `P2-23`, `P2-24`)
         // At default 23-byte ATT MTU (`16 B` payload/chunk), a `1400 B` max frame needs `ceil(1400/16) = 88 <= 96` chunks.
@@ -122,6 +137,7 @@ class CellFallTransportPlugin private constructor(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var currentActivity: Activity? = null
+    private var attachedMessenger: BinaryMessenger? = null
     private var methodChannel: MethodChannel? = null
     private var eventChannel: EventChannel? = null
     private var eventSink: EventChannel.EventSink? = null
@@ -147,6 +163,10 @@ class CellFallTransportPlugin private constructor(
     private val gattWriteInFlightSeq = ConcurrentHashMap<String, Int>()
 
     private val subscribedCentrals = ConcurrentHashMap<String, BluetoothDevice>()
+    // H-9: Tracks centrals already reported during their physical L2CAP session so CCCD toggles cannot trigger announce storms!
+    private val announcedSubscribedCentrals = ConcurrentHashMap.newKeySet<String>()
+    @Volatile
+    private var lastBleConnectEventElapsedMs: Long = 0L
     private val centralNotifyQueues = ConcurrentHashMap<String, ArrayDeque<ByteArray>>()
     private val centralNotifyBusy = ConcurrentHashMap<String, AtomicBoolean>()
     private val centralNotifyInFlightSeq = ConcurrentHashMap<String, Int>()
@@ -173,6 +193,8 @@ class CellFallTransportPlugin private constructor(
         appContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
     private var wifiP2pChannel: WifiP2pManager.Channel? = null
     private var wifiP2pReceiverRegistered = false
+    @Volatile
+    private var wifiP2pDiscoverySocket: DatagramSocket? = null
 
     private val connectivityManager =
         appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -183,6 +205,7 @@ class CellFallTransportPlugin private constructor(
 
     fun attachActivity(activity: Activity, messenger: BinaryMessenger) {
         currentActivity = activity
+        attachedMessenger = messenger
         methodChannel?.setMethodCallHandler(null)
         eventChannel?.setStreamHandler(null)
         methodChannel = MethodChannel(messenger, METHOD_CHANNEL).also {
@@ -193,9 +216,26 @@ class CellFallTransportPlugin private constructor(
         }
     }
 
+    /**
+     * M-08 / P2-36: Cleanly detaches Flutter engine channels when `MainActivity.cleanUpFlutterEngine` fires.
+     */
+    fun onDetachedFromEngine(closingMessenger: BinaryMessenger) {
+        if (attachedMessenger === closingMessenger || attachedMessenger == null) {
+            attachedMessenger = null
+            pendingPermResult?.success(false)
+            pendingPermResult = null
+            eventSink = null
+            methodChannel?.setMethodCallHandler(null)
+            eventChannel?.setStreamHandler(null)
+            methodChannel = null
+            eventChannel = null
+        }
+    }
+
     fun detachActivity(closingActivity: Activity) {
         if (currentActivity === closingActivity) {
             currentActivity = null
+            attachedMessenger = null
             pendingPermResult?.success(false)
             pendingPermResult = null
             eventSink = null
@@ -304,8 +344,22 @@ class CellFallTransportPlugin private constructor(
     }
 
     // -------------------------------------------------------------------------
-    // 0. Hardware-Backed AndroidKeyStore AES-256-GCM Seed Vault (`P2-25`)
+    // 0. Hardware-Backed AndroidKeyStore (StrongBox / TEE) AES-256-GCM Seed Vault (`M-05`, `L-25`, `P2-25`)
     // -------------------------------------------------------------------------
+
+    private fun buildVaultKeySpec(useStrongBox: Boolean): KeyGenParameterSpec {
+        val builder = KeyGenParameterSpec.Builder(
+            KEYSTORE_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+        if (useStrongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            builder.setIsStrongBoxBacked(true)
+        }
+        return builder.build()
+    }
 
     private fun getOrCreateVaultSecretKey(): SecretKey {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
@@ -314,15 +368,18 @@ class CellFallTransportPlugin private constructor(
             return existing.secretKey
         }
         val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
-        val spec = KeyGenParameterSpec.Builder(
-            KEYSTORE_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
-        keyGen.init(spec)
+        // L-25: Prefer dedicated StrongBox HSM on API 28+ devices, falling back cleanly to hardware TEE!
+        val canTryStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            appContext.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
+        if (canTryStrongBox) {
+            try {
+                keyGen.init(buildVaultKeySpec(useStrongBox = true))
+                return keyGen.generateKey()
+            } catch (_: StrongBoxUnavailableException) {
+            } catch (_: ProviderException) {
+            }
+        }
+        keyGen.init(buildVaultKeySpec(useStrongBox = false))
         return keyGen.generateKey()
     }
 
@@ -351,13 +408,30 @@ class CellFallTransportPlugin private constructor(
                 vaultFile.writeBytes(packed)
                 tmpFile.delete()
             }
+            // M-05: Record persistent initialization sentinel so missing/deleted vault bytes NEVER look like a first boot!
+            appContext.getSharedPreferences(VAULT_META_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(VAULT_SEALED_PREF_KEY, true)
+                .commit()
         }
     }
 
     private fun openIdentitySeedFromVault(): Map<String, Any?> {
         synchronized(vaultLock) {
             val vaultFile = File(appContext.filesDir, SEED_VAULT_FILENAME)
+            val tmpFile = File(appContext.filesDir, "$SEED_VAULT_FILENAME.tmp")
+            val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            val prefs = appContext.getSharedPreferences(VAULT_META_PREFS, Context.MODE_PRIVATE)
+            val wasPreviouslyInitialized = prefs.getBoolean(VAULT_SEALED_PREF_KEY, false) ||
+                ks.containsAlias(KEYSTORE_ALIAS) ||
+                tmpFile.exists()
+
             if (!vaultFile.exists()) {
+                if (wasPreviouslyInitialized) {
+                    throw IllegalStateException(
+                        "AndroidKeyStore seed vault file missing after initialization — refusing silent identity reset (M-05)",
+                    )
+                }
                 return mapOf("exists" to false)
             }
             val packed = vaultFile.readBytes()
@@ -371,7 +445,6 @@ class CellFallTransportPlugin private constructor(
             val iv = packed.copyOfRange(1, 1 + ivLen)
             val ciphertext = packed.copyOfRange(1 + ivLen, packed.size)
 
-            val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
             val entry = ks.getEntry(KEYSTORE_ALIAS, null) as? KeyStore.SecretKeyEntry
                 ?: throw IllegalStateException("Missing AndroidKeyStore wrapping key $KEYSTORE_ALIAS")
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -626,6 +699,7 @@ class CellFallTransportPlugin private constructor(
         gattWriteBusy.clear()
         gattWriteInFlightSeq.clear()
         subscribedCentrals.clear()
+        announcedSubscribedCentrals.clear()
         centralNotifyQueues.clear()
         centralNotifyBusy.clear()
         centralNotifyInFlightSeq.clear()
@@ -738,7 +812,8 @@ class CellFallTransportPlugin private constructor(
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 gattConnectedPeers.add(addr)
                 peerMtus[addr] = 23
-                if (!gatt.requestMtu(512)) {
+                // P2-26: Request 247-byte BLE 4.2/5.0 single-PDU ATT MTU (not 512) for clean L2CAP framing!
+                if (!gatt.requestMtu(PREFERRED_BLE_ATT_MTU)) {
                     gatt.discoverServices()
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
@@ -755,7 +830,7 @@ class CellFallTransportPlugin private constructor(
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                peerMtus[gatt.device.address] = mtu
+                peerMtus[gatt.device.address] = mtu.coerceIn(23, PREFERRED_BLE_ATT_MTU)
             }
             gatt.discoverServices()
         }
@@ -773,7 +848,7 @@ class CellFallTransportPlugin private constructor(
                 cleanupClientPeer(addr, gatt)
                 return
             }
-            gattServiceVerifiedPeers.add(addr)
+            val newlyVerified = gattServiceVerifiedPeers.add(addr)
 
             val notifyChar = svc.getCharacteristic(NOTIFY_CHAR_UUID)
             if (notifyChar != null) {
@@ -794,14 +869,29 @@ class CellFallTransportPlugin private constructor(
                     }
                 }
             }
-            emitEvent(
-                mapOf(
-                    "type" to "ble_peer_connected",
-                    "address" to addr,
-                    "mtu" to (peerMtus[addr] ?: 23),
-                    "peers" to (gattServiceVerifiedPeers.size + subscribedCentrals.size),
-                ),
-            )
+            val nowElapsed = SystemClock.elapsedRealtime()
+            if (newlyVerified &&
+                (lastBleConnectEventElapsedMs == 0L ||
+                    nowElapsed - lastBleConnectEventElapsedMs >= BLE_ANNOUNCE_DEBOUNCE_MS)
+            ) {
+                lastBleConnectEventElapsedMs = nowElapsed
+                emitEvent(
+                    mapOf(
+                        "type" to "ble_peer_connected",
+                        "address" to addr,
+                        "mtu" to (peerMtus[addr] ?: 23),
+                        "peers" to (gattServiceVerifiedPeers.size + subscribedCentrals.size),
+                    ),
+                )
+            } else {
+                emitEvent(
+                    mapOf(
+                        "type" to "ble_state",
+                        "running" to bleRunning,
+                        "peers" to (gattServiceVerifiedPeers.size + subscribedCentrals.size),
+                    ),
+                )
+            }
         }
 
         override fun onCharacteristicWrite(
@@ -844,16 +934,24 @@ class CellFallTransportPlugin private constructor(
             if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 val addr = device.address
                 subscribedCentrals.remove(addr)
+                announcedSubscribedCentrals.remove(addr)
                 centralNotifyQueues.remove(addr)
                 centralNotifyBusy.remove(addr)
                 centralNotifyInFlightSeq.remove(addr)
                 peerMtus.remove(addr)
                 purgePeerReassembly(addr)
+                emitEvent(
+                    mapOf(
+                        "type" to "ble_peer_disconnected",
+                        "address" to addr,
+                        "peers" to (gattServiceVerifiedPeers.size + subscribedCentrals.size),
+                    ),
+                )
             }
         }
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
-            peerMtus[device.address] = mtu
+            peerMtus[device.address] = mtu.coerceIn(23, PREFERRED_BLE_ATT_MTU)
         }
 
         override fun onCharacteristicReadRequest(
@@ -890,16 +988,27 @@ class CellFallTransportPlugin private constructor(
                     subscribedCentrals.remove(device.address)
                     centralNotifyQueues.remove(device.address)
                     centralNotifyBusy.remove(device.address)
-                } else {
-                    subscribedCentrals[device.address] = device
                     emitEvent(
                         mapOf(
-                            "type" to "ble_peer_connected",
-                            "address" to device.address,
-                            "mtu" to (peerMtus[device.address] ?: 23),
+                            "type" to "ble_state",
+                            "running" to bleRunning,
                             "peers" to (gattServiceVerifiedPeers.size + subscribedCentrals.size),
                         ),
                     )
+                } else {
+                    val wasNew = subscribedCentrals.put(device.address, device) == null
+                    // H-9: Decouple CCCD writes from `ble_peer_connected` announce triggers!
+                    // A subscribing central can NEVER trigger repeated announces by toggling CCCD (`0x2902`);
+                    // we update `ble_state` at most once on transition and rely on periodic/central-initiated discovery.
+                    if (wasNew && announcedSubscribedCentrals.add(device.address)) {
+                        emitEvent(
+                            mapOf(
+                                "type" to "ble_state",
+                                "running" to bleRunning,
+                                "peers" to (gattServiceVerifiedPeers.size + subscribedCentrals.size),
+                            ),
+                        )
+                    }
                 }
             }
             if (responseNeeded) {
@@ -932,8 +1041,8 @@ class CellFallTransportPlugin private constructor(
     }
 
     private fun chunkWireFrame(wireBytes: ByteArray, mtu: Int): List<ByteArray> {
-        val maxAttPayload = (mtu - 3).coerceAtLeast(20)
-        val dataPerChunk = (maxAttPayload - 4).coerceAtLeast(16)
+        val cappedMtu = mtu.coerceIn(23, PREFERRED_BLE_ATT_MTU)
+        val dataPerChunk = (cappedMtu - 7).coerceIn(16, MAX_BLE_CHUNK_DATA_BYTES)
         outboundChunkSeq = (outboundChunkSeq + 1) and 0xFF
         val msgId = outboundChunkSeq.toByte()
         val total = ((wireBytes.size + dataPerChunk - 1) / dataPerChunk).coerceAtLeast(1)
@@ -1387,18 +1496,120 @@ class CellFallTransportPlugin private constructor(
                 WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
                     mgr.requestConnectionInfo(ch) { info: WifiP2pInfo? ->
                         if (info != null && info.groupFormed) {
+                            val goIp = info.groupOwnerAddress?.hostAddress ?: "192.168.49.1"
+                            // L-24 / P2-35: Complete bidirectional Wi-Fi Direct peer discovery!
+                            // Android gives both peers `groupOwnerIp`, so the GO starts a bounded UDP discovery
+                            // listener on port 19151 while the client sends a hello beacon to `goIp:19151`.
+                            if (info.isGroupOwner) {
+                                startWifiP2pGroupOwnerDiscoveryServer()
+                            } else {
+                                sendWifiP2pClientHelloToGo(goIp)
+                            }
                             emitEvent(
                                 mapOf(
                                     "type" to "wifi_p2p_connected",
                                     "groupFormed" to true,
                                     "isGroupOwner" to info.isGroupOwner,
-                                    "groupOwnerIp" to (info.groupOwnerAddress?.hostAddress ?: "192.168.49.1"),
+                                    "groupOwnerIp" to goIp,
                                 ),
                             )
+                        } else {
+                            stopWifiP2pDiscoverySocket()
                         }
                     }
                 }
             }
+        }
+    }
+
+    private fun startWifiP2pGroupOwnerDiscoveryServer() {
+        if (wifiP2pDiscoverySocket != null) return
+        val sock = try {
+            DatagramSocket(null).apply {
+                reuseAddress = true
+                bind(InetSocketAddress(WIFI_P2P_DISCOVERY_PORT))
+            }
+        } catch (_: Exception) {
+            return
+        }
+        wifiP2pDiscoverySocket = sock
+        Thread(
+            {
+                val buf = ByteArray(128)
+                val expected = WIFI_P2P_HELLO_TOKEN.toByteArray(Charsets.UTF_8)
+                while (!sock.isClosed && wifiP2pDiscoverySocket === sock) {
+                    try {
+                        val pkt = DatagramPacket(buf, buf.size)
+                        sock.receive(pkt)
+                        if (pkt.length >= expected.size) {
+                            var match = true
+                            for (i in expected.indices) {
+                                if (buf[i] != expected[i]) {
+                                    match = false
+                                    break
+                                }
+                            }
+                            val peerIp = pkt.address?.hostAddress
+                            if (match && !peerIp.isNullOrBlank()) {
+                                emitEvent(
+                                    mapOf(
+                                        "type" to "wifi_p2p_peer_ip",
+                                        "peerIp" to peerIp,
+                                    ),
+                                )
+                            }
+                        }
+                    } catch (_: Exception) {
+                        break
+                    }
+                }
+            },
+            "cellfall-wifip2p-go-discovery",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun sendWifiP2pClientHelloToGo(goIp: String) {
+        stopWifiP2pDiscoverySocket()
+        Thread(
+            {
+                val payload = WIFI_P2P_HELLO_TOKEN.toByteArray(Charsets.UTF_8)
+                for (attempt in 0 until 3) {
+                    try {
+                        DatagramSocket().use { clientSock ->
+                            val target = InetAddress.getByName(goIp)
+                            val pkt = DatagramPacket(
+                                payload,
+                                payload.size,
+                                target,
+                                WIFI_P2P_DISCOVERY_PORT,
+                            )
+                            clientSock.send(pkt)
+                        }
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        Thread.sleep(250L * (attempt + 1))
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            },
+            "cellfall-wifip2p-client-hello",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun stopWifiP2pDiscoverySocket() {
+        val sock = wifiP2pDiscoverySocket
+        wifiP2pDiscoverySocket = null
+        try {
+            sock?.close()
+        } catch (_: Exception) {
         }
     }
 
@@ -1476,6 +1687,7 @@ class CellFallTransportPlugin private constructor(
     }
 
     private fun stopWifiDirectInternal(syncService: Boolean) {
+        stopWifiP2pDiscoverySocket()
         val mgr = wifiP2pManager
         val ch = wifiP2pChannel
         if (mgr != null && ch != null) {

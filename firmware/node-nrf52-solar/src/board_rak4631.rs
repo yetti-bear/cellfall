@@ -38,13 +38,15 @@ pub mod pins {
     pub const LED_GREEN: u8 = nrf_pin(1, 3); // P1.03 (35)
     pub const LED_BLUE: u8 = nrf_pin(1, 4); // P1.04 (36)
 
-    // External 2 MB QSPI NOR Flash (Macronix MX25R1635F) for 72h DTN Custody Ring:
-    pub const QSPI_SCK: u8 = nrf_pin(0, 19);
-    pub const QSPI_CSN: u8 = nrf_pin(0, 17);
-    pub const QSPI_IO0: u8 = nrf_pin(0, 20);
-    pub const QSPI_IO1: u8 = nrf_pin(0, 21);
-    pub const QSPI_IO2: u8 = nrf_pin(0, 22);
-    pub const QSPI_IO3: u8 = nrf_pin(0, 23);
+    // Optional WisBlock IO-Slot External 2 MB QSPI NOR Flash (`RAK15001` GD25Q16C / IS25LP080D,
+    // verified against `WisCore_RAK4631_Board/variant.h`, `L-12`). Bare `RAK4631` has no onboard
+    // QSPI IC and persists `QspiDtnRing` directly in internal `nRF52840` `NVMC` NOR flash (`0x000E4000..0x000EC000`).
+    pub const QSPI_SCK: u8 = nrf_pin(0, 3); // P0.03 (WB_SPI_CLK)
+    pub const QSPI_CSN: u8 = nrf_pin(0, 26); // P0.26 (WB_SPI_CS)
+    pub const QSPI_IO0: u8 = nrf_pin(0, 30); // P0.30 (WB_SPI_MOSI)
+    pub const QSPI_IO1: u8 = nrf_pin(0, 29); // P0.29 (WB_SPI_MISO)
+    pub const QSPI_IO2: u8 = nrf_pin(0, 28); // P0.28 (WB_IO6 / AIN4)
+    pub const QSPI_IO3: u8 = nrf_pin(0, 2); // P0.02 (WB_IO5 / AIN0)
 }
 
 /// Converts 12-bit `nRF52840` SAADC raw count (`0..4095`, `0.6V` internal ref, `1/5` gain = `3000 mV` full-scale)
@@ -105,17 +107,77 @@ where
     }
 }
 
-/// Checksummed 256-byte NOR-flash DTN slot codec (`16 slots` per `4,096-byte` MX25R1635F erase sector).
-/// Note (`P2-17`): Active `RAK4631` custody runs strictly inside the bounded `16 KiB` SRAM `DtnMailbox`
-/// without any in-RAM shadow ring; this zero-alloc codec frames 256B records for external QSPI NOR drivers.
-/// Layout: `[Magic 0xCF 0xD7 (2B) | Len (1B) | QoS (1B) | ExpiresEpochS (4B BE) | Fnv32Checksum (4B BE) | FrameBytes (<=220B)]`
+/// Castagnoli `CRC-32C` (`0x1EDC6F41`, reflected polynomial `0x82F63B78`) for torn-write & bit-rot detection (`M-16`, `P2-31`).
+pub const fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    let mut i = 0;
+    while i < bytes.len() {
+        crc ^= bytes[i] as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+            bit += 1;
+        }
+        i += 1;
+    }
+    !crc
+}
+
+/// Hardware-abstracted `4 KiB`-sector / `256 B`-slot NOR flash backend (`nRF52840` internal `NVMC`
+/// `0x000E4000..0x000EC000` on bare `RAK4631`, optional `RAK15001` QSPI NOR, or host `MockNorFlash` in tests).
+pub trait NorFlashBackend {
+    fn sector_count(&self) -> usize;
+    fn read_slot(&self, slot_idx: usize, out: &mut [u8; QspiDtnSlot::SLOT_BYTES]) -> bool;
+    fn erase_sector(&mut self, sector_idx: usize) -> bool;
+    fn program_slot(&mut self, slot_idx: usize, data: &[u8; QspiDtnSlot::SLOT_BYTES]) -> bool;
+}
+
+/// `CRC-32C`-authenticated, monotonic-generation `256-byte` NOR-flash DTN slot codec (`16 slots` per `4,096 B` sector, `M-16`, `P2-31`).
+/// Layout (`16 B` header + `<= 220 B` frame):
+/// `[Magic 0xCF 0xD8 (2B) | Len (1B) | QoS (1B) | Generation (4B BE) | ExpiresEpochS (4B BE) | Crc32c (4B BE) | FrameBytes (<=220B)]`
 pub struct QspiDtnSlot;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedDtnSlot<'a> {
+    pub qos: u8,
+    pub generation: u32,
+    pub expires_epoch_s: u32,
+    pub wire_frame: &'a [u8],
+}
 
 impl QspiDtnSlot {
     pub const SLOT_BYTES: usize = 256;
     pub const SECTOR_BYTES: usize = 4096;
     pub const SLOTS_PER_SECTOR: usize = Self::SECTOR_BYTES / Self::SLOT_BYTES;
-    const MAGIC: [u8; 2] = [0xCF, 0xD7];
+    pub const HEADER_BYTES: usize = 16;
+    const MAGIC: [u8; 2] = [0xCF, 0xD8];
+
+    pub fn encode_slot_with_gen(
+        qos: u8,
+        generation: u32,
+        expires_epoch_s: u32,
+        wire_frame: &[u8],
+        out_slot: &mut [u8; Self::SLOT_BYTES],
+    ) -> bool {
+        if wire_frame.is_empty() || wire_frame.len() > 220 || generation == 0 || generation == u32::MAX {
+            return false;
+        }
+        out_slot.fill(0xFF);
+        out_slot[0..2].copy_from_slice(&Self::MAGIC);
+        out_slot[2] = wire_frame.len() as u8;
+        out_slot[3] = qos;
+        out_slot[4..8].copy_from_slice(&generation.to_be_bytes());
+        out_slot[8..12].copy_from_slice(&expires_epoch_s.to_be_bytes());
+        out_slot[16..16 + wire_frame.len()].copy_from_slice(wire_frame);
+        // CRC-32C covers `[Magic..ExpiresEpochS (0..12)] || FrameBytes (16..16+len)` so metadata tampering is detected too!
+        let mut crc_buf = [0u8; 12 + 220];
+        crc_buf[0..12].copy_from_slice(&out_slot[0..12]);
+        crc_buf[12..12 + wire_frame.len()].copy_from_slice(wire_frame);
+        let csum = crc32c(&crc_buf[..12 + wire_frame.len()]);
+        out_slot[12..16].copy_from_slice(&csum.to_be_bytes());
+        true
+    }
 
     pub fn encode_slot(
         qos: u8,
@@ -123,21 +185,10 @@ impl QspiDtnSlot {
         wire_frame: &[u8],
         out_slot: &mut [u8; Self::SLOT_BYTES],
     ) -> bool {
-        if wire_frame.is_empty() || wire_frame.len() > 220 {
-            return false;
-        }
-        out_slot.fill(0xFF);
-        out_slot[0..2].copy_from_slice(&Self::MAGIC);
-        out_slot[2] = wire_frame.len() as u8;
-        out_slot[3] = qos;
-        out_slot[4..8].copy_from_slice(&expires_epoch_s.to_be_bytes());
-        let csum = fnv1a_32(wire_frame);
-        out_slot[8..12].copy_from_slice(&csum.to_be_bytes());
-        out_slot[12..12 + wire_frame.len()].copy_from_slice(wire_frame);
-        true
+        Self::encode_slot_with_gen(qos, 1, expires_epoch_s, wire_frame, out_slot)
     }
 
-    pub fn decode_slot(slot: &[u8; Self::SLOT_BYTES]) -> Option<(u8, u32, &[u8])> {
+    pub fn decode_slot_full(slot: &[u8; Self::SLOT_BYTES]) -> Option<DecodedDtnSlot<'_>> {
         if slot[0..2] != Self::MAGIC {
             return None;
         }
@@ -146,25 +197,136 @@ impl QspiDtnSlot {
             return None;
         }
         let qos = slot[3];
-        let expires = u32::from_be_bytes([slot[4], slot[5], slot[6], slot[7]]);
-        let expected_csum = u32::from_be_bytes([slot[8], slot[9], slot[10], slot[11]]);
-        let body = &slot[12..12 + len];
-        if fnv1a_32(body) != expected_csum {
+        let generation = u32::from_be_bytes([slot[4], slot[5], slot[6], slot[7]]);
+        if generation == 0 || generation == u32::MAX {
             return None;
         }
-        Some((qos, expires, body))
+        let expires_epoch_s = u32::from_be_bytes([slot[8], slot[9], slot[10], slot[11]]);
+        let expected_crc = u32::from_be_bytes([slot[12], slot[13], slot[14], slot[15]]);
+        let body = &slot[16..16 + len];
+        let mut crc_buf = [0u8; 12 + 220];
+        crc_buf[0..12].copy_from_slice(&slot[0..12]);
+        crc_buf[12..12 + len].copy_from_slice(body);
+        if crc32c(&crc_buf[..12 + len]) != expected_crc {
+            return None;
+        }
+        Some(DecodedDtnSlot {
+            qos,
+            generation,
+            expires_epoch_s,
+            wire_frame: body,
+        })
+    }
+
+    pub fn decode_slot(slot: &[u8; Self::SLOT_BYTES]) -> Option<(u8, u32, &[u8])> {
+        let d = Self::decode_slot_full(slot)?;
+        Some((d.qos, d.expires_epoch_s, d.wire_frame))
     }
 }
 
-const fn fnv1a_32(bytes: &[u8]) -> u32 {
-    let mut h: u32 = 0x811C_9DC5;
-    let mut i = 0;
-    while i < bytes.len() {
-        h ^= bytes[i] as u32;
-        h = h.wrapping_mul(0x0100_0193);
-        i += 1;
+/// Non-volatile wear-leveled circular DTN custody log (`M-16`, `P2-31`):
+/// - Scans all sectors at boot to find the highest valid `CRC-32C`-authenticated `generation`,
+///   recovering surviving `P0Sos` / `P1Verified` frames across watchdog resets and solar brownouts.
+/// - Erases the next `4 KiB` sector only when advancing onto slot `0` of that sector if non-blank.
+pub struct QspiDtnRing<B: NorFlashBackend> {
+    pub backend: B,
+    next_slot: usize,
+    next_generation: u32,
+}
+
+impl<B: NorFlashBackend> QspiDtnRing<B> {
+    pub fn mount(backend: B) -> Self {
+        let total_slots = backend.sector_count().saturating_mul(QspiDtnSlot::SLOTS_PER_SECTOR);
+        let mut max_gen = 0u32;
+        let mut max_gen_slot: Option<usize> = None;
+        let mut buf = [0xFFu8; QspiDtnSlot::SLOT_BYTES];
+        for idx in 0..total_slots {
+            if backend.read_slot(idx, &mut buf) {
+                if let Some(rec) = QspiDtnSlot::decode_slot_full(&buf) {
+                    if rec.generation >= max_gen {
+                        max_gen = rec.generation;
+                        max_gen_slot = Some(idx);
+                    }
+                }
+            }
+        }
+        let next_slot = match max_gen_slot {
+            Some(idx) if total_slots > 0 => (idx + 1) % total_slots,
+            _ => 0,
+        };
+        let next_generation = max_gen.saturating_add(1).clamp(1, u32::MAX - 1);
+        Self {
+            backend,
+            next_slot,
+            next_generation,
+        }
     }
-    h
+
+    pub const fn next_generation(&self) -> u32 {
+        self.next_generation
+    }
+
+    pub fn append_frame(&mut self, qos: u8, expires_epoch_s: u32, wire_frame: &[u8]) -> bool {
+        let total_slots = self
+            .backend
+            .sector_count()
+            .saturating_mul(QspiDtnSlot::SLOTS_PER_SECTOR);
+        if total_slots == 0 {
+            return false;
+        }
+        let mut encoded = [0xFFu8; QspiDtnSlot::SLOT_BYTES];
+        let gen = self.next_generation;
+        if !QspiDtnSlot::encode_slot_with_gen(qos, gen, expires_epoch_s, wire_frame, &mut encoded) {
+            return false;
+        }
+
+        let slot_idx = self.next_slot % total_slots;
+        let sector_idx = slot_idx / QspiDtnSlot::SLOTS_PER_SECTOR;
+        let mut probe = [0xFFu8; QspiDtnSlot::SLOT_BYTES];
+        let slot_blank = self.backend.read_slot(slot_idx, &mut probe)
+            && probe.iter().all(|&b| b == 0xFF);
+        if (slot_idx % QspiDtnSlot::SLOTS_PER_SECTOR == 0 && !slot_blank) || !slot_blank {
+            if !self.backend.erase_sector(sector_idx) {
+                return false;
+            }
+            let base_slot = sector_idx * QspiDtnSlot::SLOTS_PER_SECTOR;
+            self.next_slot = base_slot;
+        }
+
+        let target_slot = self.next_slot % total_slots;
+        if !self.backend.program_slot(target_slot, &encoded) {
+            return false;
+        }
+        self.next_slot = (target_slot + 1) % total_slots;
+        self.next_generation = self.next_generation.saturating_add(1).clamp(1, u32::MAX - 1);
+        true
+    }
+
+    /// Scans all flash slots, rejects any torn/corrupted records via `CRC-32C`, drops expired
+    /// entries when `now_epoch_s >= 1_700_000_000`, and returns valid frames ordered by `generation`.
+    pub fn recover_valid_frames(&self, now_epoch_s: u32) -> alloc::vec::Vec<(u32, u8, alloc::vec::Vec<u8>)> {
+        let total_slots = self
+            .backend
+            .sector_count()
+            .saturating_mul(QspiDtnSlot::SLOTS_PER_SECTOR);
+        let mut records = alloc::vec::Vec::new();
+        let mut buf = [0xFFu8; QspiDtnSlot::SLOT_BYTES];
+        for idx in 0..total_slots {
+            if self.backend.read_slot(idx, &mut buf) {
+                if let Some(rec) = QspiDtnSlot::decode_slot_full(&buf) {
+                    if now_epoch_s >= 1_700_000_000
+                        && rec.expires_epoch_s >= 1_700_000_000
+                        && rec.expires_epoch_s < now_epoch_s
+                    {
+                        continue;
+                    }
+                    records.push((rec.generation, rec.qos, rec.wire_frame.to_vec()));
+                }
+            }
+        }
+        records.sort_by_key(|r| r.0);
+        records
+    }
 }
 
 /// Microsoft / Adafruit UF2 (`USB Flashing Format`) 512-byte block encoder for zero-probe USB-C drag-and-drop

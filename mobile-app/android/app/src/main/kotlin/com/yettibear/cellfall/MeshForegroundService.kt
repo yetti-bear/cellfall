@@ -1,5 +1,6 @@
 package com.yettibear.cellfall
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -14,7 +16,7 @@ import android.os.IBinder
 /**
  * Persistent Android Foreground Service (`foregroundServiceType="connectedDevice"`) keeping
  * Dual-Role BLE GATT advertising/scanning and Wi-Fi Direct / UDP `19150` sockets alive when
- * the screen turns off or `MainActivity` is recreated/swiped during a regional grid blackout (`F-06`, `P2-26`).
+ * the screen turns off or `MainActivity` is recreated/swiped during a regional grid blackout (`F-06`, `M-09`, `P2-24`).
  */
 class MeshForegroundService : Service() {
 
@@ -28,14 +30,36 @@ class MeshForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /**
+     * M-09 / P2-24: Android 14+ (`UPSIDE_DOWN_CAKE`, API 34+) throws `SecurityException` inside
+     * `startForeground(..., FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)` if all `connectedDevice`
+     * runtime permissions were revoked while backgrounded or across a `START_STICKY` (`intent == null`) restart.
+     */
+    private fun hasConnectedDeviceRuntimePermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        val btGranted = checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
+            PackageManager.PERMISSION_GRANTED ||
+            checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) ==
+            PackageManager.PERMISSION_GRANTED ||
+            checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) ==
+            PackageManager.PERMISSION_GRANTED
+        val wifiGranted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) ==
+            PackageManager.PERMISSION_GRANTED
+        return btGranted || wifiGranted
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        if (intent?.action == ACTION_STOP || !hasConnectedDeviceRuntimePermission()) {
             CellFallTransportPlugin.peekInstance()?.shutdownFromService()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    stopForeground(true)
+                }
+            } catch (_: Exception) {
             }
             stopSelf()
             return START_NOT_STICKY
@@ -46,14 +70,24 @@ class MeshForegroundService : Service() {
         ensureChannel()
         val notification = buildNotification(summary)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (_: SecurityException) {
+            CellFallTransportPlugin.peekInstance()?.shutdownFromService()
+            stopSelf()
+            return START_NOT_STICKY
+        } catch (_: Exception) {
+            CellFallTransportPlugin.peekInstance()?.shutdownFromService()
+            stopSelf()
+            return START_NOT_STICKY
         }
         return START_STICKY
     }

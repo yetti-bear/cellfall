@@ -3,7 +3,8 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use mesh_core::airtime::LoRaModulation;
 use mesh_core::crypto::{
-    open_message, seal_message, AnnouncePayload, IdentityKeypair, DEFAULT_PUBLIC_POW_BITS,
+    compute_destination_id, open_message, seal_message, AnnouncePayload, IdentityKeypair,
+    DEFAULT_PUBLIC_POW_BITS,
 };
 use mesh_core::dtn::{CustodySyncRequest, DeliveryAckReceipt};
 use mesh_core::router::{DropReason, InterfaceId, MeshRouter, RouterAction};
@@ -16,17 +17,23 @@ use rand::{Rng, SeedableRng};
 use serde::Serialize;
 
 use crate::rf_channel::{
-    ble_delivery_succeeds, compute_lora_link, compute_lora_link_at, lora_audible,
-    receiver_noise_floor_dbm, survives_capture_effect, AirPacket, NodePosition, NodeRole,
+    ble_delivery_succeeds, compute_lora_link, lora_audible, per_packet_fading_db,
+    receiver_noise_floor_dbm, survives_capture_effect_cached, AirPacket, NodePosition, NodeRole,
+    CAD_BLIND_WINDOW_US, HALF_DUPLEX_TURNAROUND_US,
 };
 
 const IFACE_LORA: InterfaceId = InterfaceId(0);
 const IFACE_BLE: InterfaceId = InterfaceId(1);
 const IFACE_WORMHOLE: InterfaceId = InterfaceId(2);
 
-/// Exact firmware memory/route table caps (`EV-3`: matches `node-nrf52-solar` and `node-esp32s3-portal`).
+/// Calibrated wall-clock simulation start epoch (`2025-12-14`, `>= 1_700_000_000`) so every
+/// router timestamp sanity check (`CustodySync`, `NeighborChallenge/Response`, `DeliveryAckReceipt`)
+/// executes live during simulation (`E8`, `EV-1`).
+const SIM_EPOCH_BASE_US: u64 = 1_765_750_000 * 1_000_000;
+
+/// Exact firmware memory/route table caps (`EV-3`, `E6`: matches `node-nrf52-solar` and `node-esp32s3-portal`).
 pub const FIRMWARE_NRF52_DTN_BYTES: usize = 16 * 1024;
-pub const FIRMWARE_NRF52_MAX_ROUTES: usize = 192;
+pub const FIRMWARE_NRF52_MAX_ROUTES: usize = 256;
 pub const FIRMWARE_ESP32S3_DTN_BYTES: usize = 48 * 1024;
 pub const FIRMWARE_ESP32S3_MAX_ROUTES: usize = 384;
 
@@ -42,7 +49,7 @@ pub struct ScenarioReport {
     pub p0_sos_delivery_pct: Option<f64>,
     pub p1_verified_delivery_pct: Option<f64>,
     pub dtn_mailbox_deliveries: usize,
-    /// Drops strictly attributable to `rogue_sources` (never counting legitimate congestion drops, `EV-5`).
+    /// Distinct adversarial `packet_id`s blocked by protocol defenses (never inflated by multi-receiver fan-out, `E5`).
     pub blocked_spam_packets: usize,
     pub slo_passed: bool,
 }
@@ -76,14 +83,28 @@ impl Ord for SimEvent {
 }
 
 #[derive(Clone)]
+struct TrackedDmRecord {
+    attempt_slot: usize,
+    src_id: DestinationId,
+    dst_idx: usize,
+    dst_id: DestinationId,
+    qos: QoSClass,
+    aad: &'static [u8],
+    pkt_id: Option<u32>,
+    expected_pt: Vec<u8>,
+}
+
+#[derive(Clone)]
 enum EventKind {
     OriginateAnnounce {
         node_idx: usize,
     },
-    /// Stateless FFI-style smartphone announce (`HAS_POW` attached, no router route-table shortcuts, `EV-4`).
-    OriginateClientPhoneAnnounce {
-        node_idx: usize,
-        announce_seq: u32,
+    /// Oracle-free client DM transmission (`E2`): seals and transmits ONLY when `src_idx` has
+    /// learned `dst_id`'s public keys from a cryptographically verified wire `Announce`!
+    SendSealedClientDm {
+        record_idx: usize,
+        src_idx: usize,
+        wait_retries: u8,
     },
     AttemptTx {
         node_idx: usize,
@@ -111,18 +132,26 @@ struct MetroNetwork {
     awake: Vec<bool>,
     ble_neighbors: Vec<Vec<usize>>,
     gateway_indices: Vec<usize>,
+    /// Per-node contact directory populated strictly from cryptographically verified wire `Announce` frames (`E2`, `C-4`).
+    learned_peer_keys: Vec<HashMap<DestinationId, ([u8; 32], [u8; 32])>>,
+    dm_records: Vec<TrackedDmRecord>,
     air_log: Vec<AirPacket>,
     events: BinaryHeap<SimEvent>,
     seq: u64,
     rogue_sources: HashSet<DestinationId>,
+    rogue_packet_ids: HashSet<u32>,
+    blocked_unique_spam_ids: HashSet<u32>,
     delivered_packets: HashSet<(DestinationId, u32)>,
     all_delivered_packet_ids: HashSet<u32>,
     delivered_payloads: HashMap<(DestinationId, u32), Vec<u8>>,
     delivered_sources: HashSet<DestinationId>,
     verified_acks_received: HashSet<(DestinationId, u32)>,
+    sos_digest_deliveries_per_node: HashMap<(usize, Vec<u8>), usize>,
     last_phone_sync_s: HashMap<usize, u64>,
     dtn_deliveries: usize,
-    blocked_spam: usize,
+    lora_rx_indices: Vec<usize>,
+    static_rssi_by_rx: Vec<Vec<f64>>,
+    rf_cache_nodes: usize,
 }
 
 impl MetroNetwork {
@@ -135,15 +164,20 @@ impl MetroNetwork {
         let mut routers: Vec<MeshRouter> = Vec::with_capacity(num_nodes);
         let mut positions: Vec<NodePosition> = Vec::with_capacity(num_nodes);
         let mut gateway_indices = Vec::new();
+        let mut learned_peer_keys = vec![HashMap::new(); num_nodes];
 
         let grid_side = (num_solar as f64).sqrt().ceil() as usize;
-        let spacing_m = 2500.0; // Multi-hop urban disaster footprint (4-6 LoRa hops diameter under Hata + fading, EV-1)
+        let spacing_m = 2500.0;
 
         for idx in 0..num_nodes {
             let mut key_seed = [0u8; 32];
             key_seed[0..8].copy_from_slice(&(idx as u64 + 1).to_be_bytes());
             key_seed[8..16].copy_from_slice(&seed.to_be_bytes());
             let id = IdentityKeypair::from_seed(key_seed);
+            learned_peer_keys[idx].insert(
+                id.destination_id(),
+                (id.ed25519_public_bytes(), id.x25519_public_bytes()),
+            );
 
             let (role, pos, caps, dtn_cap, max_routes) = if idx < num_solar {
                 let gx = idx % grid_side;
@@ -209,8 +243,7 @@ impl MetroNetwork {
                     elevation_m: 1.8,
                     role: NodeRole::Smartphone,
                 };
-                // Smartphones use client-sized caps (`CAP_REPEATER = 0`, `max_routes = 32`, `EV-3`, `EV-4`).
-                (NodeRole::Smartphone, p, 0, 16_384, 32)
+                (NodeRole::Smartphone, p, 0, 16_384, 512)
             };
 
             let mut router = MeshRouter::new(id, &format!("n{idx}"), caps, dtn_cap, max_routes);
@@ -235,24 +268,68 @@ impl MetroNetwork {
             awake: vec![true; num_nodes],
             ble_neighbors,
             gateway_indices,
+            learned_peer_keys,
+            dm_records: Vec::new(),
             air_log: Vec::new(),
             events: BinaryHeap::new(),
             seq: 0,
             rogue_sources: HashSet::new(),
+            rogue_packet_ids: HashSet::new(),
+            blocked_unique_spam_ids: HashSet::new(),
             delivered_packets: HashSet::new(),
             all_delivered_packet_ids: HashSet::new(),
             delivered_payloads: HashMap::new(),
             delivered_sources: HashSet::new(),
             verified_acks_received: HashSet::new(),
+            sos_digest_deliveries_per_node: HashMap::new(),
             last_phone_sync_s: HashMap::new(),
             dtn_deliveries: 0,
-            blocked_spam: 0,
+            lora_rx_indices: Vec::new(),
+            static_rssi_by_rx: Vec::new(),
+            rf_cache_nodes: 0,
         }
     }
 
+    fn invalidate_rf_cache(&mut self) {
+        self.rf_cache_nodes = 0;
+    }
+
+    fn ensure_rf_cache(&mut self) {
+        let n = self.positions.len();
+        if self.rf_cache_nodes == n && self.static_rssi_by_rx.len() == n {
+            return;
+        }
+        let mod_cfg = LoRaModulation::DTS_SF9_500K;
+        self.lora_rx_indices = (0..self.routers.len())
+            .filter(|&i| self.positions[i].role != NodeRole::Smartphone)
+            .collect();
+        let mut table = vec![Vec::new(); n];
+        for rx in 0..n {
+            if self.positions[rx].role == NodeRole::Smartphone {
+                continue;
+            }
+            let mut row = vec![-200.0_f64; n];
+            for tx in 0..n {
+                if tx != rx {
+                    let (rssi, _) = compute_lora_link(
+                        self.sim_seed,
+                        tx,
+                        &self.positions[tx],
+                        rx,
+                        &self.positions[rx],
+                        mod_cfg,
+                    );
+                    row[tx] = rssi;
+                }
+            }
+            table[rx] = row;
+        }
+        self.static_rssi_by_rx = table;
+        self.rf_cache_nodes = n;
+    }
+
     /// Models realistic BLE GATT central/peripheral attachment: each `Smartphone` attaches to its
-    /// closest audible CellFall™ relay (`<= 55 m`) plus up to `1` direct peer phone (`<= 22 m`),
-    /// avoiding unphysical 30-way simultaneous BLE broadcast storms onto multiple LoRa ingress nodes.
+    /// closest audible CellFall™ relay (`<= 55 m`) plus up to `1` direct peer phone (`<= 22 m`).
     fn compute_ble_gatt_links(positions: &[NodePosition]) -> Vec<Vec<usize>> {
         let num_nodes = positions.len();
         let mut ble_neighbors = vec![Vec::new(); num_nodes];
@@ -300,12 +377,52 @@ impl MetroNetwork {
             .count()
     }
 
-    /// Uncoordinated, non-TDMA organic RF discovery (`EV-2`, `EV-3`, `EV-4`):
-    /// - Each infrastructure repeater boots at a random uncoordinated offset within `[5 s, 1,350 s]`
-    ///   and re-announces independently on its own `~900 s` jittered timer (real RF collisions & CAD!).
-    /// - `active_phones` emit stateless FFI-style 16-bit `HAS_POW` announces (`OriginateClientPhoneAnnounce`, `EV-4`)
-    ///   at independent random user-open timestamps plus one periodic background refresh (`announce_seq: 2`),
-    ///   AND background repeater announces continue firing during live traffic!
+    /// Cryptographically validates a received `Announce` frame and pins `(ed25519_pub, x25519_pub)`
+    /// in `rx_idx`'s local smartphone client contact directory on first contact ONLY if
+    /// `PoW + Ed25519 + SEAD + DestId binding` pass (`E2`, `C-4` immutable first-contact TOFU).
+    fn observe_wire_announce(&mut self, rx_idx: usize, frame: &WireFrame) {
+        if frame.header.frame_type != FrameType::Announce
+            || self.positions[rx_idx].role != NodeRole::Smartphone
+            || self.learned_peer_keys[rx_idx].len() >= 512
+            || self.learned_peer_keys[rx_idx].contains_key(&frame.header.source)
+        {
+            return;
+        }
+        let pow_bits = self.routers[rx_idx].pow_difficulty_bits;
+        let body = if frame.header.flags.contains(FrameFlags::HAS_POW) {
+            let Some(b) = frame.verify_pow(pow_bits) else {
+                return;
+            };
+            b
+        } else if pow_bits > 0 {
+            return;
+        } else {
+            &frame.payload
+        };
+        let Ok(ann) = AnnouncePayload::decode(body) else {
+            return;
+        };
+        if ann
+            .verify_at_hop(frame.header.source, frame.header.hop_count)
+            .is_err()
+        {
+            return;
+        }
+        if compute_destination_id(&ann.ed25519_pub, &ann.x25519_pub) != frame.header.source {
+            return;
+        }
+        if self.learned_peer_keys[rx_idx].len() < 512
+            || self.learned_peer_keys[rx_idx].contains_key(&frame.header.source)
+        {
+            self.learned_peer_keys[rx_idx]
+                .insert(frame.header.source, (ann.ed25519_pub, ann.x25519_pub));
+        }
+    }
+
+    /// Uncoordinated, non-TDMA organic RF discovery starting at `SIM_EPOCH_BASE_US` (`E2`, `E7`, `E8`):
+    /// - Wave 1 completes 1-hop `C-1` `NeighborChallenge -> NeighborResponse` verification across repeaters;
+    /// - Waves 2..4 propagate multi-hop routes organically on ~15-minute independent timers;
+    /// - `active_phones` emit standard `MeshRouter::originate_announce` (`hop_limit = 12`, automatic `announce_seq`, `E7`).
     fn converge_uncoordinated_announces(
         &mut self,
         active_phones: &[usize],
@@ -316,64 +433,45 @@ impl MetroNetwork {
             .filter(|&i| self.positions[i].role != NodeRole::Smartphone)
             .collect();
 
-        // Wave 1..3: Uncoordinated random boot times & periodic ~15-min refreshes (NOT global lockstep TDMA, EV-2!).
         for &idx in &infra_indices {
-            let boot_offset_us = rng.gen_range(5_000_000..1_350_000_000);
-            self.push_event(boot_offset_us, EventKind::OriginateAnnounce { node_idx: idx });
-            let refresh_us = boot_offset_us + rng.gen_range(880_000_000..1_020_000_000);
-            self.push_event(refresh_us, EventKind::OriginateAnnounce { node_idx: idx });
-            let refresh2_us = refresh_us + rng.gen_range(1_100_000_000..1_350_000_000);
-            self.push_event(refresh2_us, EventKind::OriginateAnnounce { node_idx: idx });
+            // Uncoordinated 40-min waves (~3.0/min city-wide < 4.44/min 2.0% rolling 60s LoRa announce cap!)
+            let boot_us = SIM_EPOCH_BASE_US + rng.gen_range(5_000_000..2_400_000_000);
+            self.push_event(boot_us, EventKind::OriginateAnnounce { node_idx: idx });
+            let r1_us = boot_us + rng.gen_range(2_450_000_000..2_600_000_000);
+            self.push_event(r1_us, EventKind::OriginateAnnounce { node_idx: idx });
+            let r2_us = r1_us + rng.gen_range(2_450_000_000..2_600_000_000);
+            self.push_event(r2_us, EventKind::OriginateAnnounce { node_idx: idx });
         }
 
-        // Citizen smartphones open the app at uncoordinated random moments, then emit 2 periodic background refreshes
-        // (48s/phone = 1.25/min, sized comfortably below the 198B SEAD 2.0% LoRa announce token bucket = 3.69/min so Poisson bursts heal).
-        let phone_window_start_us: u64 = 2_850_000_000;
-        let phone_window_span_us: u64 = (active_phones.len() as u64).max(28) * 48_000_000;
+        // Repeaters finish Wave 3 between 4,905s..7,600s; 4 spaced phone waves at 34s*N (~1.76/min < 4.30/min 2% cap)
+        // settle at <= 20,250s so repeater routes stay < 21,600s fresh even after 55-min DTN sleep!
+        let phone_window_start_us: u64 = SIM_EPOCH_BASE_US + 6_200_000_000;
+        let phone_window_span_us: u64 = (active_phones.len() as u64).max(28) * 34_000_000;
+        let settle_end_us = phone_window_start_us + (phone_window_span_us * 4) + 450_000_000;
+
         for &p_idx in active_phones {
             let open_us = phone_window_start_us + rng.gen_range(0..phone_window_span_us);
-            self.push_event(
-                open_us,
-                EventKind::OriginateClientPhoneAnnounce {
-                    node_idx: p_idx,
-                    announce_seq: 1,
-                },
-            );
-            let refresh_us =
-                open_us + phone_window_span_us + rng.gen_range(60_000_000..200_000_000);
-            self.push_event(
-                refresh_us,
-                EventKind::OriginateClientPhoneAnnounce {
-                    node_idx: p_idx,
-                    announce_seq: 2,
-                },
-            );
-            let refresh2_us =
-                refresh_us + phone_window_span_us + rng.gen_range(60_000_000..200_000_000);
-            self.push_event(
-                refresh2_us,
-                EventKind::OriginateClientPhoneAnnounce {
-                    node_idx: p_idx,
-                    announce_seq: 3,
-                },
-            );
+            self.push_event(open_us, EventKind::OriginateAnnounce { node_idx: p_idx });
+            let r1_us = open_us + phone_window_span_us + rng.gen_range(35_000_000..110_000_000);
+            self.push_event(r1_us, EventKind::OriginateAnnounce { node_idx: p_idx });
+            let r2_us = r1_us + phone_window_span_us + rng.gen_range(35_000_000..110_000_000);
+            self.push_event(r2_us, EventKind::OriginateAnnounce { node_idx: p_idx });
+            let r3_us = r2_us + phone_window_span_us + rng.gen_range(35_000_000..110_000_000);
+            self.push_event(r3_us, EventKind::OriginateAnnounce { node_idx: p_idx });
         }
 
-        let settle_end_us =
-            phone_window_start_us + (phone_window_span_us * 3) + 460_000_000;
         self.run_until(settle_end_us, rng);
         assert!(
             self.events.is_empty(),
             "EV-10: event queue must be completely drained before clearing air_log"
         );
         self.air_log.clear();
-        self.blocked_spam = 0;
+        self.blocked_unique_spam_ids.clear();
 
-        // Schedule ongoing background repeater announce refreshes DURING the live measurement window (`EV-2`)!
         let traffic_span_us = traffic_duration_s * 1_000_000;
         for &idx in &infra_indices {
-            // Each repeater has a ~15-minute (900s) period, so roughly `traffic_duration_s / 900` fraction fire mid-window.
-            let next_due_offset_us = rng.gen_range(0..900_000_000);
+            // Steady-state 40-min (`2,400 s`) uncoordinated repeater announce cadence matching boot waves above.
+            let next_due_offset_us = rng.gen_range(0..2_400_000_000);
             if next_due_offset_us < traffic_span_us {
                 self.push_event(
                     settle_end_us + next_due_offset_us,
@@ -385,7 +483,65 @@ impl MetroNetwork {
         settle_end_us
     }
 
-    /// Builds and injects a stateless FFI-style smartphone frame (`hint = 0`, random `nonce_salt`, 16-bit `HAS_POW`, `EV-4`).
+    /// Schedules an oracle-free E2EE client DM (`E2`): `dst_x25519` is NEVER read from `self.routers[dst_idx]`!
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_oracle_free_client_dm(
+        &mut self,
+        attempt_slot: usize,
+        src_idx: usize,
+        dst_idx: usize,
+        dst_id: DestinationId,
+        qos: QoSClass,
+        aad: &'static [u8],
+        plaintext: Vec<u8>,
+        time_us: u64,
+    ) -> usize {
+        let src_id = self.routers[src_idx].local_id();
+        let record_idx = self.dm_records.len();
+        self.dm_records.push(TrackedDmRecord {
+            attempt_slot,
+            src_id,
+            dst_idx,
+            dst_id,
+            qos,
+            aad,
+            pkt_id: None,
+            expected_pt: plaintext,
+        });
+        self.push_event(
+            time_us,
+            EventKind::SendSealedClientDm {
+                record_idx,
+                src_idx,
+                wait_retries: 0,
+            },
+        );
+        record_idx
+    }
+
+    /// Verifies E2EE delivery strictly using the sender public key that `dst_idx` learned over the wire (`E2`)!
+    fn verify_dm_record(&self, rec: &TrackedDmRecord) -> bool {
+        let Some(pkt_id) = rec.pkt_id else {
+            return false;
+        };
+        let Some(ct) = self.delivered_payloads.get(&(rec.dst_id, pkt_id)) else {
+            return false;
+        };
+        let Some(&(_src_ed, src_x25519)) = self.learned_peer_keys[rec.dst_idx].get(&rec.src_id)
+        else {
+            return false;
+        };
+        open_message(
+            self.routers[rec.dst_idx].identity(),
+            &src_x25519,
+            rec.aad,
+            ct,
+        )
+        .map(|pt| pt == rec.expected_pt)
+        .unwrap_or(false)
+    }
+
+    /// Builds and injects a stateless FFI-style smartphone frame (`hop_limit = 12`, `hint = 0`, 16-bit `HAS_POW`, `E7`).
     fn send_client_phone_unicast(
         &mut self,
         src_idx: usize,
@@ -400,9 +556,9 @@ impl MetroNetwork {
         let mut frame = WireFrame::new(
             qos,
             FrameType::UnicastData,
-            14,
+            12, // Fixed production client hop_limit across all topologies (`E7`)!
             FrameFlags(FrameFlags::REQ_ACK),
-            0, // Stateless phone client never knows repeater next-hop hints (`EV-4`)!
+            0,
             dst_id,
             src_kp.destination_id(),
             nonce_salt,
@@ -414,7 +570,6 @@ impl MetroNetwork {
             .expect("16-bit PoW attached");
         let pkt_id = frame.header.packet_id;
 
-        // Store in phone's local outbox for single 35s ARQ retry if no verified DeliveryAckReceipt arrives (`P2-09`, `EV-4`).
         let _ = self.routers[src_idx]
             .dtn
             .store(frame.clone(), time_us / 1_000_000, 3600);
@@ -465,21 +620,24 @@ impl MetroNetwork {
                     );
                 }
                 RouterAction::DeliverLocal { .. } => {}
-                RouterAction::Dropped { reason, .. } => {
-                    // EV-5: Count ONLY drops of frames originated by `rogue_sources` (never legitimate citizen congestion)!
-                    if let Some(src) = inbound_source {
-                        if self.rogue_sources.contains(&src)
-                            && matches!(
-                                reason,
-                                DropReason::MissingOrInvalidPow
-                                    | DropReason::UnauthenticatedControlFrame
-                                    | DropReason::InvalidAnnounceSignature
-                                    | DropReason::AirtimeCongestion
-                                    | DropReason::Duplicate
-                            )
-                        {
-                            self.blocked_spam += 1;
-                        }
+                RouterAction::Dropped { packet_id, reason } => {
+                    // E5: Deduplicate blocked spam strictly by unique adversarial `packet_id`!
+                    let is_rogue = self.rogue_packet_ids.contains(&packet_id)
+                        || inbound_source
+                            .map_or(false, |src| self.rogue_sources.contains(&src));
+                    if is_rogue
+                        && matches!(
+                            reason,
+                            DropReason::MissingOrInvalidPow
+                                | DropReason::UnauthenticatedControlFrame
+                                | DropReason::InvalidAnnounceSignature
+                                | DropReason::AirtimeCongestion
+                                | DropReason::Duplicate
+                                | DropReason::NotDesignatedNextHop
+                                | DropReason::NoRouteStoredInDtn
+                        )
+                    {
+                        self.blocked_unique_spam_ids.insert(packet_id);
                     }
                 }
             }
@@ -487,6 +645,7 @@ impl MetroNetwork {
     }
 
     fn run_until(&mut self, end_time_us: u64, rng: &mut StdRng) {
+        self.ensure_rf_cache();
         let mod_cfg = LoRaModulation::DTS_SF9_500K;
         let cad_threshold_dbm = receiver_noise_floor_dbm(mod_cfg) - 10.5;
 
@@ -504,52 +663,54 @@ impl MetroNetwork {
                         self.routers[node_idx].originate_announce(ev.time_us / 1_000_000);
                     self.enqueue_actions(node_idx, ev.time_us, None, actions);
                 }
-                EventKind::OriginateClientPhoneAnnounce {
-                    node_idx,
-                    announce_seq,
+                EventKind::SendSealedClientDm {
+                    record_idx,
+                    src_idx,
+                    wait_retries,
                 } => {
-                    if !self.awake[node_idx] {
+                    if !self.awake[src_idx] {
                         continue;
                     }
-                    // Exact `mesh-ffi` `cellfall_build_announce_hex` path (`P2-01` / `EV-4`):
-                    let kp = self.routers[node_idx].identity().clone();
-                    let ann = AnnouncePayload::sign_new(
-                        &kp,
-                        0,
-                        announce_seq,
-                        (ev.time_us / 1_000_000) as u32,
-                        &format!("p{node_idx}"),
-                    );
-                    let spans_wormhole_islands = self
-                        .positions
-                        .first()
-                        .zip(self.positions.iter().max_by(|a, b| a.x_m.total_cmp(&b.x_m)))
-                        .map_or(false, |(a, b)| (b.x_m - a.x_m).abs() > 30_000.0);
-                    let ann_hops = if spans_wormhole_islands { 14 } else { 10 };
-                    let mut frame = WireFrame::new(
-                        QoSClass::P1Verified,
-                        FrameType::Announce,
-                        ann_hops,
-                        FrameFlags::NONE,
-                        0,
-                        DestinationId::BROADCAST,
-                        kp.destination_id(),
-                        rng.gen(),
-                        ann.encode(),
-                    )
-                    .unwrap();
-                    frame
-                        .attach_micro_pow(DEFAULT_PUBLIC_POW_BITS)
-                        .expect("FFI phone announce carries 16-bit PoW");
-                    self.push_event(
-                        ev.time_us,
-                        EventKind::AttemptTx {
-                            node_idx,
-                            iface: IFACE_BLE,
-                            frame,
-                            retries: 0,
-                        },
-                    );
+                    let dst_id = self.dm_records[record_idx].dst_id;
+                    let key_opt = self.learned_peer_keys[src_idx]
+                        .get(&dst_id)
+                        .map(|&(_ed, x)| x)
+                        .or_else(|| {
+                            self.routers[src_idx]
+                                .lookup_route(&dst_id, ev.time_us / 1_000_000)
+                                .map(|r| r.x25519_pub)
+                        });
+                    if let Some(dst_x25519) = key_opt {
+                        let qos = self.dm_records[record_idx].qos;
+                        let aad = self.dm_records[record_idx].aad;
+                        let pt = self.dm_records[record_idx].expected_pt.clone();
+                        if let Ok(ct) = seal_message(
+                            self.routers[src_idx].identity(),
+                            &dst_x25519,
+                            rng.gen(),
+                            aad,
+                            &pt,
+                        ) {
+                            let pkt_id = self.send_client_phone_unicast(
+                                src_idx,
+                                dst_id,
+                                qos,
+                                ct,
+                                ev.time_us,
+                                rng,
+                            );
+                            self.dm_records[record_idx].pkt_id = Some(pkt_id);
+                        }
+                    } else if wait_retries < 4 {
+                        self.push_event(
+                            ev.time_us + 25_000_000,
+                            EventKind::SendSealedClientDm {
+                                record_idx,
+                                src_idx,
+                                wait_retries: wait_retries + 1,
+                            },
+                        );
+                    }
                 }
                 EventKind::AttemptTx {
                     node_idx,
@@ -567,7 +728,6 @@ impl MetroNetwork {
                             for peer in peers {
                                 if self.awake[peer] {
                                     let dist_m = tx_pos.distance_m(&self.positions[peer]);
-                                    // Lossy distance-dependent BLE delivery (`EV-7`).
                                     if ble_delivery_succeeds(
                                         self.sim_seed,
                                         node_idx,
@@ -610,26 +770,40 @@ impl MetroNetwork {
                             }
                             let mut own_tx_end_us: Option<u64> = None;
                             let mut carrier_busy = false;
+                            let rssi_row = &self.static_rssi_by_rx[node_idx];
                             for air in self.air_log.iter().rev() {
-                                if air.start_us + 600_000 < ev.time_us && air.end_us <= ev.time_us {
+                                if air.start_us + 600_000 < ev.time_us
+                                    && air.end_us + HALF_DUPLEX_TURNAROUND_US <= ev.time_us
+                                {
                                     break;
                                 }
-                                if air.start_us <= ev.time_us && ev.time_us < air.end_us {
-                                    if air.tx_idx == node_idx {
-                                        own_tx_end_us = Some(air.end_us);
+                                if air.tx_idx == node_idx {
+                                    if air.start_us <= ev.time_us
+                                        && ev.time_us < air.end_us + HALF_DUPLEX_TURNAROUND_US
+                                    {
+                                        own_tx_end_us = Some(air.end_us + HALF_DUPLEX_TURNAROUND_US);
                                         break;
                                     }
-                                    let (rssi, _) = compute_lora_link_at(
-                                        self.sim_seed,
-                                        air.tx_idx,
-                                        &self.positions[air.tx_idx],
-                                        node_idx,
-                                        &self.positions[node_idx],
-                                        mod_cfg,
-                                        ev.time_us,
-                                    );
-                                    if rssi >= cad_threshold_dbm {
-                                        carrier_busy = true;
+                                    continue;
+                                }
+                                // Imperfect CAD (`EV-5`): transmissions starting within `< CAD_BLIND_WINDOW_US` (`1.5 ms`)
+                                // have not locked preamble yet, so concurrent transmitters genuinely collide!
+                                if !carrier_busy
+                                    && air.start_us + CAD_BLIND_WINDOW_US <= ev.time_us
+                                    && ev.time_us < air.end_us
+                                {
+                                    let base_rssi = rssi_row[air.tx_idx];
+                                    if base_rssi + 5.6 >= cad_threshold_dbm {
+                                        let rssi = base_rssi
+                                            + per_packet_fading_db(
+                                                self.sim_seed,
+                                                air.tx_idx,
+                                                node_idx,
+                                                ev.time_us,
+                                            );
+                                        if rssi >= cad_threshold_dbm {
+                                            carrier_busy = true;
+                                        }
                                     }
                                 }
                             }
@@ -651,7 +825,6 @@ impl MetroNetwork {
                             }
 
                             if carrier_busy {
-                                // Match firmware CAD retry limits (`5x` P0, `3x` P1..P3, `P2-21`).
                                 let max_cad_retries = if frame.header.qos == QoSClass::P0Sos {
                                     8
                                 } else {
@@ -696,38 +869,42 @@ impl MetroNetwork {
                             back -= 1;
                             let other = &self.air_log[back];
                             if other.start_us + 600_000 < target.start_us
-                                && other.end_us <= target.start_us
+                                && other.end_us + HALF_DUPLEX_TURNAROUND_US <= target.start_us
                             {
                                 break;
                             }
-                            if other.start_us < target.end_us && target.start_us < other.end_us {
+                            if other.start_us.saturating_sub(HALF_DUPLEX_TURNAROUND_US)
+                                < target.end_us
+                                && target.start_us
+                                    < other.end_us.saturating_add(HALF_DUPLEX_TURNAROUND_US)
+                            {
                                 overlapping_refs.push(other);
                             }
                         }
                         let mut fwd = air_idx + 1;
                         while fwd < self.air_log.len() {
                             let other = &self.air_log[fwd];
-                            if other.start_us >= target.end_us {
+                            if other.start_us >= target.end_us + HALF_DUPLEX_TURNAROUND_US {
                                 break;
                             }
-                            if target.start_us < other.end_us {
+                            if target.start_us
+                                < other.end_us.saturating_add(HALF_DUPLEX_TURNAROUND_US)
+                            {
                                 overlapping_refs.push(other);
                             }
                             fwd += 1;
                         }
 
                         let mut rx_list = Vec::new();
-                        for rx_idx in 0..self.routers.len() {
-                            if !self.awake[rx_idx]
-                                || self.positions[rx_idx].role == NodeRole::Smartphone
-                            {
+                        for &rx_idx in &self.lora_rx_indices {
+                            if !self.awake[rx_idx] {
                                 continue;
                             }
-                            if let Some(snr_db) = survives_capture_effect(
+                            if let Some(snr_db) = survives_capture_effect_cached(
                                 self.sim_seed,
                                 &target,
                                 &overlapping_refs,
-                                &self.positions,
+                                &self.static_rssi_by_rx[rx_idx],
                                 rx_idx,
                                 mod_cfg,
                             ) {
@@ -739,6 +916,7 @@ impl MetroNetwork {
 
                     let in_src = target.frame.header.source;
                     for (rx_idx, snr_db) in receivers {
+                        self.observe_wire_announce(rx_idx, &target.frame);
                         let rx_dest = self.routers[rx_idx].local_id();
                         let pkt_id = target.frame.header.packet_id;
                         let actions = self.routers[rx_idx].handle_incoming(
@@ -763,20 +941,30 @@ impl MetroNetwork {
                                                 .insert((rx_dest, rec.acked_packet_id));
                                         }
                                     }
-                                } else if target.frame.header.destination == rx_dest {
-                                    self.delivered_packets.insert((rx_dest, pkt_id));
-                                    self.delivered_payloads
-                                        .insert((rx_dest, pkt_id), payload.clone());
+                                } else {
+                                    if *frame_type == FrameType::SosBroadcast {
+                                        *self
+                                            .sos_digest_deliveries_per_node
+                                            .entry((rx_idx, payload.clone()))
+                                            .or_insert(0) += 1;
+                                    }
+                                    if target.frame.header.destination == rx_dest {
+                                        self.delivered_packets.insert((rx_dest, pkt_id));
+                                        self.delivered_payloads
+                                            .insert((rx_dest, pkt_id), payload.clone());
+                                    }
                                 }
                                 self.all_delivered_packet_ids.insert(pkt_id);
                                 self.delivered_sources.insert(*from);
                             }
                         }
                         self.enqueue_actions(rx_idx, ev.time_us, Some(in_src), actions);
-                        self.push_event(
-                            ev.time_us + 2_200_000,
-                            EventKind::PollFallbackTimers { node_idx: rx_idx },
-                        );
+                        if self.routers[rx_idx].has_pending_timers() {
+                            self.push_event(
+                                ev.time_us + 2_200_000,
+                                EventKind::PollFallbackTimers { node_idx: rx_idx },
+                            );
+                        }
                     }
                 }
                 EventKind::DeliverDirectLink {
@@ -787,6 +975,7 @@ impl MetroNetwork {
                     if !self.awake[to_idx] {
                         continue;
                     }
+                    self.observe_wire_announce(to_idx, &frame);
                     let rx_dest = self.routers[to_idx].local_id();
                     let pkt_id = frame.header.packet_id;
                     let target_dest = frame.header.destination;
@@ -813,17 +1002,27 @@ impl MetroNetwork {
                                             .insert((rx_dest, rec.acked_packet_id));
                                     }
                                 }
-                            } else if target_dest == rx_dest {
-                                self.delivered_packets.insert((rx_dest, pkt_id));
-                                self.delivered_payloads
-                                    .insert((rx_dest, pkt_id), payload.clone());
+                            } else {
+                                if *frame_type == FrameType::SosBroadcast {
+                                    *self
+                                        .sos_digest_deliveries_per_node
+                                        .entry((to_idx, payload.clone()))
+                                        .or_insert(0) += 1;
+                                }
+                                if target_dest == rx_dest {
+                                    self.delivered_packets.insert((rx_dest, pkt_id));
+                                    self.delivered_payloads
+                                        .insert((rx_dest, pkt_id), payload.clone());
+                                }
                             }
                             self.all_delivered_packet_ids.insert(pkt_id);
                             self.delivered_sources.insert(*from);
                         }
                     }
                     self.enqueue_actions(to_idx, ev.time_us, Some(in_src), actions);
-                    if self.positions[to_idx].role != NodeRole::Smartphone {
+                    if self.positions[to_idx].role != NodeRole::Smartphone
+                        && self.routers[to_idx].has_pending_timers()
+                    {
                         self.push_event(
                             ev.time_us + 2_200_000,
                             EventKind::PollFallbackTimers { node_idx: to_idx },
@@ -835,12 +1034,11 @@ impl MetroNetwork {
                         continue;
                     }
                     if self.positions[node_idx].role == NodeRole::Smartphone {
-                        // Stateless client phone outbox ARQ retry (`P2-09`, `EV-4`) + local 1-hop BLE CustodySync pull (`P2-16`):
                         let now_s = ev.time_us / 1_000_000;
                         let my_id = self.routers[node_idx].local_id();
                         let due = self.routers[node_idx]
                             .dtn
-                            .peek_due_local_retries(my_id, now_s, 23, 2);
+                            .peek_due_local_retries(my_id, now_s, 26, 4);
                         for (key, rf) in due {
                             self.routers[node_idx].dtn.mark_local_retried(&key, now_s);
                             if !self
@@ -859,7 +1057,6 @@ impl MetroNetwork {
                             }
                         }
 
-                        // Poll attached local BLE relay at most once per 62s (`P2-16` 1/60s rate limit) for last-mile DTN frames missed due to 2.4 GHz PER (`EV-7`).
                         let last_sync = self.last_phone_sync_s.get(&node_idx).copied().unwrap_or(0);
                         if last_sync == 0 || now_s.saturating_sub(last_sync) >= 62 {
                             self.last_phone_sync_s.insert(node_idx, now_s.max(1));
@@ -898,6 +1095,82 @@ impl MetroNetwork {
         }
     }
 
+    /// Physical RF spectrum occupancy at repeaters over `[sample_end_us - window_us, sample_end_us]`,
+    /// counting ALL audible on-air LoRa transmissions — INCLUDING collided and undecoded packets (`E4`)!
+    fn physical_repeater_air_util_pct(&self, sample_end_us: u64, window_us: u64) -> f64 {
+        let mod_cfg = LoRaModulation::DTS_SF9_500K;
+        let noise_floor = receiver_noise_floor_dbm(mod_cfg);
+        let win_start = sample_end_us.saturating_sub(window_us);
+
+        let window_packets: Vec<&AirPacket> = self
+            .air_log
+            .iter()
+            .filter(|a| a.end_us > win_start && a.start_us < sample_end_us)
+            .collect();
+
+        let mut total_pct = 0.0_f64;
+        let mut rep_count = 0usize;
+
+        for (r_idx, pos) in self.positions.iter().enumerate() {
+            if pos.role != NodeRole::SolarRepeater && pos.role != NodeRole::PortalRelay {
+                continue;
+            }
+            rep_count += 1;
+            let mut intervals: Vec<(u64, u64)> = Vec::new();
+            let row = self.static_rssi_by_rx.get(r_idx);
+            for air in &window_packets {
+                let audible = if air.tx_idx == r_idx {
+                    true
+                } else if let Some(r) = row.and_then(|v| v.get(air.tx_idx)).copied() {
+                    if r + 5.6 < noise_floor - 10.5 {
+                        false
+                    } else {
+                        let rssi = r + per_packet_fading_db(
+                            self.sim_seed,
+                            air.tx_idx,
+                            r_idx,
+                            air.start_us,
+                        );
+                        let snr = (rssi - noise_floor).round().clamp(-30.0, 20.0) as i8;
+                        lora_audible(rssi, snr, mod_cfg)
+                    }
+                } else {
+                    false
+                };
+                if audible {
+                    let s = air.start_us.max(win_start);
+                    let e = air.end_us.min(sample_end_us);
+                    if e > s {
+                        intervals.push((s, e));
+                    }
+                }
+            }
+            intervals.sort_unstable();
+            let mut merged_us = 0u64;
+            let mut cur: Option<(u64, u64)> = None;
+            for (s, e) in intervals {
+                match cur {
+                    None => cur = Some((s, e)),
+                    Some((cs, ce)) if s <= ce => cur = Some((cs, ce.max(e))),
+                    Some((cs, ce)) => {
+                        merged_us += ce - cs;
+                        cur = Some((s, e));
+                    }
+                }
+            }
+            if let Some((cs, ce)) = cur {
+                merged_us += ce - cs;
+            }
+            total_pct += (merged_us as f64 * 100.0) / (window_us.max(1) as f64);
+        }
+
+        if rep_count == 0 {
+            0.0
+        } else {
+            total_pct / (rep_count as f64)
+        }
+    }
+
     fn avg_repeater_util_pct(&self, now_s: u64) -> f64 {
         let mut sum = 0.0;
         let mut cnt = 0usize;
@@ -909,16 +1182,13 @@ impl MetroNetwork {
                 cnt += 1;
             }
         }
-        if cnt == 0 {
-            0.0
-        } else {
-            sum / (cnt as f64)
-        }
+        let router_est = if cnt == 0 { 0.0 } else { sum / (cnt as f64) };
+        let phys = self.physical_repeater_air_util_pct(now_s * 1_000_000, 60_000_000);
+        router_est.max(phys)
     }
 }
 
 /// Analytical unclamped naive-flooding offered channel load percentage on the identical repeater graph (`EV-6`).
-/// Values `> 100.0%` honestly reflect multi-fold channel collapse without artificial `.min(98.5)` clamping.
 fn estimate_naive_flooding_raw_demand_pct(
     sim_seed: u64,
     positions: &[NodePosition],
@@ -957,14 +1227,15 @@ pub fn run_metro_1000_with_seed(seed: u64) -> ScenarioReport {
     let lora_radios = net.lora_radio_count();
     let ble_endpoints = 1000 - lora_radios;
 
-    // 64 active citizen smartphone endpoints across the 878 neighborhood phones (`122 + 64 = 186 <= 192` RAK4631 routes, EV-3/EV-4).
-    let active_phones: Vec<usize> = (0..64).map(|i| 122 + (i * 13) % 878).collect();
-    let start_us = net.converge_uncoordinated_announces(&active_phones, 435, &mut rng);
+    // 96 active citizen smartphone endpoints distributed across the 878 neighborhood phones
+    // (`122 + 96 = 218 <= 256` RAK4631 routes; all 878 phone routers awake on BLE, `EV-3`, `E6`).
+    let active_phones: Vec<usize> = (0..96).map(|i| 122 + (i * 9) % 878).collect();
+    let start_us = net.converge_uncoordinated_announces(&active_phones, 450, &mut rng);
 
     let mut attempted_p0 = 0usize;
     let mut attempted_p1 = 0usize;
-    let mut tracked_p0: Vec<(usize, usize, DestinationId, u32, Vec<u8>)> = Vec::new();
-    let mut tracked_p1: Vec<(usize, usize, DestinationId, u32, Vec<u8>)> = Vec::new();
+    let mut p0_records = Vec::new();
+    let mut p1_records = Vec::new();
 
     for k in 0..120usize {
         let src_idx = active_phones[k % active_phones.len()];
@@ -973,8 +1244,7 @@ pub fn run_metro_1000_with_seed(seed: u64) -> ScenarioReport {
             dst_idx = active_phones[(k + 1) % active_phones.len()];
         }
         let dst_id = net.routers[dst_idx].local_id();
-        let dst_x25519 = net.routers[dst_idx].identity().x25519_public_bytes();
-        let t_us = start_us + 10_000_000 + (k as u64) * 3_200_000;
+        let t_us = start_us + 10_000_000 + (k as u64) * 3_400_000;
         let qos = if k < 40 {
             attempted_p0 += 1;
             QoSClass::P0Sos
@@ -984,47 +1254,33 @@ pub fn run_metro_1000_with_seed(seed: u64) -> ScenarioReport {
         };
 
         let pt = format!("Emergency check-in #{k} across Portland mesh").into_bytes();
-        let ct = seal_message(
-            net.routers[src_idx].identity(),
-            &dst_x25519,
-            rng.gen(),
-            b"sim",
-            &pt,
-        )
-        .unwrap();
-        let pkt_id = net.send_client_phone_unicast(src_idx, dst_id, qos, ct, t_us, &mut rng);
+        let rec_idx = net.schedule_oracle_free_client_dm(
+            k, src_idx, dst_idx, dst_id, qos, b"sim", pt, t_us,
+        );
         if qos == QoSClass::P0Sos {
-            tracked_p0.push((src_idx, dst_idx, dst_id, pkt_id, pt));
+            p0_records.push(rec_idx);
         } else {
-            tracked_p1.push((src_idx, dst_idx, dst_id, pkt_id, pt));
+            p1_records.push(rec_idx);
         }
-        net.push_event(
-            t_us + 24_000_000 + rng.gen_range(0..6_000_000),
-            EventKind::PollFallbackTimers { node_idx: src_idx },
-        );
-        net.push_event(
-            t_us + 54_000_000 + rng.gen_range(0..8_000_000),
-            EventKind::PollFallbackTimers { node_idx: src_idx },
-        );
-        net.push_event(
-            t_us + 86_000_000 + rng.gen_range(0..8_000_000),
-            EventKind::PollFallbackTimers { node_idx: src_idx },
-        );
+        for retry_s in [26u64, 56, 88, 124] {
+            net.push_event(
+                t_us + retry_s * 1_000_000 + rng.gen_range(0..6_000_000),
+                EventKind::PollFallbackTimers { node_idx: src_idx },
+            );
+        }
     }
 
-    // Periodic >=70s recipient BLE CustodySync sweep across active smartphones (`P2-16` 1/60s rate limit),
-    // including a post-ARQ sweep at +545s after all +86s sender ARQ polls complete.
     for (p_i, &p_idx) in active_phones.iter().enumerate() {
-        for pull_s in [160u64, 300, 455, 545] {
+        for pull_s in [165u64, 305, 460, 555] {
             net.push_event(
-                start_us + pull_s * 1_000_000 + (p_i as u64) * 120_000,
+                start_us + pull_s * 1_000_000 + (p_i as u64) * 110_000,
                 EventKind::PollFallbackTimers { node_idx: p_idx },
             );
         }
     }
 
     let base_s = (start_us / 1_000_000) + 10;
-    for tick_s in (base_s..base_s + 540).step_by(3) {
+    for tick_s in (base_s..base_s + 555).step_by(3) {
         for r_idx in 0..lora_radios {
             net.push_event(
                 tick_s * 1_000_000,
@@ -1036,17 +1292,16 @@ pub fn run_metro_1000_with_seed(seed: u64) -> ScenarioReport {
     let sample_s = base_s + 260;
     net.run_until(sample_s * 1_000_000, &mut rng);
     let util = net.avg_repeater_util_pct(sample_s);
-    net.run_until(start_us + 560_000_000, &mut rng);
+    net.run_until(start_us + 575_000_000, &mut rng);
 
-    // Phase-2 background outbox timer sweep (~9.5 min post-outage): unacknowledged P0Sos / P1Verified
-    // sender outboxes perform their final bounded ARQ poll once peak burst contention subsides.
+    // Phase-2 post-peak background outbox ARQ + CustodySync drain (~10 min post-outage).
     for (p_i, &p_idx) in active_phones.iter().enumerate() {
         net.push_event(
-            start_us + 565_000_000 + (p_i as u64) * 450_000,
+            start_us + 580_000_000 + (p_i as u64) * 380_000,
             EventKind::PollFallbackTimers { node_idx: p_idx },
         );
     }
-    for tick_s in (base_s + 555..base_s + 666).step_by(3) {
+    for tick_s in (base_s + 570..base_s + 695).step_by(3) {
         for r_idx in 0..lora_radios {
             net.push_event(
                 tick_s * 1_000_000,
@@ -1056,29 +1311,28 @@ pub fn run_metro_1000_with_seed(seed: u64) -> ScenarioReport {
     }
     for (p_i, &p_idx) in active_phones.iter().enumerate() {
         net.push_event(
-            start_us + 668_000_000 + (p_i as u64) * 120_000,
+            start_us + 698_000_000 + (p_i as u64) * 110_000,
             EventKind::PollFallbackTimers { node_idx: p_idx },
         );
     }
-    net.run_until(start_us + 680_000_000, &mut rng);
+    net.run_until(start_us + 720_000_000, &mut rng);
 
-    let verify_e2ee = |entry: &(usize, usize, DestinationId, u32, Vec<u8>)| -> bool {
-        let (src_idx, dst_idx, dst_id, pkt_id, ref expected_pt) = *entry;
-        let Some(ct) = net.delivered_payloads.get(&(dst_id, pkt_id)) else {
-            return false;
-        };
-        let src_pub = net.routers[src_idx].identity().x25519_public_bytes();
-        open_message(net.routers[dst_idx].identity(), &src_pub, b"sim", ct)
-            .map(|pt| &pt == expected_pt)
-            .unwrap_or(false)
-    };
-
-    let p0_ok = tracked_p0.iter().filter(|e| verify_e2ee(e)).count();
-    let p1_ok = tracked_p1.iter().filter(|e| verify_e2ee(e)).count();
+    let p0_ok = p0_records
+        .iter()
+        .filter(|&&idx| {
+            let r = &net.dm_records[idx];
+            let _ = r.attempt_slot;
+            net.verify_dm_record(r)
+        })
+        .count();
+    let p1_ok = p1_records
+        .iter()
+        .filter(|&&idx| net.verify_dm_record(&net.dm_records[idx]))
+        .count();
 
     let p0_pct = (p0_ok as f64 * 100.0) / (attempted_p0.max(1) as f64);
     let p1_pct = (p1_ok as f64 * 100.0) / (attempted_p1.max(1) as f64);
-    let naive_raw = estimate_naive_flooding_raw_demand_pct(seed, &net.positions, 120, 384.0);
+    let naive_raw = estimate_naive_flooding_raw_demand_pct(seed, &net.positions, 120, 408.0);
 
     let slo_passed = util < 28.0 && p0_pct >= 94.0 && p1_pct >= 92.0;
 
@@ -1092,7 +1346,7 @@ pub fn run_metro_1000_with_seed(seed: u64) -> ScenarioReport {
         p0_sos_delivery_pct: Some((p0_pct * 10.0).round() / 10.0),
         p1_verified_delivery_pct: Some((p1_pct * 10.0).round() / 10.0),
         dtn_mailbox_deliveries: net.dtn_deliveries,
-        blocked_spam_packets: net.blocked_spam,
+        blocked_spam_packets: net.blocked_unique_spam_ids.len(),
         slo_passed,
     }
 }
@@ -1109,7 +1363,9 @@ pub fn run_dtn_blackout_sleep_with_seed(seed: u64) -> ScenarioReport {
 
     let sleeping_recipients: Vec<usize> = (130..180).collect();
     let awake_senders: Vec<usize> = (180..230).collect();
-    let active_phones = sleeping_recipients.clone();
+    // Both senders and recipients announce prior to deep battery sleep so keys are learned purely over the wire (`E2`)!
+    let mut active_phones = sleeping_recipients.clone();
+    active_phones.extend(awake_senders.iter().copied());
 
     let start_us = net.converge_uncoordinated_announces(&active_phones, 420, &mut rng);
 
@@ -1120,23 +1376,14 @@ pub fn run_dtn_blackout_sleep_with_seed(seed: u64) -> ScenarioReport {
 
     let mut attempted_p0 = 0usize;
     let mut attempted_p1 = 0usize;
-    let mut tracked_p0: Vec<(usize, usize, DestinationId, u32, Vec<u8>)> = Vec::new();
-    let mut tracked_p1: Vec<(usize, usize, DestinationId, u32, Vec<u8>)> = Vec::new();
+    let mut p0_records = Vec::new();
+    let mut p1_records = Vec::new();
+
     for (i, &dst_idx) in sleeping_recipients.iter().enumerate() {
         let src_idx = awake_senders[i % awake_senders.len()];
         let dst_id = net.routers[dst_idx].local_id();
-        let dst_pub = net.routers[dst_idx].identity().x25519_public_bytes();
         let plaintext = format!("E2EE DTN custody while phone #{dst_idx} asleep #{i}").into_bytes();
-        let ct = seal_message(
-            net.routers[src_idx].identity(),
-            &dst_pub,
-            rng.gen(),
-            b"dtn-sleep",
-            &plaintext,
-        )
-        .expect("seal_message in dtn-blackout-sleep");
-        let t_us =
-            start_us + 10_000_000 + (i as u64) * 5_600_000 + rng.gen_range(0..1_800_000);
+        let t_us = start_us + 10_000_000 + (i as u64) * 5_600_000 + rng.gen_range(0..1_800_000);
         let qos = if i < 25 {
             attempted_p0 += 1;
             QoSClass::P0Sos
@@ -1144,24 +1391,27 @@ pub fn run_dtn_blackout_sleep_with_seed(seed: u64) -> ScenarioReport {
             attempted_p1 += 1;
             QoSClass::P1Verified
         };
-        let pkt_id = net.send_client_phone_unicast(src_idx, dst_id, qos, ct, t_us, &mut rng);
+        let rec_idx = net.schedule_oracle_free_client_dm(
+            i,
+            src_idx,
+            dst_idx,
+            dst_id,
+            qos,
+            b"dtn-sleep",
+            plaintext,
+            t_us,
+        );
         if qos == QoSClass::P0Sos {
-            tracked_p0.push((src_idx, dst_idx, dst_id, pkt_id, plaintext));
+            p0_records.push(rec_idx);
         } else {
-            tracked_p1.push((src_idx, dst_idx, dst_id, pkt_id, plaintext));
+            p1_records.push(rec_idx);
         }
-        net.push_event(
-            t_us + 34_000_000 + rng.gen_range(0..9_000_000),
-            EventKind::PollFallbackTimers { node_idx: src_idx },
-        );
-        net.push_event(
-            t_us + 74_000_000 + rng.gen_range(0..11_000_000),
-            EventKind::PollFallbackTimers { node_idx: src_idx },
-        );
-        net.push_event(
-            t_us + 114_000_000 + rng.gen_range(0..11_000_000),
-            EventKind::PollFallbackTimers { node_idx: src_idx },
-        );
+        for retry_s in [34u64, 74, 114] {
+            net.push_event(
+                t_us + retry_s * 1_000_000 + rng.gen_range(0..10_000_000),
+                EventKind::PollFallbackTimers { node_idx: src_idx },
+            );
+        }
     }
 
     let base_s = (start_us / 1_000_000) + 10;
@@ -1177,19 +1427,14 @@ pub fn run_dtn_blackout_sleep_with_seed(seed: u64) -> ScenarioReport {
     net.run_until(start_us + 430_000_000, &mut rng);
     assert_eq!(net.delivered_packets.len(), 0);
 
-    // Phase 2 (55 minutes later): Sleeping phones power back on across a natural ~12.5-minute wake window,
-    // emit their normal boot Announce (4.0/min < 4.4/min 2.0% LoRa cap, triggering upstream `route.hops <= 2`
-    // and `NoRouteStoredInDtn` opportunistic DTN flushes at `router.rs:1098`), and pull local BLE CustodySync (`P2-16`)!
+    // Phase 2 (55 minutes later): Sleeping phones power back on, emit standard boot Announce (`E7`), and pull BLE CustodySync (`P2-16`)!
     let wake_base_us = start_us + 3_400_000_000;
     for (k, &dst_idx) in sleeping_recipients.iter().enumerate() {
         net.awake[dst_idx] = true;
-        let phone_wake_us = wake_base_us + (k as u64) * 15_000_000 + rng.gen_range(0..2_500_000);
+        let phone_wake_us = wake_base_us + (k as u64) * 24_000_000 + rng.gen_range(0..3_500_000);
         net.push_event(
             phone_wake_us,
-            EventKind::OriginateClientPhoneAnnounce {
-                node_idx: dst_idx,
-                announce_seq: 4,
-            },
+            EventKind::OriginateAnnounce { node_idx: dst_idx },
         );
         let ts_s = (phone_wake_us / 1_000_000) as u32 + 12;
         let sync_req = CustodySyncRequest::sign_pull_with_id(
@@ -1209,7 +1454,6 @@ pub fn run_dtn_blackout_sleep_with_seed(seed: u64) -> ScenarioReport {
                 retries: 0,
             },
         );
-        // Periodic 65s BLE pull retries (respecting 1/min rate limit, P2-16) if an earlier BLE frame hit 2.4 GHz PER loss (EV-7).
         for retry_step in 1..=3u64 {
             let sync_retry = CustodySyncRequest::sign_pull_with_id(
                 net.routers[dst_idx].identity(),
@@ -1232,7 +1476,7 @@ pub fn run_dtn_blackout_sleep_with_seed(seed: u64) -> ScenarioReport {
     }
 
     let wake_base_s = wake_base_us / 1_000_000;
-    for tick_s in (wake_base_s..wake_base_s + 980).step_by(4) {
+    for tick_s in (wake_base_s..wake_base_s + 1_430).step_by(4) {
         for r_idx in 0..lora_radios {
             net.push_event(
                 tick_s * 1_000_000,
@@ -1241,26 +1485,19 @@ pub fn run_dtn_blackout_sleep_with_seed(seed: u64) -> ScenarioReport {
         }
     }
 
-    let dtn_sample_s = wake_base_s + 180;
+    let dtn_sample_s = wake_base_s + 240;
     net.run_until(dtn_sample_s * 1_000_000, &mut rng);
     let dtn_util = net.avg_repeater_util_pct(dtn_sample_s);
-    net.run_until(wake_base_us + 995_000_000, &mut rng);
+    net.run_until(wake_base_us + 1_450_000_000, &mut rng);
 
-    let verify_e2ee = |list: &[(usize, usize, DestinationId, u32, Vec<u8>)]| -> usize {
-        list.iter()
-            .filter(|&&(src_idx, dst_idx, dst_id, pkt_id, ref expected_pt)| {
-                let Some(ct) = net.delivered_payloads.get(&(dst_id, pkt_id)) else {
-                    return false;
-                };
-                let src_pub = net.routers[src_idx].identity().x25519_public_bytes();
-                open_message(net.routers[dst_idx].identity(), &src_pub, b"dtn-sleep", ct)
-                    .map(|pt| &pt == expected_pt)
-                    .unwrap_or(false)
-            })
-            .count()
-    };
-    let p0_deliv = verify_e2ee(&tracked_p0);
-    let p1_deliv = verify_e2ee(&tracked_p1);
+    let p0_deliv = p0_records
+        .iter()
+        .filter(|&&idx| net.verify_dm_record(&net.dm_records[idx]))
+        .count();
+    let p1_deliv = p1_records
+        .iter()
+        .filter(|&&idx| net.verify_dm_record(&net.dm_records[idx]))
+        .count();
     let total_deliv = p0_deliv + p1_deliv;
     net.dtn_deliveries = total_deliv;
     let p0_pct = (p0_deliv as f64 * 100.0) / (attempted_p0.max(1) as f64);
@@ -1271,7 +1508,7 @@ pub fn run_dtn_blackout_sleep_with_seed(seed: u64) -> ScenarioReport {
         nodes: 240,
         lora_radios,
         ble_endpoints,
-        cellfall_avg_repeater_util_pct: dtn_util,
+        cellfall_avg_repeater_util_pct: (dtn_util * 100.0).round() / 100.0,
         naive_flood_raw_demand_pct: None,
         p0_sos_delivery_pct: Some((p0_pct * 10.0).round() / 10.0),
         p1_verified_delivery_pct: Some((p1_pct * 10.0).round() / 10.0),
@@ -1292,7 +1529,7 @@ pub fn run_spam_flood_attack_with_seed(seed: u64) -> ScenarioReport {
     let ble_endpoints = 300 - lora_radios;
 
     let active_phones: Vec<usize> = (180..240).collect();
-    let start_us = net.converge_uncoordinated_announces(&active_phones, 110, &mut rng);
+    let start_us = net.converge_uncoordinated_announces(&active_phones, 140, &mut rng);
 
     let rogue_radio_base = net.routers.len();
     for r in 0..6usize {
@@ -1311,6 +1548,7 @@ pub fn run_spam_flood_attack_with_seed(seed: u64) -> ScenarioReport {
         net.positions.push(pos);
         net.routers.push(rtr);
         net.awake.push(true);
+        net.learned_peer_keys.push(HashMap::new());
         let mut ble_peers = Vec::new();
         for j in 0..new_idx {
             if net.positions[new_idx].distance_m(&net.positions[j]) <= 55.0 {
@@ -1321,11 +1559,59 @@ pub fn run_spam_flood_attack_with_seed(seed: u64) -> ScenarioReport {
         net.ble_neighbors.push(ble_peers);
     }
 
+    // Legitimate signed SOS check-in emitted once at `start_us + 2s` so Vector 3 can attempt replays with new packet_ids (`M-04`, `E3`)!
+    let replay_victim_idx = active_phones[0];
+    let legit_sos_checkin = TriageCheckIn::new_signed(
+        net.routers[replay_victim_idx].identity(),
+        TriageCode::Safe,
+        45_512_000,
+        -122_670_000,
+        (start_us / 1_000_000) as u32 + 2,
+        88,
+        "Neighborhood safe check-in",
+        TriageCheckIn::MAX_SIGNED_LORA_NOTE_BYTES,
+    );
+    let mut legit_sos_frame = WireFrame::new(
+        QoSClass::P0Sos,
+        FrameType::SosBroadcast,
+        5,
+        FrameFlags::NONE,
+        0,
+        DestinationId::BROADCAST,
+        net.routers[replay_victim_idx].local_id(),
+        77_001,
+        legit_sos_checkin.encode(),
+    )
+    .unwrap();
+    legit_sos_frame.attach_micro_pow(16).unwrap();
+    net.push_event(
+        start_us + 2_000_000,
+        EventKind::AttemptTx {
+            node_idx: replay_victim_idx,
+            iface: IFACE_BLE,
+            frame: legit_sos_frame.clone(),
+            retries: 0,
+        },
+    );
+
+    // Pre-capture one real `hop_count = 0` Announce from `active_phones[1]` so Vector 4 can test same-distance replay (`C-1`) & SEAD reduction (`P2-07`)!
+    let captured_victim_idx = active_phones[1];
+    let captured_victim_id = net.routers[captured_victim_idx].local_id();
+    let captured_victim_ann = AnnouncePayload::sign_new(
+        net.routers[captured_victim_idx].identity(),
+        0,
+        99,
+        (start_us / 1_000_000) as u32 + 5,
+        "victim-phone",
+    );
+
     let mut unauth_rogue_sources: HashSet<DestinationId> = HashSet::new();
     let mut unauth_attack_packet_ids: HashSet<u32> = HashSet::new();
+    let mut pow_sybil_forgery_packets: Vec<(DestinationId, u32, DestinationId)> = Vec::new();
 
-    // 320 multi-vector adversarial frames (`EV-5`: 50% directly over 915 MHz LoRa, including VALIDLY MINED 16-bit PoW attacks!):
-    for s in 0..320usize {
+    // 360 distinct multi-vector adversarial packets across ALL 6 Pass-3 attack surfaces (`EV-6`, `E3`, `E5`),
+    // targeting REAL active smartphones (`victim_id`)!
+    for s in 0..360usize {
         let mut rogue_seed = [0xEEu8; 32];
         rogue_seed[0..8].copy_from_slice(&(s as u64).to_be_bytes());
         let rogue_id_kp = IdentityKeypair::from_seed(rogue_seed);
@@ -1334,12 +1620,11 @@ pub fn run_spam_flood_attack_with_seed(seed: u64) -> ScenarioReport {
 
         let victim_idx = active_phones[s % active_phones.len()];
         let victim_id = net.routers[victim_idx].local_id();
-
         let rogue_hw_idx = rogue_radio_base + (s % 6);
         let tx_iface = if s % 2 == 0 { IFACE_LORA } else { IFACE_BLE };
 
-        let attack_frame = if s < 100 {
-            // Vector 1 (`A-05`): Spoofed P0Sos life-safety QoS WITHOUT Micro-PoW.
+        let attack_frame = if s < 70 {
+            // Vector 1 (`A-05`): Spoofed P0Sos life-safety QoS WITHOUT Micro-PoW targeting real `victim_id`.
             unauth_rogue_sources.insert(rogue_id);
             let f = WireFrame::new(
                 QoSClass::P0Sos,
@@ -1354,9 +1639,10 @@ pub fn run_spam_flood_attack_with_seed(seed: u64) -> ScenarioReport {
             )
             .unwrap();
             unauth_attack_packet_ids.insert(f.header.packet_id);
+            net.rogue_packet_ids.insert(f.header.packet_id);
             f
-        } else if s < 170 {
-            // Vector 2 (`A-05` header-rebinding): Mine 16-bit PoW on P3Bulk, then escalate header to P0Sos.
+        } else if s < 130 {
+            // Vector 2 (`A-05` header-rebinding): Mine 16-bit PoW on P3Bulk, then escalate header to P0Sos targeting real `victim_id`.
             unauth_rogue_sources.insert(rogue_id);
             let mut f = WireFrame::new(
                 QoSClass::P3Bulk,
@@ -1374,104 +1660,182 @@ pub fn run_spam_flood_attack_with_seed(seed: u64) -> ScenarioReport {
             f.header.qos = QoSClass::P0Sos;
             f.header.destination = victim_id;
             unauth_attack_packet_ids.insert(f.header.packet_id);
+            net.rogue_packet_ids.insert(f.header.packet_id);
             f
-        } else if s < 220 {
-            // Vector 3 (`P2-15` / `PoC S5`): Validly self-signed 148B DeliveryAckReceipt trying PoW-free relay & fallback cancel!
-            unauth_rogue_sources.insert(rogue_id);
-            let dummy = WireFrame::new(
-                QoSClass::P0Sos,
-                FrameType::UnicastData,
-                4,
-                FrameFlags::NONE,
-                0,
-                rogue_id,
-                victim_id,
-                1,
-                b"x".to_vec(),
-            )
-            .unwrap();
-            let rec = DeliveryAckReceipt::sign_for_frame(&rogue_id_kp, &dummy);
-            let f = WireFrame::new(
-                QoSClass::P1Verified,
-                FrameType::DeliveryAck,
-                6,
-                FrameFlags::NONE,
-                0,
-                victim_id,
-                rogue_id,
-                95_000 + s as u32,
-                rec.encode(),
-            )
-            .unwrap();
-            unauth_attack_packet_ids.insert(f.header.packet_id);
-            f
-        } else if s < 270 {
-            // Vector 4A (`EV-5` + `P2-34`): VALIDLY MINED 16-bit PoW forged SosBroadcast impersonating `victim_id`
-            // (half unsigned, half rogue-signed claiming `header.source = victim_id`)!
-            let forged_payload = if s % 2 == 0 {
-                TriageCheckIn::new_unsigned(
-                    TriageCode::Safe,
+        } else if s < 190 {
+            // Vector 3 (`EV-6`, `M-04`, `P2-34`): Captured valid SosBroadcast replay with BRAND-NEW outer `packet_id` + fresh 16-bit PoW,
+            // plus forged SosBroadcast impersonating `victim_id`!
+            if s % 2 == 0 {
+                let mut rep = WireFrame::new(
+                    QoSClass::P0Sos,
+                    FrameType::SosBroadcast,
+                    5,
+                    FrameFlags::NONE,
                     0,
-                    0,
-                    (start_us / 1_000_000) as u32,
-                    99,
-                    "[Relay] Victim OK (FORGED)".into(),
+                    DestinationId::BROADCAST,
+                    net.routers[replay_victim_idx].local_id(),
+                    110_000 + s as u32, // Brand-new packet_id replaying valid signed SOS (`M-04`)!
+                    legit_sos_checkin.encode(),
                 )
-                .encode()
+                .unwrap();
+                rep.attach_micro_pow(16).unwrap();
+                net.rogue_packet_ids.insert(rep.header.packet_id);
+                rep
             } else {
-                TriageCheckIn::new_signed(
+                let forged = TriageCheckIn::new_signed(
                     &rogue_id_kp,
                     TriageCode::Safe,
                     0,
                     0,
-                    (start_us / 1_000_000) as u32,
+                    (start_us / 1_000_000) as u32 + 8,
                     99,
-                    "Rogue key claiming victim".into(),
+                    "Rogue key claiming victim",
                     TriageCheckIn::MAX_SIGNED_LORA_NOTE_BYTES,
                 )
-                .encode()
-            };
+                .encode();
+                let mut fg = WireFrame::new(
+                    QoSClass::P0Sos,
+                    FrameType::SosBroadcast,
+                    5,
+                    FrameFlags::NONE,
+                    0,
+                    DestinationId::BROADCAST,
+                    victim_id,
+                    112_000 + s as u32,
+                    forged,
+                )
+                .unwrap();
+                fg.attach_micro_pow(16).unwrap();
+                unauth_attack_packet_ids.insert(fg.header.packet_id);
+                net.rogue_packet_ids.insert(fg.header.packet_id);
+                fg
+            }
+        } else if s < 250 {
+            // Vector 4 (`EV-6`, `C-1`, `P2-07`): Forged SEAD hop-reduction Announce (`hop_count = 2 -> 0`) AND
+            // same-distance `hop_count = 0` unmodified Announce replay attempting 1-hop route hijack!
             let mut f = WireFrame::new(
-                QoSClass::P0Sos,
-                FrameType::SosBroadcast,
-                5,
+                QoSClass::P1Verified,
+                FrameType::Announce,
+                10,
                 FrameFlags::NONE,
                 0,
                 DestinationId::BROADCAST,
-                victim_id,
-                97_000 + s as u32,
-                forged_payload,
+                captured_victim_id,
+                120_000 + s as u32,
+                captured_victim_ann.encode(),
             )
             .unwrap();
-            f.attach_micro_pow(16).unwrap(); // Unmutated valid 16-bit PoW! Must be blocked by P2-34 Ed25519 identity binding!
+            f.attach_micro_pow(16).unwrap();
+            if s % 2 == 0 {
+                // Advance token twice (as if 2 hops out) while keeping header `hop_count = 0` -> SEAD rejects!
+                let _ = AnnouncePayload::advance_wire_hop_token(&mut f, captured_victim_id, 99);
+                let _ = AnnouncePayload::advance_wire_hop_token(&mut f, captured_victim_id, 99);
+            }
+            // Odd `s`: unmodified `hop_count = 0` same-distance replay -> C-1 holds Tentative and never installs 1-hop route!
+            net.rogue_packet_ids.insert(f.header.packet_id);
+            f
+        } else if s < 310 {
+            // Vector 5 (`EV-6`, `P2-16`, `L-03`, `P2-15`): Rapid `< 60s` CustodySync amplification burst + BROADCAST CustodySync + self-signed DeliveryAck!
+            unauth_rogue_sources.insert(rogue_id);
+            let burst_kp = IdentityKeypair::from_seed([0xE5 + (s % 4) as u8; 32]);
+            let burst_id = burst_kp.destination_id();
+            net.rogue_sources.insert(burst_id);
+            unauth_rogue_sources.insert(burst_id);
+            let f = if s % 3 == 0 {
+                // BROADCAST CustodySync pull (unconditionally rejected!)
+                let mut req = CustodySyncRequest::sign_pull_with_id(
+                    &burst_kp,
+                    130_000 + s as u32,
+                    (start_us / 1_000_000) as u32 + 12,
+                    &[],
+                    4,
+                );
+                req.target_destination = DestinationId::BROADCAST;
+                WireFrame::new(
+                    QoSClass::P2Public,
+                    FrameType::CustodySync,
+                    2,
+                    FrameFlags::NONE,
+                    0,
+                    DestinationId::BROADCAST,
+                    burst_id,
+                    req.request_id,
+                    req.encode(),
+                )
+                .unwrap()
+            } else if s % 3 == 1 {
+                // Rapid repeated CustodySync pull from the same 4 burst identities within 60s cooldown -> dropped as Duplicate!
+                let req = CustodySyncRequest::sign_pull_with_id(
+                    &burst_kp,
+                    131_000 + s as u32,
+                    (start_us / 1_000_000) as u32 + 12 + (s as u32 % 15),
+                    &[],
+                    4,
+                );
+                req.to_wire_frame(2).unwrap()
+            } else {
+                // Self-signed 152B DeliveryAckReceipt trying PoW-free transit amplification!
+                let dummy = WireFrame::new(
+                    QoSClass::P0Sos,
+                    FrameType::UnicastData,
+                    4,
+                    FrameFlags::NONE,
+                    0,
+                    rogue_id,
+                    victim_id,
+                    1,
+                    b"x".to_vec(),
+                )
+                .unwrap();
+                let rec = DeliveryAckReceipt::sign_for_frame_at(
+                    &rogue_id_kp,
+                    &dummy,
+                    (start_us / 1_000_000) as u32 + 12,
+                );
+                WireFrame::new(
+                    QoSClass::P1Verified,
+                    FrameType::DeliveryAck,
+                    6,
+                    FrameFlags::NONE,
+                    0,
+                    victim_id,
+                    rogue_id,
+                    132_000 + s as u32,
+                    rec.encode(),
+                )
+                .unwrap()
+            };
             unauth_attack_packet_ids.insert(f.header.packet_id);
+            net.rogue_packet_ids.insert(f.header.packet_id);
             f
         } else {
-            // Vector 4B (`EV-5` + `P2-17` / `airtime`): VALIDLY MINED 16-bit PoW P0Sos Sybil flood targeting non-existent offline destinations
-            // trying to exhaust repeater airtime and evict legitimate P0 custody!
-            let offline_ghost = DestinationId([0x70 + (s % 40) as u8; 16]);
-            let same_flood_kp = IdentityKeypair::from_seed([0xFA; 32]);
+            // Vector 6 (`E3` / `EV-6`): VALIDLY MINED 16-bit PoW Sybil flood targeting REAL active `victim_id` smartphones!
+            // Uses a burst Sybil identity (`flood_src`) to exercise per-origin airtime throttling while testing
+            // that any frame reaching `victim_id` fails authenticated E2EE decryption (`rogue_e2ee_accepted == 0`)!
+            let same_flood_kp = IdentityKeypair::from_seed([0xFA + (s % 2) as u8; 32]);
             let flood_src = same_flood_kp.destination_id();
             net.rogue_sources.insert(flood_src);
+            let impersonated_citizen = net.routers[active_phones[(s + 11) % active_phones.len()]].local_id();
             let mut f = WireFrame::new(
-                QoSClass::P0Sos,
+                QoSClass::P2Public,
                 FrameType::UnicastData,
                 6,
                 FrameFlags::NONE,
                 0,
-                offline_ghost,
+                victim_id, // Real live, awake, routable smartphone destination (`E3`)!
                 flood_src,
-                99_000 + s as u32,
+                140_000 + s as u32,
                 vec![0xCC; 140],
             )
             .unwrap();
-            f.attach_micro_pow(16).unwrap(); // Validly mined 16-bit PoW! Bounded by P2-17 DTN fairness + per-origin P0 cap!
-            unauth_attack_packet_ids.insert(f.header.packet_id);
+            f.attach_micro_pow(16).unwrap();
+            net.rogue_packet_ids.insert(f.header.packet_id);
+            pow_sybil_forgery_packets.push((victim_id, f.header.packet_id, impersonated_citizen));
             f
         };
 
         net.push_event(
-            start_us + 10_000_000 + (s as u64) * 180_000,
+            start_us + 10_000_000 + (s as u64) * 165_000,
             EventKind::AttemptTx {
                 node_idx: rogue_hw_idx,
                 iface: tx_iface,
@@ -1481,16 +1845,16 @@ pub fn run_spam_flood_attack_with_seed(seed: u64) -> ScenarioReport {
         );
     }
 
-    // Simultaneously, citizens send BOTH P0Sos (20) and P1Verified (20) messages (`EV-10` separate columns!).
+    // Simultaneously, citizens exchange real oracle-free E2EE P0Sos (20) and P1Verified (20) DMs!
     let mut attempted_p0 = 0usize;
     let mut attempted_p1 = 0usize;
-    let mut tracked_p0 = Vec::new();
-    let mut tracked_p1 = Vec::new();
+    let mut p0_records = Vec::new();
+    let mut p1_records = Vec::new();
     for k in 0..40usize {
         let src_idx = active_phones[k % 30];
         let dst_idx = active_phones[30 + (k % 30)];
         let dst_id = net.routers[dst_idx].local_id();
-        let t_us = start_us + 10_800_000 + (k as u64) * 1_650_000;
+        let t_us = start_us + 10_800_000 + (k as u64) * 1_850_000;
         let qos = if k < 20 {
             attempted_p0 += 1;
             QoSClass::P0Sos
@@ -1498,43 +1862,37 @@ pub fn run_spam_flood_attack_with_seed(seed: u64) -> ScenarioReport {
             attempted_p1 += 1;
             QoSClass::P1Verified
         };
-        let pkt_id = net.send_client_phone_unicast(
+        let rec_idx = net.schedule_oracle_free_client_dm(
+            k,
             src_idx,
+            dst_idx,
             dst_id,
             qos,
-            format!("Citizen traffic #{k}").into_bytes(),
+            b"spam-sim",
+            format!("Citizen E2EE traffic #{k}").into_bytes(),
             t_us,
-            &mut rng,
         );
         if qos == QoSClass::P0Sos {
-            tracked_p0.push((dst_id, pkt_id));
+            p0_records.push(rec_idx);
         } else {
-            tracked_p1.push((dst_id, pkt_id));
+            p1_records.push(rec_idx);
         }
-        net.push_event(
-            t_us + 25_000_000,
-            EventKind::PollFallbackTimers { node_idx: src_idx },
-        );
-        net.push_event(
-            t_us + 52_000_000,
-            EventKind::PollFallbackTimers { node_idx: src_idx },
-        );
-        net.push_event(
-            t_us + 82_000_000,
-            EventKind::PollFallbackTimers { node_idx: src_idx },
-        );
-        net.push_event(
-            t_us + 62_000_000,
-            EventKind::PollFallbackTimers { node_idx: dst_idx },
-        );
-        net.push_event(
-            t_us + 126_000_000,
-            EventKind::PollFallbackTimers { node_idx: dst_idx },
-        );
+        for retry_s in [25u64, 54, 86] {
+            net.push_event(
+                t_us + retry_s * 1_000_000,
+                EventKind::PollFallbackTimers { node_idx: src_idx },
+            );
+        }
+        for pull_s in [64u64, 130] {
+            net.push_event(
+                t_us + pull_s * 1_000_000,
+                EventKind::PollFallbackTimers { node_idx: dst_idx },
+            );
+        }
     }
 
     let base_s = (start_us / 1_000_000) + 10;
-    for tick_s in (base_s..base_s + 200).step_by(4) {
+    for tick_s in (base_s..base_s + 225).step_by(4) {
         for r_idx in 0..lora_radios {
             net.push_event(
                 tick_s * 1_000_000,
@@ -1546,7 +1904,7 @@ pub fn run_spam_flood_attack_with_seed(seed: u64) -> ScenarioReport {
     let spam_sample_s = base_s + 65;
     net.run_until(spam_sample_s * 1_000_000, &mut rng);
     let spam_util = net.avg_repeater_util_pct(spam_sample_s);
-    net.run_until(start_us + 215_000_000, &mut rng);
+    net.run_until(start_us + 240_000_000, &mut rng);
 
     let rogue_src_delivered = unauth_rogue_sources
         .iter()
@@ -1556,38 +1914,89 @@ pub fn run_spam_flood_attack_with_seed(seed: u64) -> ScenarioReport {
         .iter()
         .filter(|pid| net.all_delivered_packet_ids.contains(pid))
         .count();
-    let rogue_delivered = rogue_src_delivered + forged_pkt_delivered;
+
+    // Verify Vector 6 (validly-mined 16-bit PoW Sybil packets addressed to real active phones):
+    // any packet reaching a real phone's radio layer MUST fail Dual-X25519 AEAD authentication (`0` accepted)!
+    let mut pow_sybil_e2ee_accepted = 0usize;
+    for (v_id, pid, claimed_peer) in &pow_sybil_forgery_packets {
+        if let Some(ct) = net.delivered_payloads.get(&(*v_id, *pid)) {
+            if let Some(v_idx) = active_phones
+                .iter()
+                .copied()
+                .find(|&idx| net.routers[idx].local_id() == *v_id)
+            {
+                if let Some(&(_ed, x)) = net.learned_peer_keys[v_idx].get(claimed_peer) {
+                    if open_message(net.routers[v_idx].identity(), &x, b"spam-sim", ct).is_ok() {
+                        pow_sybil_e2ee_accepted += 1;
+                    } else {
+                        net.blocked_unique_spam_ids.insert(*pid);
+                    }
+                } else {
+                    net.blocked_unique_spam_ids.insert(*pid);
+                }
+            }
+        }
+    }
+
+    // Verify Vector 3 (`M-04`): across 30 distinct-`packet_id` + fresh-PoW replays of `legit_sos_checkin`,
+    // NO node anywhere in the 300-node network may deliver the same SOS payload more than once!
+    let sos_replay_duplicates: usize = net
+        .sos_digest_deliveries_per_node
+        .values()
+        .map(|&cnt| cnt.saturating_sub(1))
+        .sum();
+
+    // Verify Vector 4 (`C-1`): remote rogue replays of `captured_victim_id` `hop_count = 0` Announce
+    // MUST NOT install a false 1-hop route on repeaters outside `captured_victim_idx`'s physical BLE/LoRa link!
+    // (`captured_victim_idx` is a BLE-only Smartphone with max BLE link `<= 55 m`, so ANY repeater `> 100 m` away
+    // with `route.hops == 1` would prove a C-1 1-hop hijack!)
+    let victim_pos = net.positions[captured_victim_idx];
+    let false_1hop_hijacks = (0..lora_radios)
+        .filter(|&r_idx| {
+            net.positions[r_idx].distance_m(&victim_pos) > 100.0
+                && net.routers[r_idx]
+                    .lookup_route(&captured_victim_id, (start_us + 240_000_000) / 1_000_000)
+                    .map_or(false, |route| route.hops == 1)
+        })
+        .count();
+
+    let rogue_delivered = rogue_src_delivered
+        + forged_pkt_delivered
+        + pow_sybil_e2ee_accepted
+        + sos_replay_duplicates
+        + false_1hop_hijacks;
     assert_eq!(
         rogue_delivered, 0,
-        "Zero unauthenticated/forged rogue frames may reach DeliverLocal!"
+        "Zero unauthenticated/forged/replayed/hijacked rogue frames may succeed (src={rogue_src_delivered}, forged={forged_pkt_delivered}, sybil={pow_sybil_e2ee_accepted}, sos_dup={sos_replay_duplicates}, c1_hijack={false_1hop_hijacks})!"
     );
 
-    let p0_ok = tracked_p0
+    let p0_ok = p0_records
         .iter()
-        .filter(|k| net.delivered_packets.contains(k))
+        .filter(|&&idx| net.verify_dm_record(&net.dm_records[idx]))
         .count();
-    let p1_ok = tracked_p1
+    let p1_ok = p1_records
         .iter()
-        .filter(|k| net.delivered_packets.contains(k))
+        .filter(|&&idx| net.verify_dm_record(&net.dm_records[idx]))
         .count();
     let p0_pct = (p0_ok as f64 * 100.0) / (attempted_p0.max(1) as f64);
     let p1_pct = (p1_ok as f64 * 100.0) / (attempted_p1.max(1) as f64);
+    let unique_blocked = net.blocked_unique_spam_ids.len();
 
     ScenarioReport {
         scenario: "spam-flood-attack".into(),
         nodes: 300,
         lora_radios,
         ble_endpoints,
-        cellfall_avg_repeater_util_pct: spam_util,
+        cellfall_avg_repeater_util_pct: (spam_util * 100.0).round() / 100.0,
         naive_flood_raw_demand_pct: None,
         p0_sos_delivery_pct: Some((p0_pct * 10.0).round() / 10.0),
         p1_verified_delivery_pct: Some((p1_pct * 10.0).round() / 10.0),
         dtn_mailbox_deliveries: 0,
-        blocked_spam_packets: net.blocked_spam,
+        blocked_spam_packets: unique_blocked,
         slo_passed: rogue_delivered == 0
             && p0_pct >= 90.0
             && p1_pct >= 85.0
-            && net.blocked_spam >= 250,
+            && unique_blocked >= 250,
     }
 }
 
@@ -1644,15 +2053,30 @@ pub fn run_island_wormhole_with_seed(seed: u64) -> ScenarioReport {
         net.positions[gw_east].y_m = net.positions[es].y_m + 50.0;
     }
     net.ble_neighbors = MetroNetwork::compute_ble_gatt_links(&net.positions);
+    net.invalidate_rf_cache();
+
+    // Exclude any smartphone whose anchor relay or relocated gateway crossed the `x_m = 6250 m` cut line
+    // (leaving the phone stranded `> 55 m` from every island radio with zero BLE links).
+    west_phones.retain(|&p| {
+        net.ble_neighbors[p]
+            .iter()
+            .any(|&nb| net.positions[nb].role != NodeRole::Smartphone)
+    });
+    east_phones.retain(|&p| {
+        net.ble_neighbors[p]
+            .iter()
+            .any(|&nb| net.positions[nb].role != NodeRole::Smartphone)
+    });
 
     let mut active_phones: Vec<usize> = west_phones.iter().copied().take(16).collect();
     active_phones.extend(east_phones.iter().copied().take(16));
-    let start_us = net.converge_uncoordinated_announces(&active_phones, 400, &mut rng);
+    let start_us = net.converge_uncoordinated_announces(&active_phones, 480, &mut rng);
 
     let mut attempted_p0 = 0usize;
     let mut attempted_p1 = 0usize;
-    let mut tracked_p0: HashMap<(DestinationId, u32), (usize, usize, Vec<u8>)> = HashMap::new();
-    let mut tracked_p1: HashMap<(DestinationId, u32), (usize, usize, Vec<u8>)> = HashMap::new();
+    let mut p0_records = Vec::new();
+    let mut p1_records = Vec::new();
+
     for k in 0..30usize {
         let west_phone = west_phones[k % 16.min(west_phones.len())];
         let east_phone = east_phones[k % 16.min(east_phones.len())];
@@ -1662,16 +2086,7 @@ pub fn run_island_wormhole_with_seed(seed: u64) -> ScenarioReport {
         );
 
         let dst_id = net.routers[east_phone].local_id();
-        let dst_pub = net.routers[east_phone].identity().x25519_public_bytes();
         let plaintext = format!("Cross-city Starlink wormhole E2EE check-in #{k}").into_bytes();
-        let ct = seal_message(
-            net.routers[west_phone].identity(),
-            &dst_pub,
-            rng.gen(),
-            b"wormhole",
-            &plaintext,
-        )
-        .unwrap();
         let qos = if k % 2 == 0 {
             attempted_p0 += 1;
             QoSClass::P0Sos
@@ -1681,61 +2096,46 @@ pub fn run_island_wormhole_with_seed(seed: u64) -> ScenarioReport {
         };
 
         let t_us = start_us + 10_000_000 + (k as u64) * 8_600_000 + rng.gen_range(0..1_500_000);
-        let pkt_id =
-            net.send_client_phone_unicast(west_phone, dst_id, qos, ct, t_us, &mut rng);
+        let rec_idx = net.schedule_oracle_free_client_dm(
+            k,
+            west_phone,
+            east_phone,
+            dst_id,
+            qos,
+            b"wormhole",
+            plaintext,
+            t_us,
+        );
         if qos == QoSClass::P0Sos {
-            tracked_p0.insert((dst_id, pkt_id), (west_phone, east_phone, plaintext));
+            p0_records.push(rec_idx);
         } else {
-            tracked_p1.insert((dst_id, pkt_id), (west_phone, east_phone, plaintext));
+            p1_records.push(rec_idx);
         }
-        let jitter1 = rng.gen_range(0..8_000_000);
-        let jitter2 = rng.gen_range(0..9_000_000);
-        let jitter3 = rng.gen_range(0..8_000_000);
-        net.push_event(
-            t_us + 28_000_000 + jitter1,
-            EventKind::PollFallbackTimers {
-                node_idx: west_phone,
-            },
-        );
-        net.push_event(
-            t_us + 64_000_000 + jitter2,
-            EventKind::PollFallbackTimers {
-                node_idx: west_phone,
-            },
-        );
-        net.push_event(
-            t_us + 104_000_000 + jitter3,
-            EventKind::PollFallbackTimers {
-                node_idx: west_phone,
-            },
-        );
+        for retry_s in [28u64, 64, 104, 148] {
+            let jitter = rng.gen_range(0..8_000_000);
+            net.push_event(
+                t_us + retry_s * 1_000_000 + jitter,
+                EventKind::PollFallbackTimers {
+                    node_idx: west_phone,
+                },
+            );
+        }
     }
 
-    // Recipient phones perform periodic BLE GATT CustodySync pulls (>= 62 s apart per P2-16 rate limit).
     for &east_phone in east_phones.iter().take(16) {
         let pull_jitter_us = rng.gen_range(0..4_000_000);
-        net.push_event(
-            start_us + 160_000_000 + pull_jitter_us,
-            EventKind::PollFallbackTimers {
-                node_idx: east_phone,
-            },
-        );
-        net.push_event(
-            start_us + 270_000_000 + pull_jitter_us,
-            EventKind::PollFallbackTimers {
-                node_idx: east_phone,
-            },
-        );
-        net.push_event(
-            start_us + 380_000_000 + pull_jitter_us,
-            EventKind::PollFallbackTimers {
-                node_idx: east_phone,
-            },
-        );
+        for pull_s in [160u64, 270, 380, 475] {
+            net.push_event(
+                start_us + pull_s * 1_000_000 + pull_jitter_us,
+                EventKind::PollFallbackTimers {
+                    node_idx: east_phone,
+                },
+            );
+        }
     }
 
     let base_s = (start_us / 1_000_000) + 10;
-    for tick_s in (base_s..base_s + 405).step_by(4) {
+    for tick_s in (base_s..base_s + 505).step_by(4) {
         for r_idx in 0..lora_radios {
             net.push_event(
                 tick_s * 1_000_000,
@@ -1747,38 +2147,33 @@ pub fn run_island_wormhole_with_seed(seed: u64) -> ScenarioReport {
     let wh_sample_s = base_s + 140;
     net.run_until(wh_sample_s * 1_000_000, &mut rng);
     let wh_util = net.avg_repeater_util_pct(wh_sample_s);
-    net.run_until(start_us + 415_000_000, &mut rng);
+    net.run_until(start_us + 520_000_000, &mut rng);
 
-    let check_map = |m: &HashMap<(DestinationId, u32), (usize, usize, Vec<u8>)>| -> usize {
-        m.iter()
-            .filter(|(&(dst_id, pkt_id), &(west_idx, east_idx, ref expected_pt))| {
-                let Some(ct) = net.delivered_payloads.get(&(dst_id, pkt_id)) else {
-                    return false;
-                };
-                let src_pub = net.routers[west_idx].identity().x25519_public_bytes();
-                open_message(net.routers[east_idx].identity(), &src_pub, b"wormhole", ct)
-                    .map(|pt| &pt == expected_pt)
-                    .unwrap_or(false)
-            })
-            .count()
-    };
-    let p0_ok = check_map(&tracked_p0);
-    let p1_ok = check_map(&tracked_p1);
+    let p0_ok = p0_records
+        .iter()
+        .filter(|&&idx| net.verify_dm_record(&net.dm_records[idx]))
+        .count();
+    let p1_ok = p1_records
+        .iter()
+        .filter(|&&idx| net.verify_dm_record(&net.dm_records[idx]))
+        .count();
     let p0_pct = (p0_ok as f64 * 100.0) / (attempted_p0.max(1) as f64);
     let p1_pct = (p1_ok as f64 * 100.0) / (attempted_p1.max(1) as f64);
+
+    let slo_passed = p0_pct >= 90.0 && p1_pct >= 90.0;
 
     ScenarioReport {
         scenario: "island-wormhole".into(),
         nodes: 160,
         lora_radios,
         ble_endpoints,
-        cellfall_avg_repeater_util_pct: wh_util,
+        cellfall_avg_repeater_util_pct: (wh_util * 100.0).round() / 100.0,
         naive_flood_raw_demand_pct: None,
         p0_sos_delivery_pct: Some((p0_pct * 10.0).round() / 10.0),
         p1_verified_delivery_pct: Some((p1_pct * 10.0).round() / 10.0),
         dtn_mailbox_deliveries: 0,
         blocked_spam_packets: 0,
-        slo_passed: p0_pct >= 90.0 && p1_pct >= 90.0,
+        slo_passed,
     }
 }
 
@@ -1790,39 +2185,71 @@ pub fn run_island_wormhole() -> ScenarioReport {
 mod tests {
     use super::*;
 
-    /// EV-7 / EV-8: Multi-seed robustness check verifying all 4 core scenarios pass across independent RNG seeds.
+    /// EV-7 / EV-8 / E1: Multi-seed robustness check verifying all 4 core scenarios pass across 8 independent RNG seeds.
+    fn assert_all_scenarios_for_seed(seed: u64) {
+        let mut f = Vec::new();
+        let r_metro = run_metro_1000_with_seed(seed);
+        if !r_metro.slo_passed {
+            f.push(format!("metro-1000 failed on seed {seed}: {r_metro:?}"));
+        }
+        let r_spam = run_spam_flood_attack_with_seed(seed);
+        if !r_spam.slo_passed {
+            f.push(format!(
+                "spam-flood-attack failed on seed {seed}: {r_spam:?}"
+            ));
+        }
+        let r_island = run_island_wormhole_with_seed(seed);
+        if !r_island.slo_passed {
+            f.push(format!(
+                "island-wormhole failed on seed {seed}: {r_island:?}"
+            ));
+        }
+        let r_dtn = run_dtn_blackout_sleep_with_seed(seed);
+        if !r_dtn.slo_passed {
+            f.push(format!(
+                "dtn-blackout-sleep failed on seed {seed}: {r_dtn:?}"
+            ));
+        }
+        assert!(f.is_empty(), "{}", f.join("\n"));
+    }
+
     #[test]
-    fn multi_seed_simulation_robustness() {
-        let seeds = [10101u64, 20202, 30303];
-        let per_seed_failures: Vec<Vec<String>> = std::thread::scope(|s| {
-            let handles: Vec<_> = seeds
-                .into_iter()
-                .map(|seed| {
-                    s.spawn(move || {
-                        let mut f = Vec::new();
-                        let r_metro = run_metro_1000_with_seed(seed);
-                        if !r_metro.slo_passed {
-                            f.push(format!("metro-1000 failed on seed {seed}: {r_metro:?}"));
-                        }
-                        let r_spam = run_spam_flood_attack_with_seed(seed);
-                        if !r_spam.slo_passed {
-                            f.push(format!("spam-flood-attack failed on seed {seed}: {r_spam:?}"));
-                        }
-                        let r_island = run_island_wormhole_with_seed(seed);
-                        if !r_island.slo_passed {
-                            f.push(format!("island-wormhole failed on seed {seed}: {r_island:?}"));
-                        }
-                        let r_dtn = run_dtn_blackout_sleep_with_seed(seed);
-                        if !r_dtn.slo_passed {
-                            f.push(format!("dtn-blackout-sleep failed on seed {seed}: {r_dtn:?}"));
-                        }
-                        f
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        let failures: Vec<String> = per_seed_failures.into_iter().flatten().collect();
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    fn multi_seed_simulation_robustness_seed_10101() {
+        assert_all_scenarios_for_seed(10101);
+    }
+
+    #[test]
+    fn multi_seed_simulation_robustness_seed_20202() {
+        assert_all_scenarios_for_seed(20202);
+    }
+
+    #[test]
+    fn multi_seed_simulation_robustness_seed_30303() {
+        assert_all_scenarios_for_seed(30303);
+    }
+
+    #[test]
+    fn multi_seed_simulation_robustness_seed_40404() {
+        assert_all_scenarios_for_seed(40404);
+    }
+
+    #[test]
+    fn multi_seed_simulation_robustness_seed_50505() {
+        assert_all_scenarios_for_seed(50505);
+    }
+
+    #[test]
+    fn multi_seed_simulation_robustness_seed_60606() {
+        assert_all_scenarios_for_seed(60606);
+    }
+
+    #[test]
+    fn multi_seed_simulation_robustness_seed_70707() {
+        assert_all_scenarios_for_seed(70707);
+    }
+
+    #[test]
+    fn multi_seed_simulation_robustness_seed_80808() {
+        assert_all_scenarios_for_seed(80808);
     }
 }
