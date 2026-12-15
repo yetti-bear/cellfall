@@ -490,11 +490,14 @@ class CellFallMeshBridge {
     return hex;
   }
 
+  /// Sentinel coordinate (`i32::MIN` = `-2,147,483,648`) used when no valid GPS fix is available (`N-10`, `B-CLI-4`).
+  static const int kUnknownCoordE6 = -2147483648;
+
   /// Builds a signed, neighborhood-coarsened `QoSClass::P0Sos` `FrameType::SosBroadcast` wire frame (`P2-34`, `§4 #5`).
   String buildSosHex({
     required int triageCode,
-    int latE6 = 0,
-    int lonE6 = 0,
+    int latE6 = kUnknownCoordE6,
+    int lonE6 = kUnknownCoordE6,
     int batteryPct = 100,
     required String note,
   }) {

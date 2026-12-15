@@ -873,4 +873,155 @@ void main() {
       peerBridge.dispose();
     }
   });
+
+  test(
+      'C-5 Defect A & B-CLI-4: fresh relay link + relay_unavailable retains SOS in DTN outbox (length == 1) with zero Transmitted text, defaults missing GPS to i32::MIN, and transitions to Transmitted only on matching rf_tx_queued',
+      () async {
+    final phoneBridge = CellFallMeshBridge();
+    final relayPeerBridge = CellFallMeshBridge();
+    final phone = MeshTransportController(
+      bridge: phoneBridge,
+      localAlias: 'Citizen Phone',
+    );
+
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final serverSide = Completer<WebSocket>();
+    final receivedSosFrames = <String>[];
+    server.transform(WebSocketTransformer()).listen((WebSocket ws) {
+      final nonceHex = _randomNonceHex();
+      if (!serverSide.isCompleted) {
+        serverSide.complete(ws);
+      }
+      ws.add(jsonEncode(_welcomeFrame(nonceHex)));
+      ws.listen((dynamic raw) {
+        final msg = jsonDecode(raw as String) as Map<String, dynamic>;
+        final type = msg['type'] as String? ?? '';
+        if (type == 'register_portal_client') {
+          ws.add(jsonEncode(<String, dynamic>{
+            'type': 'mesh_state',
+            'demoMode': false,
+            'rfLinkAttached': true,
+            'channelUtilPct': 6,
+            'activeRepeaters': 5,
+            'peers': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'destHex': relayPeerBridge.localNode.destinationId,
+                'alias': 'Roof Mast',
+                'ed25519Hex': relayPeerBridge.localNode.ed25519PubHex,
+                'x25519Hex': relayPeerBridge.localNode.x25519PubHex,
+                'hops': 1,
+                'snrDb': 9,
+                'trustTier': 'VerifiedDirect',
+              },
+            ],
+          }));
+        } else if (type == 'tx_sos_frame') {
+          receivedSosFrames.add(msg['wireHex'] as String? ?? '');
+        }
+      });
+    });
+
+    try {
+      final connected = await phone.connectRelayWebSocket(
+        url: 'ws://127.0.0.1:${server.port}/ws',
+      );
+      expect(connected, isTrue);
+      final gw = await serverSide.future.timeout(const Duration(seconds: 4));
+      await _waitUntil(() =>
+          phone.relayRfLinkAttached &&
+          phone.contacts.any((c) => c.alias == 'Roof Mast'));
+      expect(phone.activePhysicalLinkCount, equals(1));
+
+      // 1) Broadcast SOS with a fresh verified relay link (and 0 local BLE/UDP links):
+      //    MUST immediately enqueue to DTN outbox, default missing GPS to i32::MIN (-2147483648),
+      //    show "Sending SOS:", and contain ZERO "Transmitted" text before gateway replies!
+      final initialSummary = await phone.broadcastTriage(
+        triageCode: 2,
+        headline: 'Trapped on 2nd floor',
+      );
+      expect(phone.pendingDtnWireHex.length, equals(1));
+      expect(initialSummary, startsWith('Sending SOS:'));
+      expect(initialSummary.contains('Transmitted'), isFalse);
+      expect(phone.latestSosStatusBanner, startsWith('Sending SOS:'));
+      expect(
+        phone.messages.any((m) => m.contains('Transmitted')),
+        isFalse,
+        reason: 'C-5 Defect A: Must never claim Transmitted before rf_tx_queued arrives!',
+      );
+
+      await _waitUntil(() => receivedSosFrames.length == 1);
+      final sosHex = receivedSosFrames.single;
+      final sosPktId = CellFallMeshBridge.extractPacketIdFromWireHex(sosHex)!;
+
+      // B-CLI-4 / N-10: Verify default coordinates without GPS fix are both i32::MIN (-2147483648), NOT (0, 0)!
+      final inspectedSos = relayPeerBridge.inspectSignedFrame(
+        wireFrameHex: sosHex,
+      );
+      expect(inspectedSos['valid'], isTrue);
+      expect(inspectedSos['latE6'], equals(CellFallMeshBridge.kUnknownCoordE6));
+      expect(inspectedSos['lonE6'], equals(CellFallMeshBridge.kUnknownCoordE6));
+
+      // 2) Gateway answers `relay_unavailable` -> outbox length MUST remain 1, banner switches to
+      //    "Not sent yet — saved, will retry", and ZERO "Transmitted" text exists anywhere!
+      gw.add(jsonEncode(<String, dynamic>{
+        'type': 'relay_unavailable',
+        'packetId': sosPktId,
+        'isBroadcast': true,
+        'reason': 'NO RF RADIO OR WAN WORMHOLE ATTACHED — SOS NOT TRANSMITTED',
+      }));
+      await _waitUntil(() =>
+          (phone.latestSosStatusBanner ?? '')
+              .startsWith('Not sent yet — saved, will retry'));
+      expect(phone.relayRfLinkAttached, isFalse);
+      expect(phone.pendingDtnWireHex.length, equals(1));
+      expect(
+        phone.messages.any((m) => m.contains('Transmitted')),
+        isFalse,
+      );
+
+      // 3) Re-attach RF link and deliver matching `rf_tx_queued` (`rfDispatched: true`) ->
+      //    banner transitions to "✓ Transmitted SOS:" while retaining outbox entry until receipt/TTL!
+      gw.add(jsonEncode(<String, dynamic>{
+        'type': 'mesh_state',
+        'demoMode': false,
+        'rfLinkAttached': true,
+        'channelUtilPct': 7,
+        'activeRepeaters': 5,
+        'peers': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'destHex': relayPeerBridge.localNode.destinationId,
+            'alias': 'Roof Mast',
+            'ed25519Hex': relayPeerBridge.localNode.ed25519PubHex,
+            'x25519Hex': relayPeerBridge.localNode.x25519PubHex,
+            'hops': 1,
+            'snrDb': 9,
+            'trustTier': 'VerifiedDirect',
+          },
+        ],
+      }));
+      gw.add(jsonEncode(<String, dynamic>{
+        'type': 'rf_tx_queued',
+        'packetId': sosPktId,
+        'isBroadcast': true,
+        'rfDispatched': true,
+        'wormholeForwarded': false,
+        'toaMs': 275,
+      }));
+      await _waitUntil(() =>
+          (phone.latestSosStatusBanner ?? '')
+              .startsWith('✓ Transmitted SOS:'));
+      expect(
+        phone.pendingDtnWireHex.length,
+        equals(1),
+        reason: 'C-5 Defect A (4): Outbox entry must stay retained until verified receipt or TTL!',
+      );
+    } finally {
+      await phone.disconnectRelayWebSocket();
+      await server.close(force: true);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      phone.dispose();
+      phoneBridge.dispose();
+      relayPeerBridge.dispose();
+    }
+  });
 }

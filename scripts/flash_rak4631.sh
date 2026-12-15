@@ -84,7 +84,7 @@ for i in range(e_phnum):
     if p_type == PT_LOAD and p_filesz > 0:
         if not (APP_BASE <= p_paddr < APP_FLASH_CEILING):
             raise SystemExit(
-                f"FATAL (D-01): PT_LOAD segment LMA 0x{p_paddr:08x} outside RAK4631 app flash [0x26000..0xE3000)!"
+                f"FATAL (D-01): PT_LOAD segment LMA 0x{p_paddr:08x} outside RAK4631 app flash [0x26000..0xE2000)!"
             )
         if 0x20006000 <= p_vaddr < 0x20040000:
             saw_sram_relocated_data = True
@@ -101,7 +101,7 @@ max_addr = max(addr + len(data) for addr, data in segments)
 if min_addr != APP_BASE:
     raise SystemExit(f"FATAL (C-7): Vector table must start at 0x{APP_BASE:08x}, got 0x{min_addr:08x}!")
 if max_addr > APP_FLASH_CEILING:
-    raise SystemExit(f"FATAL (M-16): Firmware end 0x{max_addr:08x} overlaps NVMC DTN Ring at 0x{APP_FLASH_CEILING:08x}!")
+    raise SystemExit(f"FATAL (N-7/NEW-FW-9): Firmware end 0x{max_addr:08x} overlaps BOOT_EPOCH_PAGE_B at 0x{APP_FLASH_CEILING:08x}!")
 
 flat = bytearray(b"\xff" * (max_addr - APP_BASE))
 for addr, data in segments:

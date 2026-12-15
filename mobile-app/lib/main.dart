@@ -265,12 +265,19 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
     await t.connectRelayWebSocket();
   }
 
+  int _lastObservedSosSeq = 0;
+
   void _onTransportChanged() {
     final t = _transport;
     if (mounted && t != null) {
       setState(() {
         if (_selectedContactIdx >= t.contacts.length) {
           _selectedContactIdx = 0;
+        }
+        if (t.latestSosStatusSeq != _lastObservedSosSeq &&
+            t.latestSosStatusBanner != null) {
+          _lastObservedSosSeq = t.latestSosStatusSeq;
+          _latestConfirmationBanner = t.latestSosStatusBanner;
         }
       });
     }
@@ -303,7 +310,8 @@ class _CellFallHomeScreenState extends State<CellFallHomeScreen> {
           .then((summary) {
         if (mounted) {
           setState(() {
-            _latestConfirmationBanner = summary;
+            _lastObservedSosSeq = t.latestSosStatusSeq;
+            _latestConfirmationBanner = t.latestSosStatusBanner ?? summary;
           });
         }
       }),

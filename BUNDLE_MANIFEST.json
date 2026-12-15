@@ -1,12 +1,16 @@
 {
-  "bundle": "cellfall-pass6-final-signoff",
-  "base_commit": "cb229e7",
+  "bundle": "cellfall-pass6-go-closure",
+  "parent_commit": "06c9498",
+  "parent_commit_full": "06c94980cf31534751da0b52e54680b4e45f505b",
+  "base_commit": "06c9498",
+  "frozen_rust_gate_commit": "cb229e7",
   "delta_from_pass4_commit": "09cf447",
   "base_commit_verified": true,
-  "base_commit_note": "Verified live against git parent commit cb229e7 (with full Pass-5 remediation delta from Pass-4 commit 09cf447) in private repository yetti-bear/cellfall.",
-  "generated_utc": "2026-12-15T16:08:03Z",
+  "base_commit_note": "Generated against git parent commit 06c9498 (06c94980cf31534751da0b52e54680b4e45f505b); a git commit cannot embed its own post-commit SHA inside a tracked file without circular hashing, so tree_sha256 below commits deterministically to all 100 non-manifest tracked files.",
+  "tree_sha256": "ab27438e804a1958172baad2c6c1bfd0dcdb3d77a5b3abb8bfbdfdb3c29e0804",
+  "generated_utc": "2026-12-15T17:55:25Z",
   "hash_algorithm": "sha256",
-  "file_count": 99,
+  "file_count": 100,
   "manifest_excludes": [
     "BUNDLE_MANIFEST.json"
   ],
@@ -46,9 +50,14 @@
       "size": 2901,
       "mode": "0o644"
     },
+    "LICENSE": {
+      "sha256": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0",
+      "size": 34523,
+      "mode": "0o644"
+    },
     "README.md": {
-      "sha256": "92a1fba73e7357ca70e3ac8b543f099b0aa2c0f7bb4464494f4e3d638cb1c3c5",
-      "size": 7111,
+      "sha256": "06bfd8e96b6ff6ac4bd07034f9c237b13c6aadac43f00a198cbeaa37327b473e",
+      "size": 7239,
       "mode": "0o644"
     },
     "SECURITY.md": {
@@ -82,7 +91,7 @@
       "mode": "0o644"
     },
     "crates/mesh-core/src/router.rs": {
-      "sha256": "e7c1f15be3f31d29ab66e977803bcc3f7e41fcbf4804dfe569c9a1695b04f162",
+      "sha256": "5501be43f2e0b5a8bd3411cdc0ce99299057d8f64d1f180730fb7d5de789b77b",
       "size": 150120,
       "mode": "0o644"
     },
@@ -182,13 +191,13 @@
       "mode": "0o644"
     },
     "docs/CLAUDE_REDTEAM_AUDIT_BRIEF.md": {
-      "sha256": "8eaee4242c993ac273d12feaf31d346dc6295a97c41f29ee23bd48d4eba30938",
-      "size": 51183,
+      "sha256": "36055f4ede38f0878031e4aaf5f38adf529540a23ce7439b4218c6aeb129029a",
+      "size": 51917,
       "mode": "0o644"
     },
     "docs/HARDWARE_BOM_AND_SOLAR.md": {
-      "sha256": "c29ae945c7b3d16deb7db610c29d6e8f817df54a4ff00aaddc7a4c9633453498",
-      "size": 23136,
+      "sha256": "07e04726a8efb59ae0e9b95882a98ca2600554b93e0e05b206f1e64b345c877d",
+      "size": 23560,
       "mode": "0o644"
     },
     "docs/PRIVACY_POLICY.md": {
@@ -197,8 +206,8 @@
       "mode": "0o644"
     },
     "docs/PROTOCOL_SPEC.md": {
-      "sha256": "d310b4a5d653cbed19c9e7753f375ce2858de4b33b569db66ff0de3f1492b133",
-      "size": 42747,
+      "sha256": "8bc1eb0d78e511803bf0879ff14062828754b02549d12833176135c8cea6cc2e",
+      "size": 42796,
       "mode": "0o644"
     },
     "firmware/hal-sx1262/Cargo.toml": {
@@ -422,18 +431,18 @@
       "mode": "0o644"
     },
     "mobile-app/lib/main.dart": {
-      "sha256": "8873bc2280189886793025c78d3174f7b686eb6711be2a18e85e6bba9ce88a61",
-      "size": 35721,
+      "sha256": "bddbb760884e321809f9129e9b0a94ce834f7415953481962ee8b03b55ba362b",
+      "size": 36069,
       "mode": "0o644"
     },
     "mobile-app/lib/mesh_ffi_bridge.dart": {
-      "sha256": "72bdf487105aa63221fd26080fd31a00d15b81323f3058f53b5515c9bc4b8420",
-      "size": 21849,
+      "sha256": "76f4db39cea28f6d0a0eabc3aebc955b20d9e5ecdf7cd27b65299094b5dd1a52",
+      "size": 22047,
       "mode": "0o644"
     },
     "mobile-app/lib/mesh_transport.dart": {
-      "sha256": "82fdeed32dabbdcaa2ba66555dc2e0788aa62e05e35d39574d235d75bc14f751",
-      "size": 83441,
+      "sha256": "34a3ab90efdc12dafdaf46952463220ab264cec7761c2cd4922767717ba2f667",
+      "size": 89886,
       "mode": "0o644"
     },
     "mobile-app/pubspec.lock": {
@@ -452,8 +461,8 @@
       "mode": "0o755"
     },
     "mobile-app/test/transport_integration_test.dart": {
-      "sha256": "6f4692e43b945d6cfc8f0bd441ff0492e366d3a87f069d61142628f9d24aa072",
-      "size": 33929,
+      "sha256": "afb0ad11ad4e7a977946e5f6d1b63426b8a5472db905dfb6c83fdd9a25b4dba8",
+      "size": 40120,
       "mode": "0o644"
     },
     "mobile-app/test/widget_test.dart": {
@@ -472,8 +481,8 @@
       "mode": "0o755"
     },
     "scripts/flash_rak4631.sh": {
-      "sha256": "07a7774afaa232de89673b225b4f3cdce39cb398e5ff966d28b57184a4af7cb4",
-      "size": 6949,
+      "sha256": "39a2caaecf947189756fae3b19a03476f46eeef02baf1c625730a427f36bed98",
+      "size": 6961,
       "mode": "0o755"
     },
     "scripts/install_hooks.sh": {

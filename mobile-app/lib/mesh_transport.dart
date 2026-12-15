@@ -107,6 +107,7 @@ class PendingDtnOutboxItem {
   final int createdAtS;
   int lastAttemptS;
   int attempts;
+  bool relayConfirmed;
 
   PendingDtnOutboxItem({
     required this.packetId,
@@ -116,6 +117,7 @@ class PendingDtnOutboxItem {
     required this.createdAtS,
     required this.lastAttemptS,
     this.attempts = 0,
+    this.relayConfirmed = false,
   });
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -126,6 +128,7 @@ class PendingDtnOutboxItem {
         'createdAtS': createdAtS,
         'lastAttemptS': lastAttemptS,
         'attempts': attempts,
+        'relayConfirmed': relayConfirmed,
       };
 
   static PendingDtnOutboxItem? fromJson(dynamic raw) {
@@ -156,6 +159,7 @@ class PendingDtnOutboxItem {
         createdAtS: (raw['createdAtS'] as num?)?.toInt() ?? nowS,
         lastAttemptS: (raw['lastAttemptS'] as num?)?.toInt() ?? 0,
         attempts: (raw['attempts'] as num?)?.toInt() ?? 0,
+        relayConfirmed: (raw['relayConfirmed'] as bool?) ?? false,
       );
     }
     return null;
@@ -476,8 +480,16 @@ class MeshTransportController extends ChangeNotifier {
   // signed `register_portal_client` has been sent on it. No `tx_*` relay message is sent before registration.
   String? _relayAuthNonceHex;
   bool _relayRegistered = false;
+  Timer? _relayRegisterDeadlineTimer;
   static final RegExp _wsAuthNonceHexPattern = RegExp(r'^[0-9a-f]{32}$');
   static final RegExp _wsAllZeroHexPattern = RegExp(r'^0+$');
+
+  // C-5 Defect A: Live SOS status banner & bounded in-flight relay SOS tracking (`<= 64` entries).
+  String? latestSosStatusBanner;
+  int latestSosStatusSeq = 0;
+  final Map<int, String> _inFlightRelaySosHeadlines = <int, String>{};
+  final Map<int, String> _inFlightRelaySosWireHex = <int, String>{};
+
   Timer? _dtnArqTimer;
   int _lastCustodySyncS = 0;
   int _lastAutoAnnounceMs = 0;
@@ -1304,8 +1316,15 @@ class MeshTransportController extends ChangeNotifier {
       _log('[RELAY] Connected to $relayWsUrl -> awaiting gateway welcome (H-8)');
       _safeNotify();
 
-      // H-8: The gateway speaks first with a per-connection `welcome` nonce. Registration (signed over that
-      // nonce) and the DTN outbox flush both happen in `_handleRelayWelcome`, never before it.
+      // H-8 & B-CLI-2: The gateway speaks first with a per-connection `welcome` nonce within 10 s. Registration
+      // (signed over that nonce) and the DTN outbox flush both happen in `_handleRelayWelcome`, never before it.
+      _relayRegisterDeadlineTimer?.cancel();
+      _relayRegisterDeadlineTimer = Timer(const Duration(seconds: 10), () {
+        if (!_disposed && relayConnected && !_relayRegistered) {
+          _log('[SECURITY] Relay welcome/registration 10s deadline expired — closing unauthenticated socket');
+          unawaited(disconnectRelayWebSocket());
+        }
+      });
       _relayWsSub = ws.listen(
         _handleRelayWsMessage,
         onDone: () {
@@ -1338,6 +1357,8 @@ class MeshTransportController extends ChangeNotifier {
   }
 
   Future<void> disconnectRelayWebSocket() async {
+    _relayRegisterDeadlineTimer?.cancel();
+    _relayRegisterDeadlineTimer = null;
     await _relayWsSub?.cancel();
     _relayWsSub = null;
     try {
@@ -1355,6 +1376,8 @@ class MeshTransportController extends ChangeNotifier {
   /// H-8: Forgets the per-connection gateway nonce and registration state; every new connection must
   /// receive its own `welcome` before this client registers or sends any relay traffic.
   void _clearRelaySessionAuth() {
+    _relayRegisterDeadlineTimer?.cancel();
+    _relayRegisterDeadlineTimer = null;
     _relayAuthNonceHex = null;
     _relayRegistered = false;
     _lastVerifiedRelayRxAtS = 0;
@@ -1379,6 +1402,8 @@ class MeshTransportController extends ChangeNotifier {
     }
     _relayAuthNonceHex = nonceHex;
     if (_sendSignedRelayRegistration()) {
+      _relayRegisterDeadlineTimer?.cancel();
+      _relayRegisterDeadlineTimer = null;
       _log('[RELAY] Registered with gateway (signed connection nonce, H-8) -> syncing mesh state');
       unawaited(_flushPendingDtnOutbox(forceImmediate: true));
     }
@@ -1587,7 +1612,44 @@ class MeshTransportController extends ChangeNotifier {
 
       case 'relay_unavailable':
         final reason = msg['reason'] as String? ?? 'NO RF LINK ATTACHED';
+        final isBcast = msg['isBroadcast'] == true;
+        int? pktId = (msg['packetId'] as num?)?.toInt();
+        if (pktId == null && isBcast && _inFlightRelaySosHeadlines.isNotEmpty) {
+          pktId = _inFlightRelaySosHeadlines.keys.last;
+        }
         relayRfLinkAttached = false;
+        if (pktId != null) {
+          final existingIdx = _pendingOutbox.indexWhere(
+            (e) => e.isBroadcast && e.packetId == pktId,
+          );
+          if (existingIdx >= 0) {
+            _pendingOutbox[existingIdx].relayConfirmed = false;
+            _pendingOutbox[existingIdx].lastAttemptS = 0;
+            _persistLocalState();
+          } else {
+            final savedHex = _inFlightRelaySosWireHex[pktId];
+            if (savedHex != null && savedHex.isNotEmpty) {
+              _enqueueDtnOutbox(
+                wireHex: savedHex,
+                recipientDestHex: 'ffffffffffffffffffffffffffffffff',
+                isBroadcast: true,
+                attemptedNow: false,
+              );
+            }
+          }
+          final headline = _inFlightRelaySosHeadlines[pktId];
+          final retryBanner = headline != null
+              ? 'Not sent yet — saved, will retry: "$headline" ($reason).'
+              : 'Not sent yet — saved, will retry ($reason).';
+          latestSosStatusBanner = retryBanner;
+          latestSosStatusSeq += 1;
+          _pushMessage(retryBanner);
+        } else if (isBcast) {
+          final retryBanner = 'Not sent yet — saved, will retry ($reason).';
+          latestSosStatusBanner = retryBanner;
+          latestSosStatusSeq += 1;
+          _pushMessage(retryBanner);
+        }
         _log('[RELAY-UNAVAILABLE] $reason (frame retained in local DTN outbox)');
         _safeNotify();
         break;
@@ -1596,9 +1658,37 @@ class MeshTransportController extends ChangeNotifier {
         final toaMs = (msg['toaMs'] as num?)?.toInt() ?? 0;
         final isBcast = (msg['isBroadcast'] as bool?) ?? false;
         final pktId = (msg['packetId'] as num?)?.toInt();
-        if (isBcast && pktId != null && !relayServerDemo && relayRfLinkAttached) {
-          _pendingOutbox.removeWhere((e) => e.isBroadcast && e.packetId == pktId);
-          _persistLocalState();
+        final rfDispatched = msg['rfDispatched'] == true;
+        final wormholeForwarded = msg['wormholeForwarded'] == true;
+        // C-5 Defect A: Count the gateway relay for SOS ONLY when it acknowledges RF or wormhole dispatch
+        // for that exact `packetId`, while retaining the SOS entry in `_pendingOutbox` until receipt or TTL!
+        if (isBcast &&
+            pktId != null &&
+            !relayServerDemo &&
+            (rfDispatched || wormholeForwarded)) {
+          final idx = _pendingOutbox.indexWhere(
+            (e) => e.isBroadcast && e.packetId == pktId,
+          );
+          if (idx >= 0) {
+            _pendingOutbox[idx].relayConfirmed = true;
+            _pendingOutbox[idx].lastAttemptS = _unixNowS();
+            if (_pendingOutbox[idx].attempts < 1) {
+              _pendingOutbox[idx].attempts = 1;
+            }
+            _persistLocalState();
+          }
+          final headline = _inFlightRelaySosHeadlines.remove(pktId);
+          _inFlightRelaySosWireHex.remove(pktId);
+          if (headline != null || idx >= 0) {
+            final via = rfDispatched && wormholeForwarded
+                ? '915 MHz LoRa + WAN Wormhole'
+                : (rfDispatched ? '915 MHz LoRa' : 'WAN Wormhole');
+            final confirmed =
+                '✓ Transmitted SOS: "${headline ?? "Emergency Check-In"}" via Gateway Relay ($via, ToA ${toaMs}ms; retained in DTN outbox).';
+            latestSosStatusBanner = confirmed;
+            latestSosStatusSeq += 1;
+            _pushMessage(confirmed);
+          }
         }
         _log('[RF-TX] Relay dispatched frame to 915 MHz LoRa (ToA ${toaMs}ms)');
         _safeNotify();
@@ -1785,11 +1875,23 @@ class MeshTransportController extends ChangeNotifier {
     await _fanOutWireHex(wireHex, isAnnounce: true, sendToRelayWs: false);
   }
 
+  void _recordInFlightRelaySos(int packetId, String headline, String wireHex) {
+    if (packetId == 0) return;
+    while (_inFlightRelaySosHeadlines.length >= 64 &&
+        !_inFlightRelaySosHeadlines.containsKey(packetId)) {
+      final oldestKey = _inFlightRelaySosHeadlines.keys.first;
+      _inFlightRelaySosHeadlines.remove(oldestKey);
+      _inFlightRelaySosWireHex.remove(oldestKey);
+    }
+    _inFlightRelaySosHeadlines[packetId] = headline;
+    _inFlightRelaySosWireHex[packetId] = wireHex;
+  }
+
   Future<String> broadcastTriage({
     required int triageCode,
     required String headline,
-    int latE6 = 0,
-    int lonE6 = 0,
+    int latE6 = CellFallMeshBridge.kUnknownCoordE6,
+    int lonE6 = CellFallMeshBridge.kUnknownCoordE6,
   }) async {
     final wireHex = bridge.buildSosHex(
       triageCode: triageCode,
@@ -1798,29 +1900,64 @@ class MeshTransportController extends ChangeNotifier {
       note: headline,
     );
 
-    int linksUsed = 0;
+    int localRadioLinks = 0;
+    bool submittedToRelay = false;
     if (wireHex.isNotEmpty) {
-      linksUsed = await _fanOutWireHex(wireHex, isSos: true);
-      if (linksUsed == 0) {
-        _enqueueDtnOutbox(
-          wireHex: wireHex,
-          recipientDestHex: 'ffffffffffffffffffffffffffffffff',
-          isBroadcast: true,
-          attemptedNow: false,
+      final pid = CellFallMeshBridge.extractPacketIdFromWireHex(wireHex) ?? 0;
+      // C-5 Defect A (1): Always enqueue the signed SOS frame to the persistent DTN outbox BEFORE any send, keyed by `packetId`!
+      _enqueueDtnOutbox(
+        wireHex: wireHex,
+        recipientDestHex: 'ffffffffffffffffffffffffffffffff',
+        isBroadcast: true,
+        attemptedNow: false,
+      );
+      _recordInFlightRelaySos(pid, headline, wireHex);
+      final nowS = _unixNowS();
+      final canSubmitToRelay =
+          relayConnected && _relayWs != null && _relayRegistered && _hasFreshVerifiedRelayLink(nowS);
+      localRadioLinks = await _fanOutWireHex(
+        wireHex,
+        isSos: true,
+        sendToRelayWs: canSubmitToRelay,
+      );
+      submittedToRelay = canSubmitToRelay && _relayWs != null;
+      if (localRadioLinks > 0) {
+        final idx = _pendingOutbox.indexWhere(
+          (e) => e.isBroadcast && e.packetId == pid,
         );
+        if (idx >= 0) {
+          _pendingOutbox[idx].lastAttemptS = nowS;
+          _pendingOutbox[idx].attempts = 1;
+          _persistLocalState();
+        }
       }
     }
 
-    // C-5: Never display "✓ Transmitted" unless at least one confirmed radio link accepted the SOS!
-    final summary = linksUsed > 0
-        ? '✓ Transmitted SOS: "$headline" across $linksUsed live radio link(s) (awaiting relay/neighbor receipt).'
-        : 'Queued SOS: "$headline" in local DTN outbox (will transmit on next radio link).';
+    // C-5 Defect A (2): Never display `"✓ Transmitted"` until a local radio link transmitted the frame OR the
+    // gateway replies `rf_tx_queued` (`rfDispatched || wormholeForwarded`) with a matching `packetId`!
+    final String summary;
+    if (localRadioLinks > 0) {
+      summary =
+          '✓ Transmitted SOS: "$headline" across $localRadioLinks live radio link(s) (retained in DTN outbox; awaiting relay/neighbor receipt).';
+      _log(
+        '[TX P0_SOS] Dispatched ${wireHex.length ~/ 2}B signed Triage frame across $localRadioLinks live radio link(s) (retained in DTN outbox)',
+      );
+    } else if (submittedToRelay) {
+      summary =
+          'Sending SOS: "$headline" to Gateway Relay (saved in local DTN outbox; awaiting RF/wormhole confirmation)…';
+      _log(
+        '[TX P0_SOS PENDING] Submitted ${wireHex.length ~/ 2}B signed Triage frame to Gateway Relay (retained in DTN outbox awaiting rf_tx_queued)',
+      );
+    } else {
+      summary =
+          'Queued SOS: "$headline" in local DTN outbox (will transmit on next radio link).';
+      _log(
+        '[DTN QUEUED P0_SOS] Stored ${wireHex.length ~/ 2}B signed Triage frame for next radio contact',
+      );
+    }
+    latestSosStatusBanner = summary;
+    latestSosStatusSeq += 1;
     _pushMessage(summary);
-    _log(
-      linksUsed > 0
-          ? '[TX P0_SOS] Dispatched ${wireHex.length ~/ 2}B signed Triage frame across $linksUsed live radio link(s)'
-          : '[DTN QUEUED P0_SOS] Stored ${wireHex.length ~/ 2}B signed Triage frame for next radio contact',
-    );
     _safeNotify();
     return summary;
   }
@@ -2009,9 +2146,9 @@ class MeshTransportController extends ChangeNotifier {
       }
     }
 
-    // H-8 & C-5: Relay traffic waits for this connection's signed registration. Demo relays (`relayServerDemo`)
-    // and relays lacking a fresh cryptographically verified upstream RF/wormhole frame NEVER count as a live
-    // physical link for `"✓ Transmitted SOS"` confirmation!
+    // H-8 & C-5 Defect A: Relay traffic waits for this connection's signed registration. For SOS broadcasts,
+    // submitting `tx_sos_frame` over WebSocket NEVER counts as a confirmed link until the gateway replies
+    // `rf_tx_queued` (`rfDispatched || wormholeForwarded`) with a matching `packetId`!
     if (sendToRelayWs && relayConnected && _relayWs != null && _relayRegistered) {
       final relayVerifiedLive = _hasFreshVerifiedRelayLink(nowS);
       if (!isSos || relayVerifiedLive) {
@@ -2028,9 +2165,9 @@ class MeshTransportController extends ChangeNotifier {
               'senderEd25519Hex': bridge.localNode.ed25519PubHex,
               'senderX25519Hex': bridge.localNode.x25519PubHex,
             }));
-          }
-          if (relayVerifiedLive) {
-            links += 1;
+            if (relayVerifiedLive) {
+              links += 1;
+            }
           }
         } catch (_) {}
       }
@@ -2039,39 +2176,44 @@ class MeshTransportController extends ChangeNotifier {
     return links;
   }
 
-  /// P2-09: Retries due unacknowledged outbox frames without deleting unicast DMs until verified `DeliveryAckReceipt`.
+  /// P2-09 & C-5 Defect A (4): Retries due unacknowledged outbox frames while removing entries ONLY on a verified
+  /// `DeliveryAckReceipt` (`_confirmOutboxDeliveryIfValid`) or TTL expiry (`dtnTtlSeconds`).
   Future<void> _flushPendingDtnOutbox({bool forceImmediate = false}) async {
     if (_pendingOutbox.isEmpty) return;
     final nowS = _unixNowS();
     _pendingOutbox.removeWhere((e) => nowS - e.createdAtS > dtnTtlSeconds);
 
     int retried = 0;
-    final toRemoveBroadcasts = <PendingDtnOutboxItem>[];
     final relayReadyForUnicast =
         relayConnected && _relayWs != null && _relayRegistered;
+    final relayReadyForSos = relayReadyForUnicast && _hasFreshVerifiedRelayLink(nowS);
     for (final item in List<PendingDtnOutboxItem>.from(_pendingOutbox)) {
+      if (item.isBroadcast && item.relayConfirmed && item.attempts >= 2) {
+        continue;
+      }
       final due = forceImmediate
           ? (item.attempts == 0 || nowS - item.lastAttemptS >= 5)
           : (nowS - item.lastAttemptS >= dtnRetryIntervalSeconds);
       if (!due || item.attempts >= 8) continue;
 
-      final sent = await _fanOutWireHex(item.wireHex, isSos: item.isBroadcast);
-      if (sent > 0 || (!item.isBroadcast && relayReadyForUnicast)) {
+      final allowRelaySend = !item.isBroadcast || !item.relayConfirmed;
+      final sent = await _fanOutWireHex(
+        item.wireHex,
+        isSos: item.isBroadcast,
+        sendToRelayWs: allowRelaySend,
+      );
+      if (sent > 0 ||
+          (!item.isBroadcast && relayReadyForUnicast) ||
+          (item.isBroadcast && allowRelaySend && relayReadyForSos)) {
         item.lastAttemptS = nowS;
         item.attempts += 1;
         retried += 1;
-        if (item.isBroadcast && sent > 0 && item.attempts >= 2) {
-          toRemoveBroadcasts.add(item);
-        }
       }
     }
-    if (toRemoveBroadcasts.isNotEmpty) {
-      _pendingOutbox.removeWhere(toRemoveBroadcasts.contains);
-    }
-    if (retried > 0 || toRemoveBroadcasts.isNotEmpty) {
+    if (retried > 0) {
       _persistLocalState();
       _log(
-          '[DTN-ARQ] Transmitted $retried unacknowledged frame(s) (${_pendingOutbox.length} awaiting signed ACK)');
+          '[DTN-ARQ] Transmitted $retried unacknowledged frame(s) (${_pendingOutbox.length} retained in DTN outbox)');
       _safeNotify();
     }
   }
@@ -2216,6 +2358,7 @@ class MeshTransportController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _relayRegisterDeadlineTimer?.cancel();
     _dtnArqTimer?.cancel();
     _androidEventsSub?.cancel();
     _relayWsSub?.cancel();

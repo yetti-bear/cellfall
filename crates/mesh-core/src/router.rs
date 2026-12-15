@@ -3405,7 +3405,7 @@ const fn HEADER_LEN_CHECK(payload_len: usize) -> usize {
     crate::wire::HEADER_LEN + payload_len
 }
 
-/// Two-tier `Announce` contention scheduler (`ToA(206..220B @ SF9/500kHz) = 264.4..285.0 ms`):
+/// Two-tier `Announce` contention scheduler (`ToA(206..220B @ SF9/500kHz) = 264.4..284.9 ms`):
 /// - Dedicated rooftop backbone repeaters & Starlink gateways (`!is_indoor_portal`) contend first across
 ///   a `~2.9x ToA` window (`25..820 ms`) ordered by sweet-spot SNR (`-5..+4 dB` outer-ring advance first).
 /// - Indoor street-level captive-portal relays (`is_indoor_portal`) wait (`900..1,720 ms`) so they overhear
