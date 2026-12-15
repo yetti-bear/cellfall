@@ -1,9 +1,10 @@
 {
-  "bundle": "cellfall-pass5-final",
-  "base_commit": "09cf447",
+  "bundle": "cellfall-pass6-final-signoff",
+  "base_commit": "cb229e7",
+  "delta_from_pass4_commit": "09cf447",
   "base_commit_verified": true,
-  "base_commit_note": "Verified live against git HEAD 09cf447 in private repository yetti-bear/cellfall prior to Pass-5 Final GO commit.",
-  "generated_utc": "2026-12-15T14:25:50Z",
+  "base_commit_note": "Verified live against git parent commit cb229e7 (with full Pass-5 remediation delta from Pass-4 commit 09cf447) in private repository yetti-bear/cellfall.",
+  "generated_utc": "2026-12-15T16:08:03Z",
   "hash_algorithm": "sha256",
   "file_count": 99,
   "manifest_excludes": [
@@ -181,8 +182,8 @@
       "mode": "0o644"
     },
     "docs/CLAUDE_REDTEAM_AUDIT_BRIEF.md": {
-      "sha256": "a1389bda23b6e3cda5dff98402617b6a9810f3b3931c4e710c38f43ab398d4b1",
-      "size": 53135,
+      "sha256": "8eaee4242c993ac273d12feaf31d346dc6295a97c41f29ee23bd48d4eba30938",
+      "size": 51183,
       "mode": "0o644"
     },
     "docs/HARDWARE_BOM_AND_SOLAR.md": {
@@ -196,8 +197,8 @@
       "mode": "0o644"
     },
     "docs/PROTOCOL_SPEC.md": {
-      "sha256": "73cd6792c820ffc8108c6b5c653721fe235f569a4e92a5e8e2b75b18f97a90d1",
-      "size": 41205,
+      "sha256": "d310b4a5d653cbed19c9e7753f375ce2858de4b33b569db66ff0de3f1492b133",
+      "size": 42747,
       "mode": "0o644"
     },
     "firmware/hal-sx1262/Cargo.toml": {
