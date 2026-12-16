@@ -68,8 +68,19 @@ jobs:
         with:
           name: release-android-aab
           path: mobile-app/build/app/outputs/bundle/release/app-release.aab
+      - name: Check Google Play Service Account Secret
+        id: play_secret
+        env:
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          if [ -n "$GOOGLE_PLAY_SERVICE_ACCOUNT_JSON" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::GOOGLE_PLAY_SERVICE_ACCOUNT_JSON not configured; skipping Play Console upload."
+          fi
       - name: Upload to Google Play Closed Track (when secret configured)
-        if: secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON != ''
+        if: steps.play_secret.outputs.configured == 'true'
         uses: r0adkll/upload-google-play@v1
         with:
           serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
