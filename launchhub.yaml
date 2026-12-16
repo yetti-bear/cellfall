@@ -49,9 +49,9 @@ ip:
     mark_upper: "CELLFALL™"
     symbol_policy: common_law_tm
     nice_classes: [9, 38, 42]
-    first_use_anywhere_date: null
-    first_use_commerce_date: null
-    filing_basis: 1b_intent_to_use
+    first_use_anywhere_date: "2026-12-15"
+    first_use_commerce_date: "2026-12-15"
+    filing_basis: 1a_use_in_commerce
     sms_ascii_exception: true
     custom_check_script: scripts/check_trademark.sh
     uspto_serial_number: null
