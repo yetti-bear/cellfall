@@ -1,0 +1,139 @@
+name: CellFall™ Firmware & Captive-Portal Binary Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    name: Build, Verify & Publish CellFall™ Binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve Release Tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Publishing release tag: ${TAG}"
+
+      - name: Install Rust Toolchain & Embedded Targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,thumbv7em-none-eabihf
+
+      - name: Enforce CellFall™ Trademark & GSM-7 SMS Rules
+        run: bash ./scripts/check_trademark.sh
+
+      - name: Install Xtensa ESP32-S3 Rust Toolchain & espflash
+        run: |
+          cargo install espup espflash --locked
+          espup install --targets esp32s3 --export-file "${HOME}/export-esp.sh"
+
+      - name: Build & Verify RAK4631 Solar UF2, Heltec V3 ESP32-S3 Image, & <200KB WASM Captive-Portal
+        run: |
+          source "${HOME}/export-esp.sh"
+          export PORTAL_DIST_DIR="${RUNNER_TEMP}/portal-dist"
+          mkdir -p "${PORTAL_DIST_DIR}"
+
+          ./scripts/flash_rak4631.sh --check-only
+          ./scripts/flash_heltec_v3.sh --check-only
+
+          STAGE_DIR="${RUNNER_TEMP}/release-assets"
+          mkdir -p "${STAGE_DIR}"
+          TAG="${{ steps.meta.outputs.tag }}"
+
+          cp target/uf2/cellfall_rak4631_solar.uf2 "${STAGE_DIR}/cellfall_rak4631_solar.uf2"
+          cp firmware/node-esp32s3-portal/target/xtensa-esp32s3-none-elf/release/heltec_v3_flash_image.bin \
+            "${STAGE_DIR}/heltec_v3_flash_image.bin"
+
+          tar -C "${PORTAL_DIST_DIR}" -czf "${STAGE_DIR}/cellfall-captive-portal-${TAG}.tar.gz" .
+          (cd "${PORTAL_DIST_DIR}" && zip -rq "${STAGE_DIR}/cellfall-captive-portal-${TAG}.zip" .)
+
+          (
+            cd "${STAGE_DIR}"
+            sha256sum \
+              cellfall_rak4631_solar.uf2 \
+              heltec_v3_flash_image.bin \
+              "cellfall-captive-portal-${TAG}.tar.gz" \
+              "cellfall-captive-portal-${TAG}.zip" \
+              > SHA256SUMS.txt
+          )
+          cat "${STAGE_DIR}/SHA256SUMS.txt"
+
+      - name: Publish Tagged GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          STAGE_DIR="${RUNNER_TEMP}/release-assets"
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          sed 's/^          //' > "${RUNNER_TEMP}/release-notes.md" <<EOF
+          # CellFall™ ${TAG} — Off-Grid Emergency Mesh Firmware & Captive Portal
+
+          **CellFall™** is an offline-first hybrid **BLE + Wi-Fi P2P + 915 MHz LoRa** emergency mesh communication system designed to keep neighborhoods connected when cellular networks and grid power fail.
+
+          ## Direct Binary Downloads (${TAG})
+
+          | Deliverable | Target Hardware / Platform | Direct Download |
+          | :--- | :--- | :--- |
+          | **RAK4631 Solar Repeater UF2** | WisBlock RAK4631 (nRF52840 + SX1262, App Base \`0x00026000\`, UF2 Family \`0xADA52840\`) | [\`cellfall_rak4631_solar.uf2\`](${BASE_URL}/cellfall_rak4631_solar.uf2) |
+          | **Heltec V3 Captive-Portal Flash Image** | Heltec WiFi LoRa 32 V3 / V3.2 (Xtensa ESP32-S3 + SX1262, merged \`0xE9\` image) | [\`heltec_v3_flash_image.bin\`](${BASE_URL}/heltec_v3_flash_image.bin) |
+          | **Zero-Install WASM Captive-Portal Bundle (tar.gz)** | Offline WebCrypto E2EE + \`< 200 KB\` gzipped WASM portal | [\`cellfall-captive-portal-${TAG}.tar.gz\`](${BASE_URL}/cellfall-captive-portal-${TAG}.tar.gz) |
+          | **Zero-Install WASM Captive-Portal Bundle (zip)** | Offline WebCrypto E2EE + \`< 200 KB\` gzipped WASM portal | [\`cellfall-captive-portal-${TAG}.zip\`](${BASE_URL}/cellfall-captive-portal-${TAG}.zip) |
+          | **SHA-256 Checksums** | Integrity verification for all release binaries | [\`SHA256SUMS.txt\`](${BASE_URL}/SHA256SUMS.txt) |
+
+          ### Verify Downloads
+          \`\`\`bash
+          sha256sum -c SHA256SUMS.txt
+          \`\`\`
+
+          ## Flashing Quick Start
+          - **RAK4631 Solar Repeater:** Double-tap \`RST\` over USB-C and drag \`cellfall_rak4631_solar.uf2\` onto the mounted \`RAK4631\` bootloader drive.
+          - **Heltec WiFi LoRa 32 V3 / V3.2:** Attach the 915 MHz SMA antenna before powering on, then flash \`heltec_v3_flash_image.bin\` at offset \`0x0\` via \`espflash write-bin 0x0 heltec_v3_flash_image.bin\`.
+
+          ## Life-Safety Disclaimer
+          **CellFall™** is a best-effort off-grid supplemental emergency communication aid and is **not** a replacement for 911 / PSAP emergency services.
+
+          ## License, Patent & Trademark Notice
+          - **License:** GNU Affero General Public License v3.0 only (\`AGPL-3.0-only\`).
+          - **Patent Pending:** U.S. Provisional Patent Application filed December 15, 2026.
+          - **Trademark Notice:** **CellFall™** and **CELLFALL™** are trademarks of Yetti-Bear (Jordan R.D. Yettick / YettiBear Studio). All other product and company names are trademarks of their respective holders.
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "${STAGE_DIR}/cellfall_rak4631_solar.uf2" \
+              "${STAGE_DIR}/heltec_v3_flash_image.bin" \
+              "${STAGE_DIR}/cellfall-captive-portal-${TAG}.tar.gz" \
+              "${STAGE_DIR}/cellfall-captive-portal-${TAG}.zip" \
+              "${STAGE_DIR}/SHA256SUMS.txt" \
+              --clobber
+            gh release edit "${TAG}" \
+              --title "CellFall™ ${TAG} — Off-Grid Emergency Mesh Firmware & Captive Portal" \
+              --notes-file "${RUNNER_TEMP}/release-notes.md"
+          else
+            gh release create "${TAG}" \
+              "${STAGE_DIR}/cellfall_rak4631_solar.uf2" \
+              "${STAGE_DIR}/heltec_v3_flash_image.bin" \
+              "${STAGE_DIR}/cellfall-captive-portal-${TAG}.tar.gz" \
+              "${STAGE_DIR}/cellfall-captive-portal-${TAG}.zip" \
+              "${STAGE_DIR}/SHA256SUMS.txt" \
+              --title "CellFall™ ${TAG} — Off-Grid Emergency Mesh Firmware & Captive Portal" \
+              --notes-file "${RUNNER_TEMP}/release-notes.md"
+          fi

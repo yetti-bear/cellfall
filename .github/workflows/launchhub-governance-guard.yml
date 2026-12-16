@@ -1,4 +1,4 @@
-# Managed by LaunchHub Track D (`launchhub security sync --visibility private`).
+# Managed by LaunchHub Track D (inlined for public repository compatibility).
 name: LaunchHub Governance & IP Guard (CellFall™)
 
 on:
@@ -9,9 +9,43 @@ on:
 
 jobs:
   ip-and-disclosure-guard:
-    uses: yetti-bear/launch-hub/.github/workflows/reusable-ip-disclosure-guard.yml@main
-    with:
-      repo_visibility: private
+    name: Trademark Hygiene & Pre-Public Patent Disclosure Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Custom Trademark Script (if declared in launchhub.yaml)
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, sys
+          try:
+              import yaml
+          except ImportError:
+              sys.exit(subprocess.call(["bash", "scripts/check_trademark.sh"]))
+          if not os.path.exists("launchhub.yaml"):
+              print("No launchhub.yaml found; skipping.")
+              sys.exit(0)
+          data = yaml.safe_load(open("launchhub.yaml", encoding="utf-8")) or {}
+          tm = (data.get("ip") or {}).get("trademark") or {}
+          script = tm.get("custom_check_script")
+          if script:
+              print(f"Running custom trademark script: {script}")
+              sys.exit(subprocess.call(["bash", script]))
+          PY
+      - name: Enforce Pre-Public-Release Patent Disclosure Guard
+        run: |
+          python3 - <<'PY'
+          import os, sys, yaml
+          if not os.path.exists("launchhub.yaml"):
+              sys.exit(0)
+          data = yaml.safe_load(open("launchhub.yaml", encoding="utf-8")) or {}
+          pat = (data.get("ip") or {}).get("patent_guard") or {}
+          vis = "PUBLIC"
+          status = pat.get("filing_status", "unfiled")
+          if pat.get("enabled", True) and pat.get("pre_public_release_block", True) and vis == "PUBLIC" and status == "unfiled":
+              print("::error::PRE-PUBLIC DISCLOSURE GUARD TRIGGERED: Repo is PUBLIC while patent filing_status is 'unfiled'!")
+              sys.exit(1)
+          print(f"IP Disclosure Guard PASS (visibility={vis}, filing_status={status})")
+          PY
 
   secret-hygiene-check:
     runs-on: ubuntu-latest

@@ -1,34 +1,79 @@
-# Managed by LaunchHub (`launchhub sync --visibility private`).
-# Calls private reusable workflows in yetti-bear/launch-hub.
-name: LaunchHub Store & IP Pipeline (CellFall™)
+# Mobile Store Staging Pipeline (scoped to mobile-v* tags & manual dispatch so v* firmware releases stay decoupled).
+name: LaunchHub Mobile Store Pipeline (CellFall™)
 
 on:
   push:
     tags:
-      - 'v*'
+      - 'mobile-v*'
   workflow_dispatch:
-    inputs:
-      promote_to_production:
-        description: 'Run gated production promotion job after beta staging'
-        required: false
-        default: 'false'
-        type: boolean
 
 jobs:
-  ip-guard:
-    uses: yetti-bear/launch-hub/.github/workflows/reusable-ip-disclosure-guard.yml@main
-    with:
-      repo_visibility: private
+  mobile-preflight:
+    name: Mobile Trademark Guard & Flutter Preflight
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enforce CellFall™ Trademark & GSM-7 SMS Rules
+        run: bash ./scripts/check_trademark.sh
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Analyze & Test Flutter App
+        working-directory: mobile-app
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
 
-  store-release:
-    needs: ip-guard
-    uses: yetti-bear/launch-hub/.github/workflows/reusable-flutter-store-release.yml@main
-    with:
-      app_root: 'mobile-app'
-      android_enabled: true
-      ios_enabled: false
-      windows_enabled: false
-      android_track: 'closed'
-      winget_id: ''
-      promote_production: ${{ github.event_name == 'workflow_dispatch' && inputs.promote_to_production == true }}
-    secrets: inherit
+  stage-android:
+    name: Stage Android AAB -> Google Play (closed)
+    needs: mobile-preflight
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Configure Android Release Keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release-keystore.jks"
+            cat > "mobile-app/android/key.properties" <<EOF
+          storePassword=$ANDROID_KEYSTORE_PASSWORD
+          keyPassword=$ANDROID_KEY_PASSWORD
+          keyAlias=$ANDROID_KEY_ALIAS
+          storeFile=$RUNNER_TEMP/release-keystore.jks
+          EOF
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 not set; building debug-signed AAB for dry-run verification."
+          fi
+      - name: Build Release AAB
+        working-directory: mobile-app
+        run: |
+          flutter pub get
+          flutter build appbundle --release
+      - name: Upload AAB Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android-aab
+          path: mobile-app/build/app/outputs/bundle/release/app-release.aab
+      - name: Upload to Google Play Closed Track (when secret configured)
+        if: secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON != ''
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: com.yettibear.cellfall
+          releaseFiles: mobile-app/build/app/outputs/bundle/release/app-release.aab
+          track: closed
+          status: completed
