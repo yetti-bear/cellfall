@@ -1,38 +1,53 @@
 {
-  "bundle": "cellfall-pass6-patent-pending",
-  "parent_commit": "4a66f54",
-  "parent_commit_full": "4a66f54a62b4c36dfc0116606a9d9c448169d368",
-  "base_commit": "4a66f54",
+  "bundle": "cellfall-v0.1.0-bench-bringup",
+  "parent_commit": "790d9bd",
+  "parent_commit_full": "790d9bde2a48404d3c7d231353a65d6e774feb04",
+  "base_commit": "790d9bd",
   "frozen_rust_gate_commit": "cb229e7",
   "delta_from_pass4_commit": "09cf447",
   "base_commit_verified": true,
-  "base_commit_note": "Generated against git parent commit 4a66f54 (4a66f54a62b4c36dfc0116606a9d9c448169d368); Patent Pending (U.S. Provisional Patent Application filed 2026-12-15).",
-  "tree_sha256": "eb88400115c77ed02f7c535e8880fb82da3fbad596ef9005ea6dfa94d3d946e3",
-  "generated_utc": "2026-12-15T22:42:16Z",
+  "base_commit_note": "Generated against git parent commit 790d9bd (790d9bde2a48404d3c7d231353a65d6e774feb04); v0.1.0 + docs/LOCAL_HARDWARE_BENCH_BRINGUP.md.",
+  "tree_sha256": "b1ece8050d800b241bbbc0e4ee69d761bd9c4b2a0d0b982e5c4fe81ce2e09014",
+  "generated_utc": "2026-12-16T07:38:32Z",
   "hash_algorithm": "sha256",
-  "file_count": 100,
+  "file_count": 103,
   "manifest_excludes": [
     "BUNDLE_MANIFEST.json"
   ],
   "files": {
+    ".github/PULL_REQUEST_TEMPLATE.md": {
+      "sha256": "93a0639c038c0ed0a883ac102870de66e85a421d2a2f3590b1e8359ea25bca4d",
+      "size": 382,
+      "mode": "0o644"
+    },
     ".github/workflows/ci.yml": {
       "sha256": "6a0996fe62a290114da31b603c5e9e2194ab680c31d361c554538c19e51a1115",
       "size": 3817,
       "mode": "0o644"
     },
     ".github/workflows/launchhub-governance-guard.yml": {
-      "sha256": "9bec6546b63a252f9485920ba3ced6229fee1c815e3b03290b41cd762fb6e1c9",
-      "size": 1500,
+      "sha256": "03d4ad10f63df0f70c8ccd1daee3b736b83f781cc43f764394087f34a0722421",
+      "size": 3115,
       "mode": "0o644"
     },
     ".github/workflows/launchhub-release.yml": {
-      "sha256": "c602fba079c1bca14b0248f71b30e8c638d94162a3527ec0b4252d7e7c71241f",
-      "size": 1003,
+      "sha256": "b070c1b97daa30413539dc8aa2abe4b1542707b81a2aebae068b939b294cd41b",
+      "size": 3397,
+      "mode": "0o644"
+    },
+    ".github/workflows/release-firmware.yml": {
+      "sha256": "0e2263fd818954831020aed86b58c041513a76df557e11c9e5b95ba4c1ba0d22",
+      "size": 6700,
       "mode": "0o644"
     },
     ".gitignore": {
       "sha256": "73d05dab52231cbe91f98f0a2aca7151b85b132eaa7f3cd1b3633fe437a757d9",
       "size": 176,
+      "mode": "0o644"
+    },
+    "CONTRIBUTING.md": {
+      "sha256": "d61a74f3bb58ff9c8a81c72eb3164010af46a8026fabd6f194dd3e1cb7795a50",
+      "size": 2069,
       "mode": "0o644"
     },
     "Cargo.lock": {
@@ -190,14 +205,14 @@
       "size": 54802,
       "mode": "0o644"
     },
-    "docs/CLAUDE_REDTEAM_AUDIT_BRIEF.md": {
-      "sha256": "36055f4ede38f0878031e4aaf5f38adf529540a23ce7439b4218c6aeb129029a",
-      "size": 51917,
-      "mode": "0o644"
-    },
     "docs/HARDWARE_BOM_AND_SOLAR.md": {
       "sha256": "07e04726a8efb59ae0e9b95882a98ca2600554b93e0e05b206f1e64b345c877d",
       "size": 23560,
+      "mode": "0o644"
+    },
+    "docs/LOCAL_HARDWARE_BENCH_BRINGUP.md": {
+      "sha256": "47d45a3a5862a712b854d2c16a0954ef8f46b678383e1f5abd3d36c75316b998",
+      "size": 11101,
       "mode": "0o644"
     },
     "docs/PRIVACY_POLICY.md": {
@@ -296,8 +311,8 @@
       "mode": "0o644"
     },
     "launchhub.yaml": {
-      "sha256": "31f9f715d4513790e2ec97ad194aebd4afec45de73b5718cccdabc80fa06b2e0",
-      "size": 3466,
+      "sha256": "3f394b6f009d90014a04c89e07acdd894a1334ce0c8ab852ad55ba5a7c2cfc16",
+      "size": 3484,
       "mode": "0o644"
     },
     "mobile-app/.gitignore": {
@@ -350,14 +365,14 @@
       "size": 6272,
       "mode": "0o644"
     },
-    "mobile-app/android/app/src/main/res/drawable-v21/launch_background.xml": {
-      "sha256": "7ca6d5cec2169c5a98661a119db23a6f3399c8fef2256ff04f3a642831282478",
-      "size": 438,
-      "mode": "0o644"
-    },
     "mobile-app/android/app/src/main/res/drawable/launch_background.xml": {
       "sha256": "94433756fe10005ddd6fc55cc5c0b1e9f3c10b66a08ceac795ece6713d34e28a",
       "size": 434,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/main/res/drawable-v21/launch_background.xml": {
+      "sha256": "7ca6d5cec2169c5a98661a119db23a6f3399c8fef2256ff04f3a642831282478",
+      "size": 438,
       "mode": "0o644"
     },
     "mobile-app/android/app/src/main/res/mipmap-hdpi/ic_launcher.png": {
@@ -385,14 +400,14 @@
       "size": 1443,
       "mode": "0o644"
     },
-    "mobile-app/android/app/src/main/res/values-night/styles.xml": {
-      "sha256": "8c5bad5152f217e837519f9c15211d19f39bd45f5f67faf6dd81cb4b299e518f",
-      "size": 995,
-      "mode": "0o644"
-    },
     "mobile-app/android/app/src/main/res/values/styles.xml": {
       "sha256": "937d7c82f539c72eb94fd3a3773f29b3d3fef1997213c92cb632298cedf4bda9",
       "size": 996,
+      "mode": "0o644"
+    },
+    "mobile-app/android/app/src/main/res/values-night/styles.xml": {
+      "sha256": "8c5bad5152f217e837519f9c15211d19f39bd45f5f67faf6dd81cb4b299e518f",
+      "size": 995,
       "mode": "0o644"
     },
     "mobile-app/android/app/src/main/res/xml/data_extraction_rules.xml": {
@@ -415,14 +430,14 @@
       "size": 537,
       "mode": "0o644"
     },
-    "mobile-app/android/gradle.properties": {
-      "sha256": "0f82b18017fba6bb5ce3aa4b2d1a00c9382fc8aae7b1d9326e44b18abd66d80b",
-      "size": 300,
-      "mode": "0o644"
-    },
     "mobile-app/android/gradle/wrapper/gradle-wrapper.properties": {
       "sha256": "b6af85f4d33860b32baaa0b95368061157e4374b190b81cb658f8757b2db88df",
       "size": 202,
+      "mode": "0o644"
+    },
+    "mobile-app/android/gradle.properties": {
+      "sha256": "0f82b18017fba6bb5ce3aa4b2d1a00c9382fc8aae7b1d9326e44b18abd66d80b",
+      "size": 300,
       "mode": "0o644"
     },
     "mobile-app/android/settings.gradle.kts": {
@@ -471,8 +486,8 @@
       "mode": "0o644"
     },
     "scripts/check_trademark.sh": {
-      "sha256": "4e5831d74aec0416e6aac085e79d42f73598fecd955c766dd82aa33cd37ab77d",
-      "size": 3231,
+      "sha256": "75e77be263c9c3c7b770edf87fff05c2b7d29fb6a6f25fa1dffdf339d0fa950a",
+      "size": 3907,
       "mode": "0o755"
     },
     "scripts/flash_heltec_v3.sh": {
